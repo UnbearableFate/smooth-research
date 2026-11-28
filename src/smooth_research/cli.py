@@ -48,10 +48,13 @@ def _store(args) -> Store:
     read_only = getattr(args, "read_only", False)
     project = find_project(args.project, read_only=read_only)
     args.config_warnings = project.warnings
+    explicit = getattr(args, "as_", None)
     try:  # every event names the session that ran the command: --as, else its pane's environment
-        who = current(getattr(args, "as_", None))
+        who = current(explicit)
     except RLError:
-        who = None  # a malformed name: the command that needs a session says so
+        if explicit:  # a name typed wrong is said before anything is recorded under another name
+            raise
+        who = None  # a malformed environment: outside any session
     args.store = Store(project, who.name if who else "user", read_only=read_only)
     _resolve_labels(args, args.store)
     return args.store

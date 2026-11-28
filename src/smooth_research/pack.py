@@ -269,7 +269,7 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
 
 
 def _researcher(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], bool]]:
-    t = tx.require(actor.subject, "Task")
+    t = task_of(tx, actor) or tx.require(actor.subject, "Task")  # a follow-up it holds once its own task ended
     cardl = _task_card(store, tx, t)
     exp = task_design(tx, t["id"]) if t["kind"] == "execute" else None
     if exp:

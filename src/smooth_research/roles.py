@@ -79,16 +79,23 @@ def scientist_of(task: dict) -> str:
 
 
 def task_of(tx, who: Actor | str | None) -> dict | None:
-    """The task a session is on: T-x of researcher-T-x (and of scientist-T-x in older records); for a scientist
-    named after its hypothesis, the hypothesis task that tests it: the unfinished one it holds, else an unfinished
-    released one, else a queued one (a retest queued meanwhile does not take the session from its current task),
-    else the newest. None for the coordinator, a reviewer or an advisor, and for a name that leads to no task."""
+    """The task a session is on. For researcher-T-x: T-x while it is unfinished, else the newest unfinished task it
+    holds (a follow-up it recorded under the hypothesis), else T-x (and T-x of scientist-T-x in older records). For a
+    scientist named after its hypothesis, the hypothesis task that tests it: the unfinished one it holds, else an
+    unfinished released one, else the newest it was on; a queued one only when there is no other (a retest queued
+    meanwhile takes the session neither from its current task nor from the one that just ended: design 11, item 15).
+    None for the coordinator, a reviewer or an advisor, and for a name that leads to no task."""
     actor = parse(who) if isinstance(who, str) else who
     if actor is None or not actor.subject or actor.role not in ("scientist", "researcher"):
         return None
     try:
         if actor.subject.startswith("T-"):
-            return tx.get(actor.subject, "Task")
+            own = tx.get(actor.subject, "Task")
+            if actor.role == "researcher" and (own is None or own["state"] in TASK_DONE):
+                more = [t for t in tx.all("Task", holder=actor.name) if t["state"] not in TASK_DONE]
+                if more:
+                    return max(more, key=lambda t: t["id"])
+            return own
         if actor.role != "scientist":
             return None
         from . import labels
@@ -103,4 +110,5 @@ def task_of(tx, who: Actor | str | None) -> dict | None:
     unfinished = [t for t in mine if t["state"] not in TASK_DONE]
     held = [t for t in unfinished if t.get("holder") == actor.name]
     released = [t for t in unfinished if t["state"] != "queued"]
-    return (held or released or unfinished or mine or [None])[-1]
+    was_on = [t for t in mine if t["state"] != "queued"]
+    return (held or released or was_on or mine or [None])[-1]

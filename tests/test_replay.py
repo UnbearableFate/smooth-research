@@ -217,7 +217,7 @@ def test_a_researcher_that_finds_a_missing_prerequisite_records_it_and_nobody_is
     code, out, _ = rl("--json", "task", "accept", "T-0002", who=S)
     assert code == 0 and "researcher-T-0003" in json.loads(out)["wake"]
     [card] = flow.items(project, "researcher-T-0003")
-    assert card.type == "task-card" and "T-0002 accepted now: merge the mainline" in card.note
+    assert card.type == "task-card" and "T-0002 is accepted and not in the branch: merge the mainline" in card.note
     pane = opened(project)["researcher-T-0003"]["herdr_pane"]
     assert any(p == pane and "merge the mainline" in text for p, text in fake.prompts[before:])
     assert all_flags(project) == []
@@ -287,13 +287,18 @@ def test_two_related_tasks_never_wait_on_each_other(project, rl, fake):
 
 
 def test_a_command_in_a_pane_is_recorded_as_its_session(project, rl, monkeypatch):
-    """Finding 1: with only the pane's environment set, the event named the user, so who did a step was false."""
+    """Finding 1: with only the pane's environment set, the event named the user, so who did a step was false. A
+    mistyped --as is said before anything is recorded (recheck of 0989267)."""
     released(project, rl)
     monkeypatch.setenv("SMOOTH_RESEARCH_SESSION", S)
-    prep(rl, "env")
+    ok(rl("task", "create", "--kind", "prep", "--title", "env", "--requirement", "r", "--done-check", "true"))
     with project.read() as tx:
         [ev] = [e for e in tx.all("Event", entity_id="T-0002") if e["type"] == "task.created"]
     assert ev["actor"] == S and task(project, "T-0002")["creator"] == S
+    code, _, err = rl("link", "T-0001", "depends_on", "T-0002", who="bad-name")
+    assert code != 0 and "is not a session name" in err
+    with project.read() as tx:
+        assert tx.out("T-0001", "depends_on") == []
 
 
 def test_long_session_names_stay_apart_in_herdr(project):
@@ -349,13 +354,14 @@ def test_a_dispatch_that_meets_a_cancellation_is_refused_not_applied(project, rl
     """Finding 5: dispatch checked the task before its write and revived a task cancelled in between."""
     released(project, rl)
     prep(rl, "env")  # T-0002, held by the scientist with its worktree
-    real = gitops.head
+    from smooth_research import tasks
+    real = tasks._dispatchable
 
-    def cancel_meanwhile(project_, tid):
-        monkeypatch.setattr(gitops, "head", real)
+    def cancel_meanwhile(t):  # its first check, after the read and before the write
+        monkeypatch.setattr(tasks, "_dispatchable", real)
+        real(t)
         ok(rl("task", "cancel", "T-0002", "--reason", "dropped", who=C))
-        return real(project_, tid)
-    monkeypatch.setattr(gitops, "head", cancel_meanwhile)
+    monkeypatch.setattr(tasks, "_dispatchable", cancel_meanwhile)
     code, _, err = rl("task", "dispatch", "T-0002", who=S)
     assert code == 3 and "changed while it was dispatched" in err
     assert task(project, "T-0002")["state"] == "cancelled"
@@ -379,7 +385,8 @@ def test_cancelling_the_last_prerequisite_tells_whoever_goes_on(project, rl, fak
 
 
 def test_handing_on_an_early_branch_says_to_merge_the_prerequisite(project, rl, fake):
-    """Finding 7: a branch made before its prerequisite was accepted, dispatched after, said nothing."""
+    """Finding 7: a branch made before its prerequisite was accepted, dispatched after, said nothing. The card reads
+    the branch, so a claim of it, or an answer to a blocker on the way, keeps the reminder (recheck of 0989267)."""
     released(project, rl)
     prep(rl, "env")                            # T-0002
     prep(rl, "pkg", depends=("T-0002",))       # T-0003
@@ -387,10 +394,18 @@ def test_handing_on_an_early_branch_says_to_merge_the_prerequisite(project, rl, 
     ok(rl("task", "dispatch", "T-0002", who=S))
     build_and_deliver(project, rl, "T-0002", "env")
     ok(rl("task", "accept", "T-0002", who=S))
-    out = ok(rl("task", "dispatch", "T-0003", who=S))
-    assert "T-0002 is accepted but not in sr/T-0003" in out
+    merge = "T-0002 is accepted and not in the branch: merge the mainline"
+    ok(rl("task", "claim", "T-0003", who="researcher-T-0003"))  # taken as it is
     [card] = flow.items(project, "researcher-T-0003")
-    assert "merge the mainline first (T-0002" in card.note
+    assert merge in card.note
+    ok(rl("task", "block", "T-0003", "--reason", "question", "--note", "which host?", who="researcher-T-0003"))
+    ok(rl("task", "answer", "T-0003", "--text", "use host A", who=S))
+    [card] = flow.items(project, "researcher-T-0003")
+    assert merge in card.note and "use host A" in card.note
+    wt = gitops.checkout_in(project.project, "T-0003")
+    git(wt, "merge", "-q", "--no-edit", gitops.mainline(project.project))
+    [card] = flow.items(project, "researcher-T-0003")
+    assert "merge the mainline" not in (card.note or "")
 
 
 def test_a_researchers_follow_up_task_sits_under_the_hypothesis(project, rl, fake):
@@ -429,5 +444,133 @@ def test_an_older_phase_task_delivered_after_its_report_does_not_ask_again(proje
     ok(rl("request", "answer", report.subject, "--by", "user", "--text", "read it", who=C))
     ok(rl("task", "deliver", "T-0003", "--conclusion", "phase done", who="scientist-T-0003"))
     assert flow.types(project, "user") == []
+    with project.read() as tx:
+        assert len(tx.all("Ask", kind="report")) == 1
+
+
+# -- the recheck of 0989267 (reports/DOING/code_review/gpt-6.2-astra_0989267_recheck_261128-0629.md) -----------------
+
+
+def retest(rl) -> None:
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "2", "--envelope", "1 h",
+          "--reason", "a retest later", who=C))
+
+
+def test_cancelling_the_current_task_with_a_retest_queued_tells_the_scientist(project, rl, fake):
+    """Recheck, first finding: the queued retest took the scientist the moment T-0001 ended, so its stop was not
+    said and its next records went to the unreleased task."""
+    from smooth_research import roles
+    released(project, rl)
+    retest(rl)  # T-0002, queued
+    pane = opened(project)[S]["herdr_pane"]
+    fake.agents[pane]["agent_status"] = "working"  # busy: told, not closed
+    ok(rl("task", "cancel", "T-0001", "--reason", "the premise failed", who=C))
+    assert S in opened(project)
+    with project.read() as tx:
+        assert roles.task_of(tx, S)["id"] == "T-0001"
+    assert "task-cancelled" in flow.types(project, S)
+
+
+def test_a_retest_released_after_the_task_ended_opens_in_its_own_checkout(project, rl, fake):
+    """Recheck, first finding: accepting T-0001 with a retest queued kept the scientist open, and the release
+    reused it in T-0001's checkout."""
+    flow.concluded(project, rl)
+    retest(rl)  # T-0003, queued
+    ok(rl("task", "accept", "T-0001", who=C))
+    assert sessions.close(project, S, "test", force=True)  # whether or not the acceptance closed it
+    with project.read() as tx:
+        assert sessions.finished(tx, S)
+    ok(rl("task", "release", "T-0003", who=C))
+    with project.read() as tx:
+        assert sessions.folder(project, tx, S) == str(gitops.checkout_in(project.project, "T-0003"))
+
+
+def test_the_scientists_own_prerequisite_is_work_for_it(project, rl, fake):
+    """Recheck, second finding: the hypothesis task waiting on a prep task its scientist does itself hid both."""
+    released(project, rl)
+    prep(rl, "env")  # T-0002, kept by the scientist
+    ok(rl("link", "T-0001", "depends_on", "T-0002", who=S))
+    assert flow.types(project, S) == ["hypothesis-task"]
+    assert "waits on nobody" not in ok(rl("doctor"))
+
+
+def test_the_end_of_a_wait_on_another_hypothesis_wakes_the_scientist(project, rl, fake):
+    """Recheck, second finding: when the task H1 waited on ended, H1's card came back with the key it was told
+    under at the release, so the open scientist heard nothing."""
+    released(project, rl)
+    ok(rl("hypothesis", "add", "--title", "B", "--statement", "s", "--purpose", "p", who=C))  # H2
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H2", "--priority", "2", "--envelope", "1 h",
+          "--reason", "first", who=C))  # T-0002
+    ok(rl("task", "release", "T-0002", who=C))
+    ok(rl("link", "T-0001", "depends_on", "T-0002", who=S))
+    assert flow.types(project, S) == []
+    before = len(fake.prompts)
+    code, out, _ = rl("--json", "task", "cancel", "T-0002", "--reason", "not needed", who=C)
+    assert code == 0 and S in json.loads(out)["wake"]
+    pane = opened(project)[S]["herdr_pane"]
+    assert any(p == pane and "T-0001" in text for p, text in fake.prompts[before:])
+
+
+def test_a_researcher_holding_a_follow_up_stays_on_it(project, rl, fake):
+    """Recheck, third finding: accepting T-0002 closed researcher-T-0002 while it held its follow-up T-0003, its
+    pack and checkout were T-0002's, and cancelling T-0003 did not tell it."""
+    released(project, rl)
+    prep(rl, "env")
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    ok(rl("task", "create", "--kind", "prep", "--title", "fix", "--requirement", "r", "--done-check", "true",
+          who="researcher-T-0002"))  # T-0003, its own
+    build_and_deliver(project, rl, "T-0002", "env")
+    ok(rl("task", "accept", "T-0002", who=S))
+    r = "researcher-T-0002"
+    assert r in opened(project)
+    with project.read() as tx:
+        assert not sessions.finished(tx, r)
+        assert sessions.folder(project, tx, r) == str(gitops.checkout_in(project.project, "T-0003"))
+    assert "T-0003 prep · active · held by researcher-T-0002" in ok(rl("pack", who=r))
+    assert "on T-0003 (active)" in ok(rl("session", "list"))
+    fake.agents[opened(project)[r]["herdr_pane"]]["agent_status"] = "working"  # busy: told, not closed
+    ok(rl("task", "cancel", "T-0003", "--reason", "not needed", who=S))
+    [stop] = [i for i in flow.items(project, r) if i.type == "task-cancelled"]
+    assert stop.subject == "T-0003" and "end your turn" in stop.ask
+
+
+def test_cancelling_the_prerequisite_of_a_released_hypothesis_task_wakes_its_scientist(project, rl, fake):
+    """Recheck, fourth finding: the claim item went to scientist-H2, the wake to the coordinator."""
+    released(project, rl)
+    prep(rl, "env")  # T-0002
+    ok(rl("hypothesis", "add", "--title", "B", "--statement", "s", "--purpose", "p", who=C))  # H2
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H2", "--priority", "2", "--envelope", "1 h",
+          "--reason", "after the env", who=C))  # T-0003
+    ok(rl("link", "T-0003", "depends_on", "T-0002", who=C))
+    ok(rl("task", "release", "T-0003", who=C))
+    assert "scientist-H2" not in opened(project)
+    code, out, _ = rl("--json", "task", "cancel", "T-0002", "--reason", "another way", who=S)
+    assert code == 0 and "scientist-H2" in json.loads(out)["wake"]
+    assert "scientist-H2" in opened(project)
+
+
+def test_a_prep_task_with_its_checkout_missing_is_still_handed_on(project, rl, fake):
+    """Recheck, sixth finding: the advisory git check refused the dispatch of a prep task with no prerequisites."""
+    released(project, rl)
+    prep(rl, "env")  # T-0002, with its worktree
+    wt = gitops.checkout_in(project.project, "T-0002")
+    wt.rename(wt.with_name("T-0002-aside"))
+    code, _, err = rl("task", "dispatch", "T-0002", who=S)
+    assert code == 0, err
+    assert task(project, "T-0002")["holder"] == "researcher-T-0002"
+
+
+def test_a_coordinator_phase_conclusion_is_reported_once(project, rl, fake):
+    """Recheck, seventh finding: the coordinator's conclusion carries no task id, so delivering the older phase
+    task asked the user again."""
+    flow.concluded(project, rl)
+    ok(rl("task", "accept", "T-0001", who=C))
+    ok(rl("task", "create", "--kind", "phase", "--phase", "PH-0001", "--title", "Phase 1 conclusion", who=C))
+    ok(rl("task", "release", "T-0003", who=C))
+    ok(rl("decide", "--kind", "phase", "--targets", "PH-0001", "--rationale", "done", who=C))
+    [report] = flow.items(project, "user")
+    ok(rl("request", "answer", report.subject, "--by", "user", "--text", "read it", who=C))
+    out = ok(rl("task", "deliver", "T-0003", "--conclusion", "phase done", who="scientist-T-0003"))
+    assert "no-verdict" not in out and flow.types(project, "user") == []
     with project.read() as tx:
         assert len(tx.all("Ask", kind="report")) == 1

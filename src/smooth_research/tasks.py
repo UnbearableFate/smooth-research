@@ -279,7 +279,12 @@ def cancel(store: Store, actor: Actor, tid: str, reason: str) -> dict:
                  if d["state"] in ("open", "active", "blocked") and not waits_on(tx, d["id"])]
     holder = task.get("holder")
     told = [holder] if holder else []
-    told += [d["holder"] if d.get("worktree") and d.get("holder") else d["creator"] for d in freed]
+    if freed:  # whoever has the item that says so now: the holder, the scientist of a released hypothesis task,
+        # the creator of one not started (design 11, item 15)
+        from .inbox import all_items
+        ids = {d["id"] for d in freed}
+        with store.read() as tx:
+            told += [i.to for i in all_items(tx, store.project.config) if i.subject in ids and i.to != "user"]
     return _result(tid, f"{tid} cancelled: {reason} (running jobs are not cancelled by this)", fl, close=[tid],
                    wake=list(dict.fromkeys(told)) or None,
                    next=[f"{d['id']} waited on {tid} and waits on nothing now: its holder or creator decides how it "
@@ -562,17 +567,8 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
     _dispatchable(task)
     warnings = []
     commit = None
-    if task.get("worktree"):  # a branch made before a prerequisite was accepted, handed on: the researcher merges
-        with store.read() as tx:
-            accepted = [d for d in (tx.require(e["id"]) for e in tx.out(tid, "depends_on"))
-                        if d["state"] == "accepted" and d.get("merge_commit")]
-        tip = gitops.head(store.project, tid)
-        behind = [d["id"] for d in accepted if not gitops.is_ancestor(store.project, d["merge_commit"], tip)]
-        if behind:
-            warnings.append(f"{', '.join(behind)} is accepted but not in {gitops.branch_name(tid)}: the researcher "
-                            "is told to merge the mainline first")
-            note = f"merge the mainline first ({', '.join(behind)} is not in the branch)" + (f" · {note}" if note
-                                                                                           else "")
+    # a branch made before a prerequisite was accepted is handed on as it is: the researcher's card says to merge
+    # the mainline while the branch lacks it (inbox.Rules.behind)
     if task["kind"] == "execute":
         if gitops.dirty(store.project, tid):
             warnings.append(f"{tid}'s worktree has uncommitted changes: what is dispatched is its committed head")
@@ -805,8 +801,8 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
         phase = None
         if task["kind"] == "phase":
             phase = ([e["id"] for e in tx.out(tid, "targets") if e["label"] == "Phase"] or [None])[0]
-            ds = [d for d in tx.all("Decision", task_id=tid) if d["kind"] == "phase"
-                  and any(e["id"] == phase for e in tx.out(d["id"], "decides"))]
+            ds = [d for d in (tx.get(e["id"], "Decision") for e in tx.inc(phase, "decides")) if d
+                  and d["kind"] == "phase"] if phase else []  # the coordinator's conclusion counts (item 15)
             if not ds:
                 fl.add("no-verdict", f"no phase decision decides {phase} (rl decide --kind phase --targets {phase} ..)")
         tx.update(tid, {"state": "delivered", "conclusion": conclusion, "delivered_commit": head,

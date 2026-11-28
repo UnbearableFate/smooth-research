@@ -542,8 +542,10 @@ def ending_task(tx: Tx, tid: str) -> list[str]:
     task = tx.get(tid, "Task")
     if task is None:
         return []
-    names = [f"researcher-{tid}"] + [f"reviewer-{r['id']}" for r in tx.all("Ticket", task_id=tid)
-                                     if r["kind"] == "review"]
+    # its researcher, unless it holds a follow-up that is still open (roles.task_of): that work is its own still
+    names = [n for n in dict.fromkeys([f"researcher-{tid}", task.get("holder") or ""])
+             if n.startswith("researcher-") and finished(tx, n)]
+    names += [f"reviewer-{r['id']}" for r in tx.all("Ticket", task_id=tid) if r["kind"] == "review"]
     if task["kind"] in ("hypothesis", "phase", "tree"):
         if finished(tx, scientist_of(task)):  # a scientist on another task of its hypothesis keeps working
             names.append(scientist_of(task))
