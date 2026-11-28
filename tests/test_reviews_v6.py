@@ -243,17 +243,18 @@ def test_the_reviewer_accepts_a_rejection_by_withdrawing(project, rl):
 # -- who does it: flagged, not refused ------------------------------------------------------------------------
 
 
-def test_steps_by_other_sessions_are_flagged(project, rl):
+def test_steps_by_other_sessions_are_recorded_unflagged(project, rl):
+    """Who does a step is on its event, never a flag (ownership design 3.7)."""
     c1 = setup(project)
     out = res(rl("--json", "review", "request", "T-0002", who=R))  # the scientist holds it
-    assert [f["code"] for f in out["flags"]] == ["not-holder"]
+    assert not out.get("flags")
     out = res(rl("--json", "review", "answer", "RV-0001", "--verdict", "fail", "--at", c1, "--findings",
                  FAIL_METHOD, who="coordinator"))
-    assert sorted(f["code"] for f in out["flags"]) == ["not-holder", "role"]
+    assert not out.get("flags")
     assert out["wake"] == [R]  # the round's author
     out = res(rl("--json", "review", "reject", "RV-0001#F1", "--reason", "no", who="researcher-T-0009"))
-    assert [f["code"] for f in out["flags"]] == ["not-holder"]
-    assert sorted(codes(ticket(project, "RV-0001"))) == ["not-holder", "not-holder", "not-holder", "role"]
+    assert not out.get("flags")
+    assert codes(ticket(project, "RV-0001")) == []
     # without any session nothing could say who recorded it
     refused(rl("review", "request", "T-0002"))
 
@@ -371,11 +372,11 @@ def test_discussion_after_the_round_ended_is_recorded_on_no_list(project, rl):
         assert len(tx.all("Message")) == 3
 
 
-def test_a_discussion_by_another_session_is_flagged(project, rl):
+def test_a_discussion_by_another_session_is_recorded_unflagged(project, rl):
     setup(project)
     ok(rl("review", "request", "T-0002", who=S))
     out = res(rl("--json", "discuss", "RV-0001", "--text", "a note", who="coordinator"))
-    assert [f["code"] for f in out["flags"]] == ["not-holder"] and out["wake"] == ["reviewer-RV-0001"]
+    assert not out.get("flags") and out["wake"] == ["reviewer-RV-0001"]
 
 
 def test_questions_go_back_to_whoever_asked(project, rl):

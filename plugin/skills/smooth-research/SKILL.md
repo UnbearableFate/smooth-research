@@ -6,7 +6,7 @@ description: Evidence-driven ML research that starts from a research plan, with 
 # Smooth Research
 
 A research project runs as a team of agent sessions in herdr, each one role on one thing: the coordinator on the
-project (the user talks to it), a scientist on a hypothesis or phase task, a researcher on a task, a reviewer on a
+project (the user talks to it), a scientist on a hypothesis (its whole test), a researcher on a task, a reviewer on a
 review round, an advisor on a consultation. They share one record kept by the CLI; nothing is passed by chat. The
 plugin only guides and records: it never refuses work for the process's sake and never schedules anyone.
 
@@ -26,7 +26,7 @@ opens its session. A notice is only a pointer; the facts are in the records, so 
 
 ## In a session rl opened
 
-`SMOOTH_RESEARCH_SESSION` names you (for example `scientist-T-0002`). Run `{{rl}} pack` first and work from what
+`SMOOTH_RESEARCH_SESSION` names you (for example `scientist-H1`). Run `{{rl}} pack` first and work from what
 it prints: your role card, your task or round, what waits on you, the material. Do not reread this skill; the
 pack replaces it, also after your conversation is compressed. When nothing waits on you, end your turn: the
 command that hands you work tells you.

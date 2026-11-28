@@ -23,7 +23,7 @@ herdr workspace (herdr is a terminal multiplexer for coding agents). A session i
 | Session | Works on |
 | --- | --- |
 | `coordinator` | the project; the user talks to it in its pane |
-| `scientist-T-0002` | a hypothesis task (the whole test of one hypothesis, to a verdict), a phase task (write the phase conclusion), or a preparation task handed to it |
+| `scientist-H1` | one hypothesis, its whole test from its release to its verdict (named after the hypothesis's label) |
 | `researcher-T-0003` | an execute task (run a sealed experiment design, record results and evidence) or a preparation task |
 | `reviewer-RV-0004` | a review round |
 | `advisor-AD-0001` | a consultation a scientist asked for |
@@ -124,8 +124,9 @@ Run both in a terminal, not through an agent session: the coordinator is the one
 `rl start` commits everything in the project directory that `.gitignore` does not exclude, so keep large data
 out of it first. The coordinator's first step is the hypothesis tree: its subagent drafts it and
 `docs/constraints.md` from the plan, the user reads both drafts on the research page and approves them together,
-and `rl tree record` records them. The coordinator then releases a
-hypothesis task; its scientist creates preparation and execute tasks for researchers, many at once.
+and `rl tree record` records them (it makes no task). The coordinator then releases a hypothesis task; its
+scientist tests the hypothesis step by step, cheapest test first, opening preparation and execute tasks when their
+work is at hand and dispatching them to researchers (cheaper models).
 `rl status` shows the state without starting anything: what waits on the user, what was not done by the process
 (flags), sessions with work but none open, sessions whose work ended. `rl resume` runs once and can be run again
 whenever something seems stuck. `rl export` and `rl restore` back up and rebuild the records; `rl --read-only

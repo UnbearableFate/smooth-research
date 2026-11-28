@@ -17,7 +17,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from . import documents, gitops, labels
+from . import documents, gitops, labels, roles
 from .flags import Flags
 from .project import (CONFIG_NAME, MODEL_LISTS, RESEARCH_DIRS, Project, load_config, model_entries,
                       write_default_config)
@@ -151,13 +151,8 @@ def _result(rid: str | None, summary: str, fl: Flags | None = None, **more) -> d
 
 
 def _task_of(tx: Tx, actor: Actor) -> dict | None:
-    """The task the calling session is on (scientist-T-x: T-x), if it is one."""
-    if not actor.subject:
-        return None
-    try:
-        return tx.get(actor.subject, "Task") if label_of(actor.subject) == "Task" else None
-    except RLError:
-        return None
+    """The task the calling session is on (scientist-H1: the hypothesis task testing H1; researcher-T-x: T-x)."""
+    return roles.task_of(tx, actor)
 
 
 # -- hypotheses -----------------------------------------------------------------------------------------------
@@ -463,11 +458,12 @@ def sealed_copy(exp: dict) -> dict:
 def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale: str, based_on: list[str] = (),
            status: str | None = None, supports: list[str] = (), challenges: list[str] = (), did: str | None = None,
            means: str | None = None, highlights: list[dict] = (), rationale_file: str | None = None) -> dict:
-    """A decision by a scientist (a route decision also by the coordinator). verdict and stop are drafts until rl
+    """A decision: verdicts and stops usually by a scientist, route decisions by a scientist or the coordinator, the
+    phase conclusion by the coordinator (ownership design 2026-11-28, 3.1). verdict and stop are drafts until rl
     decide --final, normally after a passing conclusion review; route and phase decisions are final now and change no
-    hypothesis."""
-    fl = _flags(actor, *(("scientist", "coordinator") if kind == "route" else ("scientist",)),
-                what=f"writing a {kind} decision")
+    hypothesis. A phase conclusion opens the phase report for the user (it is on the research page)."""
+    fl = _flags(actor, *(("scientist", "coordinator") if kind == "route" else ("coordinator",) if kind == "phase"
+                         else ("scientist",)), what=f"writing a {kind} decision")
     warnings = []
     if kind not in ("verdict", "stop", "route", "phase"):
         raise RLError("INVALID", "--kind is verdict, stop, route or phase")
@@ -520,6 +516,12 @@ def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale:
             tx.link("decides", dec, r["id"], revision=r.get("revision"))
         for ref in dict.fromkeys(refs):
             tx.link("based_on", dec, ref)
+        if kind == "phase":  # the user reads it: one open report at a time
+            for old in tx.all("Ask", kind="report"):
+                if old["state"] == "open":
+                    tx.update(old["id"], {"state": "closed"})
+            tx.create("Ask", {"id": tx.next_id("Ask"), "kind": "report", "decision_id": dec, "state": "open",
+                              "by": "cli", "stuck": f"the phase report of {recs[0]['id']} is on the research page"})
         fl.write(tx, dec)
         tx.event("decision.draft" if not final else "decision", dec, f"{kind} {', '.join(targets)}: {rationale}")
     return _result(dec, f"{dec} {kind} {'final' if final else 'draft'} on {', '.join(targets)}", fl,
@@ -606,7 +608,13 @@ def link(store: Store, source: str, rel: str, target: str, note: str | None = No
             props["source_revision"] = source_rec.get("revision") if target_rec["_label"] == "Paper" else None
         tx.link(rel, source, target, **props)
         tx.event("link", source, f"{source} {rel} {target}")
-    return {"summary": f"{source} {rel} {target}"}
+    nxt = []
+    if rel == "depends_on" and source_rec["_label"] == "Task" and target_rec["state"] not in ("accepted",
+                                                                                              "cancelled"):
+        # a researcher that found a missing prerequisite (ownership design 3.6): nobody is woken now
+        nxt.append(f"{source} waits on {target}: do what you can without it, then end your turn; when {target} is "
+                   f"accepted its holder is told (merge the mainline then)")
+    return {"summary": f"{source} {rel} {target}", "next": nxt} if nxt else {"summary": f"{source} {rel} {target}"}
 
 
 # -- reading --------------------------------------------------------------------------------------------------
@@ -671,8 +679,10 @@ def history(store: Store, entity_id: str | None = None, limit: int = 30) -> dict
     with store.read() as tx:
         events = tx.all("Event", entity_id=entity_id) if entity_id else tx.all("Event")
     events = events[-limit:]
-    return {"events": events, "summary": "\n".join(f"{e['created_at']} {e['type']} {e.get('entity_id') or ''} "
-                                                   f"{e.get('summary') or ''}".rstrip() for e in events)}
+    # who ran each command is on its event (ownership design 3.7: it is recorded, never flagged)
+    return {"events": events, "summary": "\n".join(f"{e['created_at']} {e.get('actor') or '-'} {e['type']} "
+                                                   f"{e.get('entity_id') or ''} {e.get('summary') or ''}".rstrip()
+                                                   for e in events)}
 
 
 def tree_lines(tx: Tx, mark: dict[str, str] | None = None) -> list[str]:

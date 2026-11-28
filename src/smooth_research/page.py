@@ -141,12 +141,9 @@ def draft_panel(store: Store) -> str:
                     f"<dl>{rows}</dl>" + (f"<p class=\"doubt\"><b>存疑（{esc(lack.get(doubt.get('lack') or '', doubt.get('lack')))}"
                                           f"不足）</b>：{esc(doubt.get('basis'))}<br><span class=\"muted\">选项：</span>"
                                           f"{esc(doubt.get('options'))}</p>" if doubt else "") + "</article>")
-    prep = "".join(f"<li><b>{esc(p.get('title'))}</b>：{esc(p.get('requirement'))}<br><span class=\"muted\">完成检查："
-                   f"</span><code>{esc(p.get('done_check'))}</code></li>" for p in d.prep)
     questions = "".join(f"<li>{esc(q)}</li>" for q in d.questions)
     return (head + problems + f"<h3>为什么是这几个假设</h3><p>{esc(d.why or '（没写）')}</p>"
             f"<h3>假设（{len(d.hypotheses)}）</h3>{''.join(hyps) or '<p>没有。</p>'}"
-            f"<h3>共用的准备工作</h3><ul>{prep or '<li>没有。</li>'}</ul>"
             f"<h3>要问你的事</h3><ul>{questions or '<li>没有。</li>'}</ul>{constraints_panel(store)}</section>")
 
 

@@ -17,13 +17,13 @@ EXPORT = Path(__file__).parent / "fixtures" / "miyabi_mcp_export.jsonl"
 
 @pytest.fixture
 def project(project, rl):
-    """A dispatched execute task (T-0003) whose researcher registers trial runs for the jobs."""
+    """A dispatched execute task (T-0002) whose researcher registers trial runs for the jobs."""
     flow.dispatched(project, rl)
     return project
 
 
 def register(store, n=0) -> str:
-    return runs.register(store, parse("researcher-T-0003"), "T-0003", f"r{n}", seed=n, trial=True,
+    return runs.register(store, parse("researcher-T-0002"), "T-0002", f"r{n}", seed=n, trial=True,
                          minutes=5)["attempt"]
 
 

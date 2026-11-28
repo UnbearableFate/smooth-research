@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from . import refs as locators
 from .flags import Flags
-from .reviews import finding_owner, round_author, round_ended
+from .reviews import finding_owner, round_ended
 from .roles import Actor, need, parse, session_name
 from .schema import ROLES
 from .store import Store, Tx
@@ -65,8 +65,6 @@ def reply(store: Store, actor: Actor, mid: str, text: str, refs: list[str] = ())
     warnings: list[str] = []
     with store.write() as tx:
         m = tx.require(mid, "Message")
-        if m["to_role"] != actor.name:
-            fl.add("not-holder", f"{mid} is addressed to {m['to_role']}; {actor.name} replied to it")
         earlier = [x["id"] for x in tx.all("Message", subject=m["subject"]) if x.get("in_reply_to") == mid]
         if earlier:
             warnings.append(f"{mid} has a reply already ({earlier[-1]}): this one is recorded after it")
@@ -90,8 +88,6 @@ def close(store: Store, actor: Actor, mid: str) -> dict:
         m = tx.require(mid, "Message")
         if m["kind"] != "question":
             raise RLError("INVALID", f"{mid} is a {m['kind']} entry: --close takes a question (MSG-x)")
-        if m["from_role"] != actor.name:
-            fl.add("not-holder", f"{mid} was asked by {m['from_role']}; {actor.name} closed it")
         stamp = now_utc()
         tx.update(mid, {"closed_at": stamp})
         for a in tx.all("Message", subject=m["subject"]):
@@ -131,9 +127,6 @@ def discuss(store: Store, actor: Actor, subject: str, text: str, refs: list[str]
             to = owner
         else:
             to = reviewer
-            if actor.name not in (owner, round_author(tx, rv)):
-                fl.add("not-holder", f"the discussion of {subject} is between {reviewer} and {owner}; {actor.name} "
-                                     "wrote in it")
         over = round_ended(tx, rv)
         if over:
             warnings.append(f"{rv['id']} has ended: the entry is recorded and goes in no to-do list")

@@ -1,8 +1,9 @@
 # Sessions in herdr
 
-A session is one role on one thing, named `<role>-<subject>`: `coordinator`, `scientist-T-0002`,
-`researcher-T-0003`, `reviewer-RV-0004`, `advisor-AD-0001`. Each runs in its own herdr tab of the project's
-workspace with `SMOOTH_RESEARCH_SESSION` set; a scientist or researcher works in its task's worktree. herdr's
+A session is one role on one thing, named `<role>-<subject>`: `coordinator`, `scientist-H1` (a scientist is
+named after its hypothesis's label and stays with it from its release to its verdict), `researcher-T-0003`,
+`reviewer-RV-0004`, `advisor-AD-0001`. Each runs in its own herdr tab of the project's workspace with
+`SMOOTH_RESEARCH_SESSION` set; a scientist works in its hypothesis task's worktree, a researcher in its task's. herdr's
 agent name for it is the session name in lower case behind a short tag of the project, so two projects keep apart.
 Commands outside a pane name the session with `--as <name>`.
 
@@ -12,12 +13,12 @@ The command that hands work on tells the session that takes it, and opens that s
 
 | Command | Tells |
 | --- | --- |
-| `{{rl}} task release T-x` | `scientist-T-x` (hypothesis, phase task) or `researcher-T-x` (public prep task) |
-| `{{rl}} task dispatch` / `answer` | `researcher-T-x` |
-| `{{rl}} task block` | the task's creator (or the scientist a public prep task was handed to) |
-| `{{rl}} task deliver` | the task's creator; a public prep task is accepted on delivery when its done check passes |
+| `{{rl}} task release T-x` | the scientist of its hypothesis (`scientist-H1`) |
+| `{{rl}} task dispatch` / `answer` | `researcher-T-x` (a task dispatched before its prerequisites are accepted: nobody yet) |
+| `{{rl}} task block` | the task's creator |
+| `{{rl}} task deliver` | the task's creator |
 | `{{rl}} task return` | the holder |
-| `{{rl}} task accept` | the creators or holders of the tasks that depend on it |
+| `{{rl}} task accept` | the holders of the tasks that waited on it (a dispatched one gets its branch now), or their creators |
 | `{{rl}} task cancel` / `claim` | the holder, when it is busy (cancel) or the task was taken from it (claim) |
 | `{{rl}} review request` / `answer` | the reviewer (a recheck wakes the same session) / the author |
 | `{{rl}} discuss`, `reply`, `question` | the other party |
@@ -40,17 +41,21 @@ prints the command that starts the session in a terminal.
 
 ## Holders and sessions
 
-- Release writes the holder (hypothesis and phase tasks: the scientist; public prep tasks: the researcher) and
-  makes the task's branch and worktree; a scientist holds the execute and prep tasks it makes, and dispatch hands
-  them to a researcher. Opening a session claims nothing.
-- A task that depends on tasks not yet accepted (`--depends-on`) waits without holder or worktree: its branch is
-  made from a mainline that has its prerequisites. `{{rl}} task accept` of the last one tells its creator. Claiming
-  it earlier is allowed and flagged `prerequisite`: merge the mainline into the branch once they are accepted.
+- Release writes the holder (the scientist of the hypothesis) and makes the task's branch and worktree; a
+  scientist holds the execute and prep tasks it makes, and dispatch hands them to a researcher (the norm: they run
+  on cheaper models). Opening a session claims nothing.
+- A session opens only for work that can start now. A task that depends on tasks not yet accepted
+  (`--depends-on`, or `{{rl}} link T-x depends_on T-y` when its researcher finds the need) is nobody's to-do while
+  it waits: dispatched before then, it records its researcher and opens nothing, and `{{rl}} task accept` of the
+  last prerequisite makes its branch from the mainline and tells the researcher; one already worked on is told to
+  merge the mainline. To start earlier: `{{rl}} task claim T-x` makes the branch now, or `{{rl}} session open
+  researcher-T-x`.
 - `{{rl}} task claim T-x` also takes a task back: its creator or the coordinator becomes the holder and the earlier
   holder is told.
 - Sessions close only through the command that ends their work, and only while idle: accepting or cancelling a
-  task closes its researcher and the reviewers of its rounds; a hypothesis or phase task also its scientist and the
-  sessions under it. Others stay open (idle costs no tokens); `{{rl}} status` lists those whose work ended:
+  task closes its researcher and the reviewers of its rounds; a hypothesis task also its scientist and the
+  sessions under it. A session closed by hand while its work goes on keeps the work: it is opened again when there
+  is something for it to do. Others stay open (idle costs no tokens); `{{rl}} status` lists those whose work ended:
   `{{rl}} session close NAME`.
 - Waiting: when nothing waits on a session it ends its turn; a command tells it when something does. Waiting for
   its own short job is fine.

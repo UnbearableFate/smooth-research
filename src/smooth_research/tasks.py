@@ -1,15 +1,18 @@
 """Tasks, phases and decision requests (design chapters 6 and 7; 2026-11-27 design 3.2, 3.3, 5).
 
-Four kinds (a fifth, tree, in older records only): hypothesis (one hypothesis for one scientist, who does the whole
-test), phase (the phase conclusion), prep (preparation work a researcher codes; public ones belong to the project)
-and execute (one piece of experiment code for one experiment). The coordinator makes hypothesis, phase and public
-prep tasks (queued until released, which gives them to their session); a scientist makes execute and prep tasks
-under its hypothesis task (PART_OF) and holds them while it writes code; dispatch hands one to a researcher.
-Acceptance merges (gitops): the creator accepts.
+Kinds: hypothesis (one hypothesis for one scientist, who owns the whole test), prep (preparation work, with a done
+check) and execute (one piece of experiment code for one experiment); in older records also tree and phase (a phase
+conclusion is the coordinator's decision now, design 2026-11-28 ownership 3.3). The coordinator makes hypothesis
+tasks (queued until released, which gives them to the hypothesis's scientist); the scientist makes execute and prep
+tasks under its hypothesis task (PART_OF) when their work is at hand, and usually dispatches them to researchers.
+Every task belongs to a hypothesis task and so to its scientist; a prep task the coordinator makes itself (the
+public preparation tasks of older records) is the coordinator's: it answers for it. Acceptance merges (gitops): the
+creator accepts.
 
 A command refuses only what it cannot record, or what would be recorded falsely; every other rule of the process is
-followed with a flag on the record (flags.py). A command that hands work on names the sessions to tell (result
-"wake"; cli.handoff tells them) and the tasks whose sessions' work ended (result "close").
+followed with a flag on the record (flags.py). Who runs a command is no rule: it is on the event. A command that
+hands work on names the sessions to tell (result "wake"; cli.handoff tells them) and the tasks whose sessions' work
+ended (result "close").
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from .flags import Flags
 from .project import tests_mode
 from .research import design_key, sealed_copy, task_design, task_experiment
 from . import reviews
-from .roles import Actor, need, session_name
+from .roles import Actor, need, scientist_of, session_name, task_of
 from .schema import TASK_DONE
 from .store import Store, Tx
 from .util import RLError, digest_json, now_utc, parse_time
@@ -70,9 +73,10 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
            envelope: str | None = None, reason: str | None = None, phase: str | None = None,
            experiment: str | None = None, requirement: str | None = None, done_check: str | None = None,
            estimate: str | None = None, mandate: str | None = None, depends_on: list[str] = ()) -> dict:
-    """The coordinator queues hypothesis, phase and public prep tasks; a scientist makes execute and prep tasks in
-    its hypothesis task and holds them at once, unless they wait on unaccepted tasks (DEPENDS_ON): those wait
-    unassigned, without a worktree, until rl task accept says their prerequisites are in (3.3)."""
+    """The coordinator queues hypothesis tasks (and, as in older records, phase tasks and prep tasks of its own); a
+    scientist makes execute and prep tasks in its hypothesis task and holds them at once, unless they wait on
+    unaccepted tasks (DEPENDS_ON): those wait without a worktree until rl task accept says their prerequisites
+    are in (3.3). A hypothesis task names its scientist: the session of its first hypothesis (scientist-H1)."""
     if kind == "tree":
         raise RLError("INVALID", "the tree is no task any more: the coordinator's subagent drafts it (rl tree prompt) "
                                  "and rl tree record records it once the user approved it")
@@ -92,13 +96,10 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
     prep = documents.prepare(store.project, mandate, "mandate") if mandate else None
     with store.write() as tx:
         parent = None
-        if not coordinators and actor.subject:
-            found = tx.get(actor.subject, "Task")
+        if not coordinators:
+            found = task_of(tx, actor)
             if found and found["kind"] == "hypothesis":
                 parent = found
-        if not coordinators and parent is None:
-            fl.add("role", f"execute and prep tasks are made in a hypothesis task; {actor.name} holds none, so this "
-                           "one is part of no hypothesis task")
         if not title:
             named = [tx.require(t, "Hypothesis")["title"] for t in targets] or \
                 [tx.require(experiment, "Experiment")["title"]] if (targets or experiment) else []
@@ -107,11 +108,15 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
             title = ("Test " if kind == "hypothesis" else "") + "; ".join(named)
         tid = tx.next_id("Task")
         deps = [tx.require(d, "Task") for d in depends_on]
-        held = not coordinators and all(d["state"] == "accepted" for d in deps)
+        waiting = [d["id"] for d in deps if d["state"] not in ("accepted", "cancelled")]
+        held = not coordinators and not waiting
+        scientist = None
+        if kind == "hypothesis":  # the scientist follows the hypothesis: one name from its release to its verdict
+            scientist = session_name("scientist", tx.require(targets[0], "Hypothesis")["label"])
         tx.create("Task", {"id": tid, "title": title, "kind": kind, "state": "queued" if coordinators else
                            ("active" if held else "open"), "revision": 1, "creator": actor.name,
                            "priority": priority, "envelope": envelope, "reason": reason, "requirement": requirement,
-                           "done_check": done_check, "estimate": estimate})
+                           "done_check": done_check, "estimate": estimate, "scientist_session": scientist})
         if prep:
             tx.update(tid, {"mandate_ref": documents.register(tx, prep, tid)})
         for t in targets:
@@ -133,14 +138,16 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
         task = tx.require(tid)
     where = f"; worktree {task['worktree']}" if task.get("worktree") else ""
     waits = "" if coordinators or held else \
-        f"; it waits on {', '.join(d['id'] for d in deps if d['state'] != 'accepted')} (rl task accept of those " \
-        "tells you; rl task claim takes it earlier, flagged)"
+        f"; it waits on {', '.join(waiting)}: rl task dispatch {tid} hands it to its researcher, whose session " \
+        f"opens when they are accepted; rl task claim {tid} starts its branch now (merge the mainline later)"
     return _result(tid, f"{tid} {kind} {task['state']}: {title}{where}{waits}", fl)
 
 
 def waits_on(tx: Tx, tid: str) -> list[str]:
-    """The tasks a task depends on that are not accepted yet."""
-    return [d["id"] for d in tx.out(tid, "depends_on") if tx.require(d["id"])["state"] != "accepted"]
+    """The tasks a task depends on that are not accepted yet. A cancelled one will never be: it is not waited on
+    (the one who answers for the task hears of it, inbox.task_results)."""
+    return [d["id"] for d in tx.out(tid, "depends_on")
+            if tx.require(d["id"])["state"] not in ("accepted", "cancelled")]
 
 
 def approval_problem(tx: Tx, tid: str) -> str | None:
@@ -158,8 +165,8 @@ def approval_problem(tx: Tx, tid: str) -> str | None:
 
 
 def _check(actor: Actor | None, *roles: str, what: str) -> Flags:
-    """The flags of one command, with a role flag when the caller is not of the roles the process names (the
-    command is refused only without a session identity)."""
+    """The flags of one command. The roles are the ones that usually run it, for the reader: any session may (the
+    command is refused only without a session identity, since nothing could say who did it)."""
     fl = Flags(actor.name if actor else "?")
     need(actor, *roles, what=what, flags=fl)
     return fl
@@ -179,21 +186,20 @@ def _claim_changes(tx: Tx, store: Store, task: dict, holder: str) -> dict:
 
 
 def claimant(task: dict) -> str:
-    """Who a task goes to: the scientist session on a hypothesis or phase task (a tree task, in older records), the
-    researcher session on a public preparation task, and the scientist that made any other task (it writes the
-    code, then dispatches)."""
+    """Who a task goes to: the scientist of its hypothesis on a hypothesis task (a scientist named after the task
+    on the phase and tree tasks of older records), the researcher session on a prep task the coordinator made, and
+    the scientist that made any other task."""
     if task["kind"] in ("hypothesis", "tree", "phase"):
-        return session_name("scientist", task["id"])
+        return scientist_of(task)
     if task["kind"] == "prep" and task["creator"] == "coordinator":
         return session_name("researcher", task["id"])
     return task["creator"]
 
 
 def claim(store: Store, actor: Actor, tid: str) -> dict:
-    """Take a task (3.3): an open one waiting on its prerequisites (its branch and worktree are made from the
-    mainline now; before they are accepted it is flagged), or a held one taken back by its creator or the
-    coordinator (the earlier holder is told). Anyone else taking it, or taking one the coordinator has not released
-    yet, is flagged. A task delivered or ended is not claimed: that would contradict its recorded end."""
+    """Take a task (3.3): an open one (its branch and worktree are made from the mainline now, also before its
+    prerequisites are accepted), or a held one taken over (the earlier holder is told). A task delivered or ended
+    is not claimed: that would contradict its recorded end."""
     fl = _check(actor, "scientist", "researcher", "coordinator", what="claiming a task")
     with store.write() as tx:
         task = tx.require(tid, "Task")
@@ -201,19 +207,14 @@ def claim(store: Store, actor: Actor, tid: str) -> dict:
             raise RLError("CONFLICT", f"{tid} is {task['state']}: it cannot be claimed now"
                           + (" (rl task return gives a delivered task back to its holder)"
                              if task["state"] == "delivered" else ""))
-        if task["state"] == "queued":
-            fl.add("role", f"{tid} was not released yet: releasing is the coordinator's step; {actor.name} took it")
         before = task.get("holder")
-        if before == actor.name:
-            return _result(tid, f"{tid} is yours already" + (f"; worktree {task['worktree']}"
-                                                              if task.get("worktree") else ""))
-        if actor.name not in (claimant(task), task["creator"], "coordinator"):
-            fl.add("not-holder", f"{tid} goes to {claimant(task)}; {actor.name} took it")
+        if before == actor.name and task.get("worktree"):
+            return _result(tid, f"{tid} is yours already; worktree {task['worktree']}")
         waiting = waits_on(tx, tid)
         nxt = []
         if waiting and not task.get("worktree"):
-            fl.add("prerequisite", f"claimed before {', '.join(waiting)} was accepted")
-            nxt.append(f"when {', '.join(waiting)} is accepted, merge the mainline into {gitops.branch_name(tid)}")
+            nxt.append(f"its branch starts before {', '.join(waiting)} is in: when it is accepted, merge the "
+                       f"mainline into {gitops.branch_name(tid)}")
         if task.get("worktree"):
             changes = {**_hold(tx, task, actor.name), "revision": task["revision"] + 1,
                        **({"state": "active"} if task["state"] == "blocked" else {})}
@@ -221,30 +222,22 @@ def claim(store: Store, actor: Actor, tid: str) -> dict:
             changes = _claim_changes(tx, store, task, actor.name)
         tx.update(tid, changes)
         fl.write(tx, tid)
-        tx.event("task.claimed", tid, actor.name + (f", taken from {before}" if before else ""))
+        other = before if before and before != actor.name else None
+        tx.event("task.claimed", tid, actor.name + (f", taken from {other}" if other else ""))
         task = tx.require(tid)
-    taken = f"; taken from {before}, who is told" if before else ""
+    taken = f"; taken from {other}, who is told" if other else ""
     return _result(tid, f"{tid} held by {actor.name}; worktree {task['worktree']}{taken}", fl, next=nxt,
-                   wake=[before] if before else None)
+                   wake=[other] if other else None)
 
 
-def release(store: Store, actor: Actor, tid: str, to_scientist: bool = False) -> dict:
-    """The coordinator releases a queued task to the session it goes to (3.2): a hypothesis or phase task to its
-    scientist, a public preparation task to its researcher; its branch and worktree are made now. One waiting on
-    unaccepted tasks stays unassigned until rl task accept of the last of them. --to scientist hands a blocked public
-    preparation task to a short scientist session (6.4). An approval asked on the task and not given is flagged."""
+def release(store: Store, actor: Actor, tid: str) -> dict:
+    """The coordinator releases a queued task to the session it goes to (3.2): a hypothesis task to the scientist of
+    its hypothesis (a prep task of its own to a researcher); its branch and worktree are made now. One waiting on
+    unaccepted tasks stays unassigned until rl task accept of the last of them. An approval asked on the task and
+    not given is flagged."""
     fl = _check(actor, "coordinator", what="releasing a task")
     with store.write() as tx:
         task = tx.require(tid, "Task")
-        if to_scientist:
-            if task["kind"] != "prep" or task["creator"] != "coordinator":
-                raise RLError("INVALID", "--to scientist is for a public preparation task")
-            who = session_name("scientist", tid)
-            if task.get("scientist_session") != who:
-                tx.update(tid, {"scientist_session": who, "revision": task["revision"] + 1})
-                tx.event("task.to_scientist", tid, "handed to a short scientist session")
-            fl.write(tx, tid)
-            return _result(tid, f"{tid} handed to {who}", fl, wake=[who])
         if task["state"] != "queued":
             raise RLError("CONFLICT", f"{tid} is {task['state']}, not queued: it was released already")
         why = approval_problem(tx, tid)
@@ -266,18 +259,13 @@ def release(store: Store, actor: Actor, tid: str, to_scientist: bool = False) ->
 
 
 def cancel(store: Store, actor: Actor, tid: str, reason: str) -> dict:
-    """The task's creator or the coordinator cancels a task (anyone else is flagged); its idle sessions close, a
-    busy one is told (3.3). A released hypothesis task usually stops through its scientist's stop conclusion."""
+    """Cancel a task; its idle sessions close, a busy one is told (3.3). A released hypothesis task usually stops
+    through its scientist's stop conclusion."""
     fl = _check(actor, "coordinator", "scientist", what="cancelling a task")
     with store.write() as tx:
         task = tx.require(tid, "Task")
         if task["state"] in TASK_DONE:
             raise RLError("CONFLICT", f"{tid} is already {task['state']}")
-        if actor.name not in (task["creator"], task.get("scientist_session"), "coordinator"):
-            fl.add("not-holder", f"{tid} was made by {task['creator']}; {actor.name} cancelled it")
-        elif actor.role == "coordinator" and task["kind"] == "hypothesis" and task["state"] != "queued":
-            fl.add("not-holder", f"the coordinator cancelled the released {tid}; a hypothesis task usually stops "
-                                 "through its scientist's stop conclusion")
         tx.update(tid, {"state": "cancelled", "cancel_reason": reason, "revision": task["revision"] + 1})
         fl.write(tx, tid)
         tx.event("task.cancelled", tid, reason)
@@ -334,8 +322,6 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
     with store.read() as tx:
         task = tx.require(tid, "Task")
         command = test_command(tx, task)
-    if task.get("holder") != actor.name:
-        fl.add("not-holder", f"{tid} is held by {task.get('holder') or 'nobody'}; {actor.name} tested it")
     warnings = []
     if not command:
         raise RLError("INVALID", f"{tid} has no test command: set the experiment's --semantic-tests (execute) or the "
@@ -446,9 +432,10 @@ def review_flags(store: Store, tx: Tx, tid: str, commit: str, fl: Flags) -> None
 
 
 def answerer(tx: Tx, task: dict) -> str:
-    """Who answers a task's blocker and receives its delivery: its creator; for a public preparation task handed to
-    a scientist, that scientist."""
-    if task["creator"] == "coordinator" and task.get("scientist_session"):
+    """Who answers a task's blocker and receives its delivery: the one who made it, so the scientist of its
+    hypothesis; the coordinator for a prep task of its own (in older records, the scientist such a public preparation
+    task was handed to)."""
+    if task["kind"] == "prep" and task["creator"] == "coordinator" and task.get("scientist_session"):
         return task["scientist_session"]
     return task["creator"]
 
@@ -474,9 +461,10 @@ def _add_after(out: dict, after: dict) -> None:
 
 
 def _after_accept(store: Store, tid: str) -> dict:
-    """What an accepted task hands on (3.2, 3.3): the tasks that waited on it and now wait on nothing (a released one
-    is given to the session it goes to; a scientist's is its creator's to claim), the sessions whose work ended,
-    and the next steps the coordinator would otherwise miss (4)."""
+    """What an accepted task hands on (3.2, 3.3): the tasks that waited on it and now wait on nothing (a released or
+    dispatched one gets its branch from the mainline, which has its prerequisites now, and goes to its session; one
+    not handed on yet is its creator's to claim or dispatch; one worked on already is told to merge the mainline),
+    the sessions whose work ended, and the next steps the coordinator would otherwise miss (4)."""
     wake, nxt, notes = [], [], []
     with store.read() as tx:
         task = tx.require(tid, "Task")
@@ -499,17 +487,28 @@ def _after_accept(store: Store, tid: str) -> dict:
                 wake.append(claimant(d))
         elif d["state"] == "open" and not d.get("holder"):
             wake.append(d["creator"])
-            notes.append(f"{d['id']} waits on nothing now: {d['creator']} claims it")
+            notes.append(f"{d['id']} waits on nothing now: {d['creator']} claims or dispatches it")
+        elif d["state"] == "open" and not d.get("worktree"):  # dispatched while it waited: its researcher's now
+            try:
+                with store.write() as tx:
+                    fresh = tx.require(d["id"], "Task")
+                    if fresh["state"] == "open" and fresh.get("holder") and not fresh.get("worktree"):
+                        tx.update(d["id"], _claim_changes(tx, store, fresh, fresh["holder"]))
+                        tx.event("task.claimed", d["id"], f"{fresh['holder']}, its prerequisites accepted")
+                notes.append(f"{d['id']} goes to {d['holder']}")
+            except RLError as exc:
+                notes.append(f"{d['id']} not handed on ({exc.message[:200]}): {d['holder']} claims it")
+            wake.append(d["holder"])
         elif d.get("holder"):
-            nxt.append(f"{d['id']} ({d['holder']}) was taken before {tid} was accepted: merge the mainline into "
+            nxt.append(f"{d['id']} ({d['holder']}) was started before {tid} was accepted: merge the mainline into "
                        f"{gitops.branch_name(d['id'])}")
             wake.append(d["holder"])
     if task["kind"] == "hypothesis":
         with store.read() as tx:
             for ph in [e["id"] for e in tx.out(tid, "in_phase")]:
                 if phase_ended(tx, ph):
-                    nxt.append(f"{ph}'s hypothesis tasks have all ended: make and release its phase conclusion task "
-                               f"(rl task create --kind phase --phase {ph} ..)")
+                    nxt.append(f"{ph}'s hypothesis tasks have all ended: write its conclusion (rl decide --kind "
+                               f"phase --targets {ph} --rationale ..)")
             for h in [e["id"] for e in tx.out(tid, "targets")]:
                 for p in tx.out(h, "derived_from"):
                     parent = tx.get(p["id"], "Hypothesis")
@@ -524,21 +523,22 @@ def _after_accept(store: Store, tid: str) -> dict:
 def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> dict:
     """Hand a task to its researcher (3.2): an execute task's design commit (its committed head) is sealed now
     (4.6), with a manifest that parses. Usually its tests pass and a review covers the commit; when not, it is
-    dispatched all the same and flagged (untested, unreviewed, open-findings), as it is when its prerequisites are not
-    accepted yet (prerequisite) or when someone other than its holder dispatches it."""
+    dispatched all the same and flagged (untested, unreviewed, open-findings). A task whose prerequisites are not
+    accepted yet is handed on without opening its researcher's session (ownership design 3.5): the researcher is
+    written on it now, and rl task accept of the last prerequisite makes its branch from the mainline, which has
+    the prerequisites then, and tells the researcher. A session opens for work that can start."""
     fl = _check(actor, "scientist", what="dispatching a task")
     _note(note, fl)
     with store.read() as tx:
         task = tx.require(tid, "Task")
     if task["kind"] not in ("execute", "prep"):
         raise RLError("INVALID", f"{task['kind']} tasks are not dispatched")
-    if task["state"] not in ("open", "active", "blocked") or (task["state"] == "open" and task.get("holder")):
+    if task["state"] not in ("open", "active", "blocked") or (task["state"] == "open" and task.get("holder")
+                                                              and task.get("worktree")):
         raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is dispatched while it is worked on")
     if not task.get("worktree") and task["kind"] == "execute":
         raise RLError("INVALID", f"{tid} has no worktree, so no committed design to seal: rl task claim {tid}, "
                                  "commit the design, then dispatch")
-    if task.get("holder") and task.get("holder") != actor.name:
-        fl.add("not-holder", f"{tid} is held by {task.get('holder') or 'nobody'}; {actor.name} dispatched it")
     warnings = []
     commit = None
     if task["kind"] == "execute":
@@ -549,14 +549,14 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
     with store.write() as tx:
         task = tx.require(tid, "Task")
         waiting = waits_on(tx, tid)
-        if waiting:
-            fl.add("prerequisite", f"dispatched before {', '.join(waiting)} was accepted: merge the mainline into the "
-                                   "branch when it is")
-        if not task.get("worktree"):  # a prep task handed on before anyone claimed it: its worktree now
-            tx.update(tid, _claim_changes(tx, store, task, researcher))
-            task = tx.require(tid, "Task")
-        changes = {"state": "active", **_hold(tx, task, researcher), "dispatch_note": note,
-                   "revision": task["revision"] + 1}
+        if waiting and not task.get("worktree"):  # its branch is made when its prerequisites are in the mainline
+            changes = {**_hold(tx, task, researcher), "dispatch_note": note, "revision": task["revision"] + 1}
+        else:
+            if not task.get("worktree"):  # a prep task handed on before anyone claimed it: its worktree now
+                tx.update(tid, _claim_changes(tx, store, task, researcher))
+                task = tx.require(tid, "Task")
+            changes = {"state": "active", **_hold(tx, task, researcher), "dispatch_note": note,
+                       "revision": task["revision"] + 1}
         if task["kind"] == "execute":
             exp = task_experiment(tx, tid)
             missing = [k for k in ("manifest_path", "semantic_tests") if not exp.get(k)]
@@ -584,24 +584,28 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
         tx.update(tid, changes)
         fl.write(tx, tid)
         tx.event("task.dispatched", tid, note or "")
-    return _result(tid, f"{tid} dispatched to {researcher}" + (f"; design {commit[:12]} sealed" if commit else "")
-                   + (_manifest_note(store, tid, commit) if commit else ""), fl, warnings=warnings, wake=[researcher])
+    sealed = (f"; design {commit[:12]} sealed" if commit else "") + (_manifest_note(store, tid, commit) if commit
+                                                                     else "")
+    if waiting:  # no session yet: rl task accept of the last prerequisite tells the researcher
+        return _result(tid, f"{tid} goes to {researcher} when {', '.join(waiting)} is accepted: no session is "
+                            f"opened before its work can start (to start it now: rl session open {researcher})"
+                            f"{sealed}", fl, warnings=warnings)
+    return _result(tid, f"{tid} dispatched to {researcher}{sealed}", fl, warnings=warnings, wake=[researcher])
 
 
 # -- blockers -------------------------------------------------------------------------------------------------
 
 
 def block(store: Store, actor: Actor, tid: str, reason: str, note: str) -> dict:
-    """A researcher stops on a design or mandate problem, or only asks what something means (8.2); its creator is
-    told."""
+    """A researcher stops on something another has to decide: a design or mandate problem, or a question about what
+    is meant (8.2); the one who answers for the task is told. Waiting for another task is no blocker: the holder
+    records the dependency (rl link T-x depends_on T-y) and is told when it is accepted."""
     fl = _check(actor, "researcher", what="blocking a task")
     _note(note, fl)
     with store.write() as tx:
         task = tx.require(tid, "Task")
         if task["state"] != "active":
             raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is blocked while it is worked on")
-        if task.get("holder") != actor.name:
-            fl.add("not-holder", f"{tid} is held by {task.get('holder')}; {actor.name} blocked it")
         tx.update(tid, {"state": "blocked", "block_reason": reason, "block_note": note, "answer_note": None,
                         "revision": task["revision"] + 1})
         fl.write(tx, tid)
@@ -611,16 +615,14 @@ def block(store: Store, actor: Actor, tid: str, reason: str, note: str) -> dict:
 
 
 def answer(store: Store, actor: Actor, tid: str, text: str) -> dict:
-    """The scientist (or the short scientist session of a public prep task) answers a blocker; the task goes back to
-    its researcher, who is told. A changed design is a new experiment revision written before this answer."""
+    """A blocker is answered, usually by the one who made the task (its scientist; the coordinator for a prep task
+    of its own); the task goes back to its researcher, who is told. A changed design is a new experiment revision
+    written before this answer."""
     fl = _check(actor, "scientist", what="answering a blocker")
     with store.write() as tx:
         task = tx.require(tid, "Task")
         if task["state"] != "blocked":
             raise RLError("CONFLICT", f"{tid} is {task['state']}, not blocked")
-        if actor.name not in (task["creator"], task.get("scientist_session")) and \
-                (hypothesis_task_of(tx, task) or {}).get("holder") != actor.name:
-            fl.add("not-holder", f"{tid}'s blockers go to {answerer(tx, task)}; {actor.name} answered")
         live = task_experiment(tx, tid) if task["kind"] == "execute" else None
         sealed = task.get("sealed_design") or {}
         if live and sealed and live["revision"] != sealed.get("revision"):
@@ -639,15 +641,12 @@ def answer(store: Store, actor: Actor, tid: str, text: str) -> dict:
 
 
 def set_prep(store: Store, actor: Actor, tid: str, requirement: str | None, done_check: str | None) -> dict:
-    """The maker of a prep task (or the short scientist session of a public one) changes its requirement or done
-    check."""
+    """A prep task's requirement or done check is changed, usually by its maker."""
     fl = _check(actor, "scientist", "coordinator", what="changing a preparation task")
     with store.write() as tx:
         task = tx.require(tid, "Task")
         if task["kind"] != "prep":
             raise RLError("INVALID", f"{tid} is a {task['kind']} task, not a preparation task")
-        if actor.name not in (task["creator"], task.get("scientist_session")):
-            fl.add("not-holder", f"{tid} was made by {task['creator']}; {actor.name} changed it")
         tx.update(tid, {k: v for k, v in (("requirement", requirement), ("done_check", done_check)) if v})
         fl.write(tx, tid)
         tx.event("task.prep_changed", tid, f"requirement/done check changed by {actor.name}")
@@ -666,8 +665,6 @@ def deliver(store: Store, actor: Actor, tid: str, conclusion: str | None = None,
     _note(note, fl)
     if task["state"] not in ("active", "blocked") or not task.get("worktree"):
         raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is delivered while it is worked on")
-    if task.get("holder") != actor.name:
-        fl.add("not-holder", f"{tid} is held by {task.get('holder') or 'nobody'}; {actor.name} delivered it")
     if work:
         return _deliver_work(store, actor, tid, conclusion, limitations, list(outputs), reusable, note, fl,
                              task["revision"])
@@ -734,8 +731,7 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
         elif now["state"] == "delivered":  # its tests fail on the merge commit: the coordinator decides
             out["wake"] = [decider(now)]
     elif public:
-        out["summary"] += (f"; not accepted on delivery since its done check does not pass: {to} accepts it or "
-                           "returns it" + (", or hands it to a scientist" if to == "coordinator" else ""))
+        out["summary"] += f"; not accepted on delivery since its done check does not pass: {to} accepts it or returns it"
     return out
 
 
@@ -796,9 +792,9 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
 
 
 def accept(store: Store, actor: Actor, tid: str, force: bool = False, reason: str | None = None) -> dict:
-    """The creator accepts a delivery, which merges it (6.5): a scientist the execute and prep tasks it made, the
-    coordinator the hypothesis and phase tasks (anyone else is flagged). Run again on an acceptance in progress, it
-    goes on with it. --force --reason moves the mainline although the tests on the merge commit fail (the one
+    """A delivery is accepted, which merges it (6.5): usually by the one who made the task, a scientist the execute
+    and prep tasks under its hypothesis, the coordinator the hypothesis tasks. Run again on an acceptance in
+    progress, it goes on with it. --force --reason moves the mainline although the tests on the merge commit fail (the one
     forced step, 5.1); a merge conflict is never forced."""
     if force and not reason:
         raise RLError("INVALID", "--force moves the mainline past failing tests: say why (--reason ..)")
@@ -822,8 +818,6 @@ def accept(store: Store, actor: Actor, tid: str, force: bool = False, reason: st
         resumed.append(f"{tid}'s acceptance was interrupted before the mainline moved: it starts again")
     if task["state"] != "delivered":
         raise RLError("CONFLICT", f"{tid} is {task['state']}, not delivered")
-    if actor.name not in (task["creator"], task.get("scientist_session"), "coordinator"):
-        fl.add("not-holder", f"{tid} was made by {task['creator']}, who accepts it; {actor.name} did")
     if fl:
         with store.write() as tx:
             fl.write(tx, tid)
@@ -1180,8 +1174,6 @@ def return_task(store: Store, actor: Actor, tid: str, reason: str) -> dict:
         task = tx.require(tid, "Task")
         if task["state"] != "delivered":
             raise RLError("CONFLICT", f"{tid} is {task['state']}, not delivered")
-        if actor.name not in (task["creator"], task.get("scientist_session"), "coordinator"):
-            fl.add("not-holder", f"{tid} was made by {task['creator']}; {actor.name} returned it")
         tx.update(tid, {"state": "active", "return_note": reason, "merge_state": None,
                         "revision": task["revision"] + 1})
         fl.write(tx, tid)
@@ -1193,8 +1185,8 @@ def return_task(store: Store, actor: Actor, tid: str, reason: str) -> dict:
 
 
 def phase_create(store: Store, actor: Actor, title: str, budget: str | None, tasks: list[str] = ()) -> dict:
-    """A phase: the hypothesis tasks it holds (the first phase also the public preparation tasks) and a budget that
-    is only shown (7.5). As many tasks run at once as the coordinator releases."""
+    """A phase: the hypothesis tasks it groups and a budget that is only shown (7.5). As many tasks run at once as
+    the coordinator releases. Its conclusion is the coordinator's decision (rl decide --kind phase)."""
     fl = _check(actor, "coordinator", what="making a phase")
     with store.write() as tx:
         ph = tx.next_id("Phase")
@@ -1244,14 +1236,12 @@ def ask(store: Store, actor: Actor, stuck: str, options: str, recommend: str, co
     a task, e.g. a hypothesis task predicted to go past the budget set at the start (7.2)."""
     fl = _check(actor, *(("coordinator",) if kind == "approval" else ("scientist", "coordinator")),
                 what="asking the user to approve" if kind == "approval" else "a decision request")
-    task_id = task_id or actor.subject
-    if not task_id:
-        raise RLError("INVALID", "a request is made on a task (--task T-x)")
     to_user = kind == "approval" or actor.role == "coordinator"
     with store.write() as tx:
-        task = tx.require(task_id, "Task")
-        if kind == "decision" and actor.role == "scientist" and task["kind"] not in ("hypothesis", "tree"):
-            fl.add("role", f"a decision request is made on a hypothesis task; {task_id} is {task['kind']}")
+        task_id = task_id or (task_of(tx, actor) or {}).get("id")
+        if not task_id:
+            raise RLError("INVALID", "a request is made on a task (--task T-x)")
+        tx.require(task_id, "Task")
         rq = tx.next_id("Ask")
         tx.create("Ask", {"id": rq, "kind": kind, "task_id": task_id, "by": actor.name,
                           "state": "forwarded" if to_user else "open", "stuck": stuck, "options": options,

@@ -1,3 +1,3 @@
 """Smooth Research: a lean research-records core shared by the Claude Code and Codex plugins."""
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"

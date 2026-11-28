@@ -68,9 +68,6 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
         task = tx.require(task_id, "Task")
         exp = task_design(tx, task_id)
         live = task_experiment(tx, task_id)
-    holder_ok = task.get("holder") == actor.name or (purpose == "merge-test" and actor.name == task["creator"])
-    if not holder_ok:
-        fl.add("not-holder", f"{task_id} is held by {task.get('holder') or 'nobody'}; {actor.name} registered a run")
     if purpose == "merge-test":
         if task["state"] != "merging" or not task.get("merge_commit"):
             raise RLError("CONFLICT", f"{task_id} is {task['state']}: a merge test is bound to an acceptance that "

@@ -86,7 +86,7 @@ def opened(store) -> dict[str, dict]:
         return {s["name"]: s for s in tx.all("Session") if s["status"] == "open"}
 
 
-S = "scientist-T-0002"
+S = "scientist-H1"
 
 
 def _coordinator_row(project, status, pane=None):
@@ -111,12 +111,12 @@ def test_a_gone_agent_ends_its_record_and_the_next_command_for_it_opens_it_again
     del fake.agents[first["herdr_pane"]]
     watch.beat(project)  # the observer opens nothing
     assert not [c for c in fake.calls if c[:2] == ("agent", "start")][1:]
-    flow.ok(rl("question", "--to", S, "--on", "T-0002", "--text", "which arm first?", who="coordinator"))
+    flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "which arm first?", who="coordinator"))
     again = opened(project)[S]
     assert again["id"] != first["id"] and again["conversations"] == 2
     assert "which arm first?" in fake.prompts[-1][1]
     with project.read() as tx:
-        assert tx.require("T-0002")["holder"] == S  # still its task
+        assert tx.require("T-0001")["holder"] == S  # still its task
 
 
 def test_a_session_being_started_is_left_to_its_opener(project, rl, fake):
@@ -162,11 +162,11 @@ def test_a_pane_id_that_now_holds_another_agent_is_left_alone(project, rl, fake)
     """After a herdr restart ids start again: the saved pane and tab may hold another project's agent."""
     flow.approved(project, rl)
     s = opened(project)[S]
-    fake.agents[s["herdr_pane"]]["name"] = "other1234-scientist-t-0002"
-    fake.tabs[s["herdr_tab"]] = "other1234-scientist-t-0002"
+    fake.agents[s["herdr_pane"]]["name"] = "other1234-scientist-h1"
+    fake.tabs[s["herdr_tab"]] = "other1234-scientist-h1"
     prompts = len(fake.prompts)
     watch.beat(project)
-    assert sessions.close(project, S, "test") == f"{S}: closed (test)"  # the record ends; the tab is not ours
+    assert sessions.close(project, S, "test").startswith(f"{S}: closed (test)")  # the record ends; the tab is not ours
     assert s["herdr_tab"] in fake.tabs
     assert not any(p == s["herdr_pane"] for p, _ in fake.prompts[prompts:])
     assert not any(c[:2] == ("tab", "close") for c in fake.calls)
@@ -289,7 +289,7 @@ def test_nothing_is_typed_into_a_dialog_herdr_reports_as_idle(project, rl, fake,
     screen = {"text": "Hooks need review\n1 hook is new or changed.\n› 1. Review hooks"}
     monkeypatch.setattr(herdr, "read", lambda target: screen["text"])
     fake.set(s["herdr_pane"], "idle")
-    out = flow.ok(rl("question", "--to", S, "--on", "T-0002", "--text", "which arm first?", who="coordinator"))
+    out = flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "which arm first?", who="coordinator"))
     mine = lambda: [t for p, t in fake.prompts if p == s["herdr_pane"]]  # noqa: E731
     assert "waits at a dialog" in out and len(mine()) == 1  # held: only the first prompt, before the dialog
     assert "Hooks need review" in opened(project)[S]["needs_decision"]

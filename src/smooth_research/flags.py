@@ -1,8 +1,10 @@
 """Process flags (design 2026-11-27, chapter 5).
 
-The CLI refuses only what it cannot record, or what would be recorded falsely. Every other rule of the process (who
-does a step, in which order, whether the user approved, whether tests and reviews were done, how long a note is) is
-followed by printing a reminder and writing a flag {code, text, at, by} on the record. A flag stops no later
+The CLI refuses only what it cannot record, or what would be recorded falsely. Every other rule of the process (in
+which order, whether the user approved, whether tests and reviews were done, how long a note is) is followed by
+printing a reminder and writing a flag {code, text, at, by} on the record. Who does a step is no rule: it is on the
+event (Event.actor) and is never flagged (ownership design 2026-11-28, 3.7); the role, not-holder and prerequisite
+flags of older records are still shown as they were written. A flag stops no later
 command: the reviewer, the coordinator and the user see it (rl show and the check lines, the receiver's pack and
 to-do notes, the research page, and the "not done by the process" part of rl status) and judge it.
 """
@@ -16,13 +18,10 @@ from .util import now_utc
 # The codes, with what each one says was skipped (the list grew out of sorting every refusal of the old CLI; the
 # design's appendix A lists where each one is written).
 CODES = {
-    "role": "done by a session of another role than the process names",
-    "not-holder": "done by a session other than the one the process names (the holder, the creator, the addressee)",
     "unapproved": "released or recorded without the user's approval, or against their answer",
     "untested": "handed on without a passing test of the commit",
     "unreviewed": "handed on, run or finalized without a review that covers it",
     "open-findings": "handed on, run or finalized with review findings still open",
-    "prerequisite": "taken or handed on before the tasks it depends on were accepted",
     "no-evidence": "delivered or decided without the evidence the process asks for",
     "no-verdict": "delivered without a final verdict or stop on each of its hypotheses",
     "open-children": "delivered with tasks under it still open",

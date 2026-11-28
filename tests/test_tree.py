@@ -47,10 +47,6 @@ hypotheses:
       lack: novelty
       basis: a textbook result (the variance of a mean)
       options: drop | go ahead
-prep:
-  - title: Simulator
-    requirement: src/sim.py with error(arm, seed, n)
-    done_check: python -c "print('ok')"
 questions:
   - Are 300 draws enough?
 """
@@ -85,9 +81,9 @@ def test_the_prompt_gives_the_rules_the_documents_the_tree_and_what_to_hand_back
     out = ok(rl("tree", "prompt", who=C))
     for text in ("What is a hypothesis", "is work under it", "docs/plan.md (read it whole)", "docs/constraints.md",
                  "No hypotheses are recorded yet", "research/tree-draft/tree.yaml", "rl tree check", "## Hand back",
-                 "doubt", "prep:", "questions:"):
+                 "doubt", "questions:", "A cheap first test", "when the test needs them"):
         assert text in out, text
-    assert "A draft already exists" not in out
+    assert "A draft already exists" not in out and "prep:" not in out
 
 
 def test_the_prompt_reads_other_documents_and_says_which_are_missing(project, rl):
@@ -110,7 +106,7 @@ def test_with_a_draft_the_prompt_says_to_change_it_as_the_user_said(project, rl)
 def test_check_passes_a_good_draft_and_records_nothing(project, rl):
     write_draft(project)
     out = ok(rl("tree", "check", who=C))
-    assert "no problems" in out and "3 hypotheses (1 with a doubt)" in out and "1 shared preparation" in out
+    assert "no problems" in out and "3 hypotheses (1 with a doubt)" in out and "preparation" not in out
     assert "no cost" not in out and "warning" not in out
     assert records(project, "Hypothesis") == [] and tree.has_draft(project.project)
 
@@ -126,15 +122,13 @@ hypotheses:
     parent: nowhere
     colour: red
     doubt: {lack: taste, basis: b}
-prep:
-  - title: t
 extra: 1
 """)
     code, _, err = rl("tree", "check", who=C)
     assert code == 1
     for text in ("why: missing", "looks like a recorded hypothesis", "kind: main or competing", "statement: missing",
                  "'colour' is not a field", "doubt.lack: novelty or feasibility", "doubt.options: missing",
-                 "prep[1].requirement: missing", "prep[1].done_check: missing", "'extra' is not a field",
+                 "'extra' is not a field",
                  "'nowhere' is neither"):
         assert text in err, text
     assert "no cost" in err  # warnings come along
@@ -158,7 +152,7 @@ def test_the_draft_names_its_parents_among_its_entries_without_a_circle(project,
 # -- record ---------------------------------------------------------------------------------------------------
 
 
-def test_record_writes_the_tree_its_decision_prep_and_the_approval_in_one_go(project, rl):
+def test_record_writes_the_tree_its_decision_and_the_approval_in_one_go_and_no_task(project, rl):
     write_draft(project)
     out = ok(rl("tree", "record", "--approval", "Looks good, go ahead", who=C))
     hyps = {h["title"]: h for h in records(project, "Hypothesis")}
@@ -175,15 +169,13 @@ def test_record_writes_the_tree_its_decision_prep_and_the_approval_in_one_go(pro
     with project.read() as tx:
         assert {e["id"] for e in tx.out(dec["id"], "decides")} == set(h["id"] for h in hyps.values())
         assert [e["id"] for e in tx.out(tails["id"], "derived_from") if e.get("primary")] == [main["id"]]
-    [prep] = records(project, "Task")
-    assert (prep["kind"], prep["state"], prep["creator"]) == ("prep", "queued", "coordinator")
-    assert prep["requirement"].startswith("src/sim.py") and prep["done_check"] == "python -c \"print('ok')\""
+    assert records(project, "Task") == []  # the work under a hypothesis is its scientist's (ownership 3.2)
     [ask] = records(project, "Ask")
     assert (ask["kind"], ask["state"], ask["answered_by"], ask["choice"]) == ("approval", "answered", "user", "approve")
     assert ask["answer"] == "Looks good, go ahead" and ask["decision_id"] == dec["id"] and not ask.get("task_id")
     assert not tree.draft_dir(project.project).exists()
     assert "flag:" not in out
-    assert "next: make a hypothesis task" in out and f"rl task release {prep['id']}" in out
+    assert "next: make a hypothesis task" in out and "preparation" not in out
     assert "usually release one hypothesis task" in out and "rl hypothesis keep|drop" in out
 
 
@@ -197,13 +189,24 @@ def test_record_without_the_approval_records_all_the_same_flagged_unapproved(pro
     assert records(project, "Ask") == []
 
 
-def test_record_by_another_session_is_flagged_not_refused(project, rl):
+def test_record_by_another_session_is_recorded_unflagged(project, rl):
     write_draft(project)
-    out = ok(rl("tree", "record", "--approval", "ok", who="scientist-T-0009"))
-    assert "flag: [role]" in out
+    out = ok(rl("tree", "record", "--approval", "ok", who="scientist-H9"))
+    assert "flag:" not in out
     [dec] = records(project, "Decision")
-    assert [f["code"] for f in dec["flags"]] == ["role"]
-    assert records(project, "Task")[0]["creator"] == "coordinator"  # a public prep task all the same
+    assert not dec.get("flags") and dec["author"] == "scientist-H9"
+
+
+def test_an_older_draft_with_prep_is_recorded_without_tasks(project, rl):
+    """better_muon's DOC-0002 carried prep items, which became public prep tasks nobody owned (ownership 1.1)."""
+    write_draft(project, DRAFT.replace("questions:", "prep:\n  - title: Simulator\n    requirement: src/sim.py\n"
+                                       "    done_check: python -c \"print('ok')\"\nquestions:"))
+    out = ok(rl("tree", "check", who=C))
+    assert "no problems" in out and "warning: prep: no tasks are made from it" in out
+    out = ok(rl("tree", "record", "--approval", "ok", who=C))
+    assert records(project, "Task") == [] and "prep" not in out.split("next:")[0].replace("warning: prep", "")
+    [dec] = records(project, "Decision")
+    assert "Simulator" in ok(rl("show", dec["rationale_ref"]))  # kept in the sealed draft for the scientists
 
 
 def test_a_refused_record_writes_nothing_and_keeps_the_draft(project, rl):
@@ -257,7 +260,7 @@ def test_the_research_page_draws_the_draft_as_a_draft(project, rl):
     ok(rl("view"))
     page = (project.project.root / "docs" / "research.html").read_text(encoding="utf-8")
     assert "建树草稿" in page and "草稿，还没有记录" in page and "The gain is seed luck" in page
-    assert "新颖性不足" in page and "Are 300 draws enough?" in page and "Simulator" in page
+    assert "新颖性不足" in page and "Are 300 draws enough?" in page and "共用的准备工作" not in page
     assert "rl view 刷新" in page and "rl resume" not in page
     ok(rl("tree", "record", "--approval", "ok", who=C))
     ok(rl("view"))
@@ -289,10 +292,10 @@ def test_any_session_adds_a_hypothesis_without_a_task(project, rl):
                 who="scientist-T-0007"))
     assert "candidate" in out and "flag:" not in out
     out = ok(rl("hypothesis", "add", "--title", "C", "--statement", "s", "--purpose", "p", who="researcher-T-0002"))
-    assert "flag: [role]" in out
+    assert "flag:" not in out
     hyps = {h["title"]: h for h in records(project, "Hypothesis")}
     assert hyps["B"]["label"] == "H1.1" and not hyps["A"].get("source")
-    assert [f["code"] for f in hyps["C"]["flags"]] == ["role"]
+    assert not hyps["C"].get("flags")
 
 
 def test_composite_is_no_longer_an_option(project, rl):
@@ -357,7 +360,7 @@ def test_the_coordinator_writes_a_route_decision_unflagged(project, rl):
     assert "flag:" not in out
     out = ok(rl("decide", "--kind", "verdict", "--targets", "H1", "--status", "supported", "--rationale", "r",
                 "--did", "d", "--means", "m", who=C))
-    assert "flag: [role]" in out and "next: rl review request D-0002 --kind conclusion" in out
+    assert "flag:" not in out and "next: rl review request D-0002 --kind conclusion" in out
 
 
 # -- the constraints draft, approved with the tree (design 2026-11-28, 4) -------------------------------------------

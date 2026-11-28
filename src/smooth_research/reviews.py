@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from . import documents, gitops
 from .flags import Flags
-from .roles import Actor, need, session_name
+from .roles import Actor, need, session_name, task_of
 from .schema import FINDING_CLOSED, TASK_DONE
 from .store import Store, Tx, label_of
 from .util import RLError, now_utc, short
@@ -315,8 +315,6 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
             warnings.append(f"{recheck_of} has ended ({why}): this opens a new round of up to {REVIEWS_PER_ROUND} "
                             "reviews instead")
         if current is None:
-            if owner and owner[0] != actor.name:
-                fl.add("not-holder", f"{owner[1]}; {actor.name} asked for its review")
             if not recheck_of:
                 live = [t for t in tx.all("Ticket", review_kind=kind) if t["kind"] == "review"
                         and not round_ended(tx, t) and _same_work(t, kind, task_id, target)]
@@ -326,9 +324,6 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
                                     "round")
             rv, what = _open(tx, actor, kind, task_id, target, entry, question)
         else:
-            author = round_author(tx, current)
-            if author != actor.name:
-                fl.add("not-holder", f"{current['id']} is {author}'s round; {actor.name} asked for its review")
             if current["status"] == "waiting":
                 rv, what = _retarget(tx, actor, current, entry)
             else:
@@ -513,8 +508,6 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
             raise RLError("INVALID", f"{rv} is an advice ticket: rl advise answer {rv} --doc ..")
         if t["status"] != "waiting":
             raise RLError("CONFLICT", f"{rv} is {t['status']}: no review of it waits for a verdict")
-        if actor.name != session_name("reviewer", rv):
-            fl.add("not-holder", f"{rv} is reviewer-{rv}'s round; {actor.name} answered it")
         passes = [dict(p) for p in t["passes"]]
         _check_at(t, passes[-1], at)
         units = _protected(tx, t)
@@ -605,11 +598,6 @@ def reject(store: Store, actor: Actor, ref: str, reason: str) -> dict:
             raise RLError("CONFLICT", f"{ref} is {f['status']} already" + (
                 f" ({(f.get('rejected') or {}).get('reason')})" if f["status"] == "rejected" else "")
                 + ": a recorded answer is not rewritten; discuss it (rl discuss) instead")
-        author = round_author(tx, t)
-        owner = finding_owner(tx, t, f)
-        if actor.name not in (author, owner):
-            fl.add("not-holder", f"{ref} is for {owner}" + (f" or {author}" if author != owner else "")
-                   + f"; {actor.name} rejected it")
         f.update(status="rejected", rejected={"by": actor.name, "at": now_utc(), "reason": reason})
         tx.update(rv, {"findings": items})
         written = fl.write(tx, rv)
@@ -643,7 +631,8 @@ def consult(store: Store, actor: Actor, question: str) -> dict:
     need(actor, "scientist", what="a consultation", flags=fl)
     with store.write() as tx:
         ad = tx.next_id("Ticket", "AD")
-        task = actor.subject if actor.subject and actor.subject.startswith("T-") else None
+        found = task_of(tx, actor)
+        task = found["id"] if found else None
         tx.create("Ticket", {"id": ad, "kind": "advice", "status": "waiting", "advice_kind": "consult",
                              "task_id": task, "requested_by": actor.name, "question": question})
         written = fl.write(tx, ad)
@@ -663,8 +652,6 @@ def advise(store: Store, actor: Actor, ad: str, answer_doc: str) -> dict:
             raise RLError("INVALID", f"{ad} is a review round: rl review answer {ad} ..")
         if t["status"] != "waiting":  # its answer is recorded: a second one would rewrite it
             raise RLError("CONFLICT", f"{ad} is {t['status']}: its answer is recorded ({t.get('answer_ref') or '-'})")
-        if actor.name != session_name("advisor", ad):
-            fl.add("not-holder", f"{ad} is advisor-{ad}'s; {actor.name} answered it")
         ref = documents.register(tx, prep, ad)
         tx.update(ad, {"status": "closed", "answer_ref": ref, "answered_at": now_utc()})
         written = fl.write(tx, ad)

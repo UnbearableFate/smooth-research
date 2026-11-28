@@ -13,10 +13,10 @@ from .cards import card
 from .flags import line as flagline
 from .research import brief, task_design, task_experiment, tree_lines
 from .reviews import REVIEWS_PER_ROUND, blocking, open_findings, round_ended, target_text, task_rounds
-from .roles import Actor, parse
+from .roles import Actor, parse, task_of
 from .schema import TASK_DONE
 from .store import Store, Tx
-from .tasks import phase_tasks, schedule_lines, work_dir
+from .tasks import phase_tasks, schedule_lines, waits_on, work_dir
 from .usage_view import task_usage_short, usage_line
 from .util import RLError, now_utc
 from .verify import hypothesis_lines, task_lines
@@ -145,10 +145,12 @@ def _task_card(store: Store, tx: Tx, t: dict) -> list[str]:
                 "merge_note", "worktree", "branch"):
         if t.get(key) not in (None, ""):
             lines.append(f"{key}: {_worktree(store, t) if key == 'worktree' else t[key]}")
-    waiting = [e["id"] for e in tx.out(t["id"], "depends_on") if tx.require(e["id"])["state"] != "accepted"]
+    waiting = waits_on(tx, t["id"])
     if waiting:
-        lines.append(f"waits on {', '.join(waiting)} (not accepted yet): merge the mainline into the branch once "
-                     "it is")
+        lines.append(f"waits on {', '.join(waiting)} (not accepted yet): " + (
+            "do what does not need it, then end your turn; when it is accepted you are told: merge the mainline "
+            "into the branch then" if t.get("worktree") else "its branch is made from the mainline when it is "
+            "accepted, and its holder is told"))
     lines += [f"flag: {flagline(f)}" for f in t.get("flags") or []]
     return lines
 
@@ -178,7 +180,10 @@ def _compute(store: Store) -> list[str]:
 
 
 def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], bool]]:
-    t = tx.require(actor.subject, "Task")
+    t = task_of(tx, actor)
+    if t is None:
+        raise RLError("NOT_FOUND", f"{actor.name} works on no task: no hypothesis task tests {actor.subject} (the "
+                                   "coordinator makes and releases one: rl task create --kind hypothesis ..)")
     fetch = ("Fetch by id", ["rl show EV-x|RV-x|AD-x|D-x · rl task check T-x · rl paper search ..",
                              f"Your documents go in {work_dir(t['id'])}/ in your worktree; commit them."], False)
     if t["kind"] == "tree":  # older records: the tree is drafted by the coordinator's subagent now (7.2)
@@ -211,9 +216,12 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
                   f"{h.get('purpose') or '-'}" + (" · composite" if h.get("composite") else "")]
         cardl += source_lines(store, h)
         cardl += [f"  flag: {flagline(f)}" for f in h.get("flags") or []]
-    cardl += ["How you test it is yours to decide (7.3): the work it takes is tasks under this one (prep tasks for "
-              "engineering, execute tasks for experiments; --depends-on for their order; many at once), not new "
-              "hypotheses. A result that raises a new question may become a candidate hypothesis."]
+    cardl += ["How you test it is yours to decide: step by step, from the cheapest test that could settle it "
+              "(a small run, a feasibility check) to larger ones, at the least time and compute that proves or "
+              "refutes it. A detailed plan is a reference, not a script. Make a task when its work is at hand and "
+              "dispatch it to a researcher (a cheaper model; do one yourself only when handing it over costs more "
+              "than doing it); engineering that builds on itself is one task, or ordered with --depends-on. A "
+              "result that raises a new question may become a candidate hypothesis."]
     mine = {h["id"] for h in hyps}
     mark = {}
     for h in hyps:

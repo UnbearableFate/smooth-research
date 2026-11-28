@@ -63,10 +63,6 @@ hypotheses:
     purpose: whether averaging is worth it
     source: docs/plan.md § Averaging
     cost: about 0.01 cpu·h
-prep:
-  - title: Python check
-    requirement: a python3 that runs the simulator
-    done_check: python3 -c "print('ok')"
 """
 
 
@@ -86,8 +82,8 @@ None.
 
 def tree(store, rl, draft: str = DRAFT, constraints: str | None = CONSTRAINTS) -> None:
     """The coordinator's subagent drafts a one-hypothesis tree and the constraints, the user approves them, the
-    coordinator records them: H-0001, its route decision D-0001, the queued public prep task T-0001, the
-    constraints (docs/constraints.md) and the approval RQ-0001."""
+    coordinator records them: H-0001 (label H1), its route decision D-0001, the constraints (docs/constraints.md)
+    and the approval RQ-0001. No task is made."""
     path = tree_draft.draft_path(store.project)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(draft, encoding="utf-8")
@@ -98,25 +94,25 @@ def tree(store, rl, draft: str = DRAFT, constraints: str | None = CONSTRAINTS) -
 
 
 def approved(store, rl) -> None:
-    """The coordinator queues the hypothesis task T-0002 in a phase and releases it: scientist-T-0002 holds it."""
+    """The coordinator queues the hypothesis task T-0001 in a phase and releases it: scientist-H1 holds it."""
     tree(store, rl)
     c = "coordinator"
     ok(rl("phase", "create", "--title", "Phase 1", who=c))
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope",
           "about 1 cpu·h", "--reason", "the only one", "--phase", "PH-0001", who=c))
-    ok(rl("task", "release", "T-0002", who=c))
+    ok(rl("task", "release", "T-0001", who=c))
 
 
 def designed(store, rl) -> None:
-    """The scientist designs an experiment and its execute task T-0003 (held at once), commits code, tests."""
+    """The scientist designs an experiment and its execute task T-0002 (held at once), commits code, tests."""
     approved(store, rl)
-    s = "scientist-T-0002"
+    s = "scientist-H1"
     ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--rationale", "simulate", who=s))
     ok(rl("experiment", "add", "--title", "Sim", "--question", "is mean3 better?", "--hypotheses", "H-0001",
           "--motivated-by", "D-0002", who=s))
     ok(rl("task", "create", "--kind", "execute", "--title", "Run sim", "--experiment", "E-0001", "--estimate",
           "0.01 cpu·h", who=s))
-    wt = worktree(store, "T-0003")
+    wt = worktree(store, "T-0002")
     (wt / "src" / "avg").mkdir(parents=True, exist_ok=True)
     (wt / "src" / "avg" / "sim.py").write_text(SIM)
     (wt / "src" / "avg" / "test_sim.py").write_text(TEST)
@@ -125,7 +121,7 @@ def designed(store, rl) -> None:
     git(wt, "commit", "-qm", "design")
     ok(rl("experiment", "set", "E-0001", "--manifest", "src/avg/arms.yaml", "--protected", "src/avg/sim.py::error",
           "--semantic-tests", "cd src/avg && python3 test_sim.py", who=s))
-    ok(rl("task", "test", "T-0003", who=s))
+    ok(rl("task", "test", "T-0002", who=s))
 
 
 def head(store, tid: str) -> str:
@@ -133,24 +129,24 @@ def head(store, tid: str) -> str:
 
 
 def dispatched(store, rl) -> None:
-    """The design review RV-0001 passes at the tested commit; the scientist dispatches T-0003 to researcher-T-0003."""
+    """The design review RV-0001 passes at the tested commit; the scientist dispatches T-0002 to researcher-T-0002."""
     designed(store, rl)
-    ok(rl("review", "request", "T-0003", who="scientist-T-0002"))
-    ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", head(store, "T-0003")[:12],
+    ok(rl("review", "request", "T-0002", who="scientist-H1"))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", head(store, "T-0002")[:12],
           who="reviewer-RV-0001"))
-    ok(rl("task", "dispatch", "T-0003", "--note", "both arms", who="scientist-T-0002"))
+    ok(rl("task", "dispatch", "T-0002", "--note", "both arms", who="scientist-H1"))
 
 
 def run_arm(store, rl, arm: str, seed: int = 0, minutes: float = 1) -> str:
     """The researcher registers, runs and records one evidence run; returns its result id."""
-    r = "researcher-T-0003"
+    r = "researcher-T-0002"
     k = 3 if arm == "mean3" else 1
-    code, out, err = rl("--json", "run", "register", "--task", "T-0003", "--request-id", f"r-{arm}-{seed}", "--arm",
+    code, out, err = rl("--json", "run", "register", "--task", "T-0002", "--request-id", f"r-{arm}-{seed}", "--arm",
                         arm, "--seed", seed, "--config", json.dumps({"k": k}), "--minutes", minutes, who=r)
     assert code == 0, err
     att = json.loads(out)["attempt"]
-    wt = worktree(store, "T-0003")
-    out_file = wt / "research" / "work" / "T-0003" / f"{arm}-{seed}.json"
+    wt = worktree(store, "T-0002")
+    out_file = wt / "research" / "work" / "T-0002" / f"{arm}-{seed}.json"
     out_file.parent.mkdir(parents=True, exist_ok=True)
     import subprocess
     subprocess.run(["python3", "sim.py", "--arm", arm, "--seed", str(seed), "--out", str(out_file)],
@@ -165,26 +161,26 @@ def run_arm(store, rl, arm: str, seed: int = 0, minutes: float = 1) -> str:
 def delivered(store, rl) -> None:
     """The researcher runs both arms, writes evidence, commits outputs and delivers."""
     dispatched(store, rl)
-    r = "researcher-T-0003"
+    r = "researcher-T-0002"
     res = [run_arm(store, rl, "single"), run_arm(store, rl, "mean3")]
-    ok(rl("evidence", "add", "--task", "T-0003", "--summary", "mean3 error lower", "--level", "diagnostic",
+    ok(rl("evidence", "add", "--task", "T-0002", "--summary", "mean3 error lower", "--level", "diagnostic",
           "--results", ",".join(res), who=r))
-    wt = worktree(store, "T-0003")
-    git(wt, "add", "research/work/T-0003")
+    wt = worktree(store, "T-0002")
+    git(wt, "add", "research/work/T-0002")
     git(wt, "commit", "-qm", "results")
-    ok(rl("task", "deliver", "T-0003", "--conclusion", "mean3 lowers the error (EV-0001)", "--limitations",
-          "one seed", "--outputs", "research/work/T-0003/mean3-0.json", who=r))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "mean3 lowers the error (EV-0001)", "--limitations",
+          "one seed", "--outputs", "research/work/T-0002/mean3-0.json", who=r))
 
 
 def concluded(store, rl) -> None:
-    """The scientist accepts T-0003, writes the verdict D-0003, gets it reviewed (RV-0002), finalizes it and
-    delivers the hypothesis task T-0002."""
+    """The scientist accepts T-0002, writes the verdict D-0003, gets it reviewed (RV-0002), finalizes it and
+    delivers the hypothesis task T-0001."""
     delivered(store, rl)
-    s = "scientist-T-0002"
-    ok(rl("task", "accept", "T-0003", who=s))
+    s = "scientist-H1"
+    ok(rl("task", "accept", "T-0002", who=s))
     ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
           "--supports", "EV-0001", "--did", "simulated both arms", "--means", "averaging helps here", who=s))
     ok(rl("review", "request", "D-0003", who=s))
     ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", "D-0003", who="reviewer-RV-0002"))
     ok(rl("decide", "--final", "D-0003", who=s))
-    ok(rl("task", "deliver", "T-0002", "--conclusion", "averaging helps", who=s))
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "averaging helps", who=s))

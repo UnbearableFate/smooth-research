@@ -28,7 +28,7 @@ def types(store, who) -> list[str]:
 
 
 def released(store, rl) -> None:
-    """One hypothesis, a phase, its hypothesis task T-0001 released to scientist-T-0001."""
+    """One hypothesis, a phase, its hypothesis task T-0001 released to scientist-H1."""
     c = "coordinator"
     ok(rl("hypothesis", "add", "--title", "Averaging helps", "--statement", "mean of 3 beats 1", "--purpose",
           "whether averaging is worth it", who=c))
@@ -52,15 +52,16 @@ def test_release_gives_the_task_to_its_session_with_a_worktree(project, rl):
     released(project, rl)
     with project.read() as tx:
         t = tx.require("T-0001")
-    assert t["state"] == "active" and t["holder"] == "scientist-T-0001" and t["worktree"]
-    assert "hypothesis-task" in types(project, "scientist-T-0001")
+    assert t["state"] == "active" and t["holder"] == "scientist-H1" and t["worktree"]
+    assert "hypothesis-task" in types(project, "scientist-H1")
 
 
 def test_researcher_T_0009_active_prerequisite_inbox(project, rl):
-    """researcher-T-0009-active-prerequisite-inbox: a task handed on before its prerequisite is accepted is
-    flagged, its card says whom it waits on, and accepting the prerequisite tells its holder."""
+    """researcher-T-0009-active-prerequisite-inbox, and ownership design 3.5: a task dispatched before its
+    prerequisite is accepted records its researcher and opens nothing (no flag, no item, no worktree); accepting
+    the prerequisite makes its branch from the mainline, which has the prerequisite, and tells the researcher."""
     released(project, rl)
-    s = "scientist-T-0001"
+    s = "scientist-H1"
     ok(rl("task", "create", "--kind", "prep", "--title", "data", "--requirement", "data", "--done-check", "true",
           who=s))
     out = ok(rl("task", "create", "--kind", "prep", "--title", "more", "--requirement", "x", "--done-check", "true",
@@ -68,11 +69,14 @@ def test_researcher_T_0009_active_prerequisite_inbox(project, rl):
     assert "waits on T-0002" in out
     with project.read() as tx:
         assert tx.require("T-0003")["state"] == "open" and not tx.require("T-0003").get("worktree")
-    out = ok(rl("task", "dispatch", "T-0003", who=s))
-    assert "flag: [prerequisite]" in out and flags_of(project, "T-0003") == ["prerequisite"]
+    code, out, _ = rl("--json", "task", "dispatch", "T-0003", who=s)
+    assert code == 0 and not json.loads(out).get("wake") and "flags" not in json.loads(out)
+    assert "no session is opened" in json.loads(out)["summary"] and flags_of(project, "T-0003") == []
     with project.read() as tx:
-        card = next(i for i in inbox.for_recipient(tx, project.project.config, "researcher-T-0003"))
-    assert "waits on T-0002" in card.note
+        t3 = tx.require("T-0003")
+    assert (t3["state"], t3["holder"], t3.get("worktree")) == ("open", "researcher-T-0003", None)
+    assert types(project, "researcher-T-0003") == [] and types(project, s) == ["hypothesis-task"]
+    assert "researcher-T-0003" not in ok(rl("status"))  # nobody has work without a session
     ok(rl("task", "dispatch", "T-0002", who=s))
     commit_in(project, "T-0002")
     ok(rl("task", "deliver", "T-0002", "--conclusion", "data made", "--limitations", "none",
@@ -80,8 +84,11 @@ def test_researcher_T_0009_active_prerequisite_inbox(project, rl):
     code, out, _ = rl("--json", "task", "accept", "T-0002", who=s)
     assert code == 0 and "researcher-T-0003" in json.loads(out)["wake"]
     with project.read() as tx:
-        after = next(i for i in inbox.for_recipient(tx, project.project.config, "researcher-T-0003"))
-    assert "accepted now: merge the mainline" in after.note and after.key() != card.key()
+        t3 = tx.require("T-0003")
+        [card] = inbox.for_recipient(tx, project.project.config, "researcher-T-0003")
+    assert t3["state"] == "active" and t3["holder"] == "researcher-T-0003"
+    assert (gitops.checkout_in(project.project, "T-0003") / "f.txt").is_file()  # the branch has the prerequisite
+    assert card.type == "task-card" and "merge the mainline" not in (card.note or "")
 
 
 def test_a_released_task_waiting_on_its_prerequisite_is_handed_on_when_it_is_accepted(project, rl):
@@ -132,13 +139,13 @@ def test_coordinator_parallel_limit_fixed(project, rl):
             rl(*args, who=c)
     released(project, rl)
     out = ok(rl("task", "cancel", "T-0001", "--reason", "not now", who=c))
-    assert "flag: [not-holder]" in out and "cancelled" in out
+    assert "flag:" not in out and "cancelled" in out
 
 
 def test_scientist_T_0002_blocked_researcher_holds_slot(project, rl):
     """scientist-T-0002-blocked-researcher-holds-slot: no slots; a blocked task holds nothing back."""
     released(project, rl)
-    s = "scientist-T-0001"
+    s = "scientist-H1"
     for n in range(3):
         ok(rl("task", "create", "--kind", "prep", "--title", f"p{n}", "--requirement", "r", "--done-check", "true",
               who=s))
@@ -148,9 +155,9 @@ def test_scientist_T_0002_blocked_researcher_holds_slot(project, rl):
         assert [tx.require(f"T-000{n}")["state"] for n in (2, 3, 4)] == ["blocked", "active", "active"]
 
 
-def test_others_doing_a_step_are_flagged_and_long_notes_kept(project, rl):
+def test_others_doing_a_step_are_not_flagged_and_long_notes_kept(project, rl):
     released(project, rl)
-    s = "scientist-T-0001"
+    s = "scientist-H1"
     ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", "true", who=s))
     ok(rl("task", "dispatch", "T-0002", who=s))
     long = "n" * 400
@@ -159,7 +166,7 @@ def test_others_doing_a_step_are_flagged_and_long_notes_kept(project, rl):
     with project.read() as tx:
         assert tx.require("T-0002")["block_note"] == long
     out = ok(rl("task", "answer", "T-0002", "--text", "use the toy data", who="scientist-T-0099"))
-    assert "flag: [not-holder]" in out
+    assert "flag:" not in out and flags_of(project, "T-0002") == ["long-note"]
 
 
 def test_delivery_without_a_passing_done_check_is_flagged_and_not_accepted_automatically(project, rl):
@@ -174,7 +181,7 @@ def test_delivery_without_a_passing_done_check_is_flagged_and_not_accepted_autom
 
 def test_uncommitted_changes_are_a_reminder_at_delivery(project, rl):
     released(project, rl)
-    s = "scientist-T-0001"
+    s = "scientist-H1"
     ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", "true", who=s))
     ok(rl("task", "dispatch", "T-0002", who=s))
     commit_in(project, "T-0002")
@@ -187,7 +194,7 @@ def test_scientist_T_0002_recheck_not_retargetable_outside_work_dir(project, rl)
     """scientist-T-0002-recheck-not-retargetable (its recurrence): a scientist's branch that changed files outside
     research/work/T-x is delivered, flagged."""
     released(project, rl)
-    s = "scientist-T-0001"
+    s = "scientist-H1"
     commit_in(project, "T-0001", "outside.txt")
     out = ok(rl("task", "deliver", "T-0001", "--conclusion", "nothing yet", who=s))
     assert "[outside-work-dir]" in out and "[no-verdict]" in out
@@ -196,7 +203,7 @@ def test_scientist_T_0002_recheck_not_retargetable_outside_work_dir(project, rl)
 
 def test_force_moves_the_mainline_past_failing_tests_with_a_reason(project, rl):
     released(project, rl)
-    s = "scientist-T-0001"
+    s = "scientist-H1"
     ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check",
           "test -f must-exist.txt", who=s))
     ok(rl("task", "dispatch", "T-0002", who=s))
@@ -216,7 +223,7 @@ def test_force_moves_the_mainline_past_failing_tests_with_a_reason(project, rl):
 
 def test_a_takeover_is_recorded_and_the_earlier_holder_is_told(project, rl):
     released(project, rl)
-    s = "scientist-T-0001"
+    s = "scientist-H1"
     ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", "true", who=s))
     ok(rl("task", "dispatch", "T-0002", who=s))
     code, out, _ = rl("--json", "task", "claim", "T-0002", who=s)
@@ -226,17 +233,17 @@ def test_a_takeover_is_recorded_and_the_earlier_holder_is_told(project, rl):
     assert t["holder"] == s and [h["holder"] for h in t["holders"]][-2:] == ["researcher-T-0002", s]
 
 
-def test_a_task_taken_before_its_release_is_flagged_not_refused(project, rl):
+def test_a_task_taken_before_its_release_is_neither_flagged_nor_refused(project, rl):
     c = "coordinator"
     ok(rl("hypothesis", "add", "--title", "Averaging helps", "--statement", "mean of 3 beats 1", "--purpose",
           "whether averaging is worth it", who=c))
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope",
           "about 1 cpu·h", "--reason", "only one", who=c))
-    out = ok(rl("task", "claim", "T-0001", who="scientist-T-0001"))
-    assert "flag: [role]" in out and "not released yet" in out
+    out = ok(rl("task", "claim", "T-0001", who="scientist-H1"))
+    assert "flag:" not in out
     with project.read() as tx:
         task = tx.require("T-0001")
-    assert task["state"] == "active" and task["holder"] == "scientist-T-0001" and task["worktree"]
+    assert task["state"] == "active" and task["holder"] == "scientist-H1" and task["worktree"]
 
 
 def test_doctor_finds_no_items_left_on_ended_records(project, rl):
@@ -250,7 +257,7 @@ def test_coordinator_stale_items_keep_sessions_open_closes_sessions_of_ended_wor
     """coordinator-stale-items-keep-sessions-open: accepting or cancelling a task closes its idle sessions; a busy
     one is told to stop."""
     released(project, rl)
-    s = "scientist-T-0001"
+    s = "scientist-H1"
     ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", "true", who=s))
     ok(rl("task", "create", "--kind", "prep", "--title", "q", "--requirement", "r", "--done-check", "true", who=s))
     ok(rl("task", "dispatch", "T-0002", who=s))  # opens researcher-T-0002 (fake herdr)
@@ -286,34 +293,34 @@ def _open(store) -> dict[str, dict]:
 
 def test_release_opens_the_scientist_and_its_first_prompt_points_to_its_pack(project, rl, fake):
     released(project, rl)
-    s = _open(project)["scientist-T-0001"]
+    s = _open(project)["scientist-H1"]
     with project.read() as tx:
         assert s["cwd"] == tx.require("T-0001")["worktree"]
     [(pane, first)] = fake.prompts
-    assert pane == s["herdr_pane"] and "You are scientist-T-0001" in first and "rl pack" in first
+    assert pane == s["herdr_pane"] and "You are scientist-H1" in first and "rl pack" in first
 
 
 def test_an_idle_session_is_told_once_and_a_working_one_gets_it_from_its_stop_hook(project, rl, fake, monkeypatch):
     released(project, rl)
-    pane = _open(project)["scientist-T-0001"]["herdr_pane"]
+    pane = _open(project)["scientist-H1"]["herdr_pane"]
     fake.set(pane, "working")
-    out = ok(rl("question", "--to", "scientist-T-0001", "--on", "T-0001", "--text", "which arm first?",
+    out = ok(rl("question", "--to", "scientist-H1", "--on", "T-0001", "--text", "which arm first?",
                 who="coordinator"))
     assert "is working" in out and len(fake.prompts) == 1
-    monkeypatch.setenv("SMOOTH_RESEARCH_SESSION", "scientist-T-0001")
+    monkeypatch.setenv("SMOOTH_RESEARCH_SESSION", "scientist-H1")
     raw = json.dumps({"cwd": str(project.project.root), "stop_hook_active": False})
     got = hooks.stop("claude", raw)
     assert got["decision"] == "block" and "which arm first?" in got["reason"]
     assert hooks.stop("claude", json.dumps({"cwd": str(project.project.root), "stop_hook_active": True})) == {}
     fake.set(pane, "idle")
-    assert sessions.wake(project, "scientist-T-0001") == "scientist-T-0001: told already"
+    assert sessions.wake(project, "scientist-H1") == "scientist-H1: told already"
 
 
 def test_a_dialog_is_noted_and_the_coordinator_told(project, rl, fake):
     released(project, rl)
-    pane = _open(project)["scientist-T-0001"]["herdr_pane"]
+    pane = _open(project)["scientist-H1"]["herdr_pane"]
     fake.set(pane, "blocked")
-    line = sessions.wake(project, "scientist-T-0001")
+    line = sessions.wake(project, "scientist-H1")
     assert "waits at a dialog" in line
     assert "session-needs-decision" in types(project, "coordinator")
 
@@ -329,7 +336,7 @@ def test_coordinator_watcher_stale_config_a_session_opens_on_the_models_configur
     data["models"]["scientist"] = ["pi:test-model@high"]
     cfg.write_text(yaml.safe_dump(data))
     released(project, rl)
-    assert _open(project)["scientist-T-0001"]["entry"] == "pi:test-model@high"
+    assert _open(project)["scientist-H1"]["entry"] == "pi:test-model@high"
 
 
 def test_the_coordinators_pane_is_left_alone_while_the_user_talks(project, rl, fake, monkeypatch):
@@ -338,7 +345,7 @@ def test_the_coordinators_pane_is_left_alone_while_the_user_talks(project, rl, f
     hooks.user_prompt("claude", json.dumps({"cwd": str(project.project.root), "prompt": "how is it going?"}))
     released(project, rl)  # the first release is news to nobody but the scientist
     ok(rl("request", "--stuck", "s", "--options", "o", "--recommend", "r", "--task", "T-0001",
-          who="scientist-T-0001"))
+          who="scientist-H1"))
     n = len(fake.prompts)
     line = sessions.wake(project, "coordinator")
     assert "the user is talking to the coordinator" in line and len(fake.prompts) == n
@@ -350,8 +357,8 @@ def test_without_herdr_the_command_succeeds_and_says_how_to_open_the_session(pro
     monkeypatch.setattr(adapters, "available", lambda entry: None)
     released(project, rl)
     out = ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", "true",
-                who="scientist-T-0001"))
-    out = ok(rl("task", "dispatch", "T-0002", who="scientist-T-0001"))
+                who="scientist-H1"))
+    out = ok(rl("task", "dispatch", "T-0002", who="scientist-H1"))
     assert "could not notify researcher-T-0002" in out and "rl session open researcher-T-0002" in out
     printed = ok(rl("session", "open", "researcher-T-0002", "--print"))
     assert "SMOOTH_RESEARCH_SESSION=researcher-T-0002" in printed
@@ -371,9 +378,9 @@ def test_coordinator_watch_once_kills_watcher(project, rl):
 
 def test_the_observer_tells_untold_items_and_reminds_once(project, rl, fake, monkeypatch):
     released(project, rl)
-    pane = _open(project)["scientist-T-0001"]["herdr_pane"]
+    pane = _open(project)["scientist-H1"]["herdr_pane"]
     fake.set(pane, "working")
-    ok(rl("question", "--to", "scientist-T-0001", "--on", "T-0001", "--text", "why?", who="coordinator"))
+    ok(rl("question", "--to", "scientist-H1", "--on", "T-0001", "--text", "why?", who="coordinator"))
     fake.set(pane, "idle")
     n = len(fake.prompts)
     watch.beat(project)
@@ -401,7 +408,7 @@ def test_the_observer_opens_and_closes_nothing(project, rl, fake):
 def test_scientist_T_0003_brief_path_not_resolved(project, rl, monkeypatch):
     """scientist-T-0003-brief-path-not-resolved: a relative --brief is read in the worktree the command runs in."""
     released(project, rl)
-    s = "scientist-T-0001"
+    s = "scientist-H1"
     wt = gitops.checkout_in(project.project, "T-0001")
     (wt / "research" / "work" / "T-0001").mkdir(parents=True, exist_ok=True)
     (wt / "research" / "work" / "T-0001" / "brief.md").write_text("# Brief\nwhy\n")

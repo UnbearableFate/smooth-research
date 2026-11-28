@@ -66,7 +66,7 @@ compute:
 | `src/` | 实验代码。`rl init` 先把项目目录建成 uv 项目（见第 4 节），代码包在 `src/<包名>/`。init 在 `src/` 放一个忽略 `__pycache__/` 和 `*.py[cod]` 的 `.gitignore` |
 | `docs/` | 只放给人读的文档：`plan.md`（`rl start --plan` 导入的计划，封存）、`constraints.md`（约束文档，见第 2 节）、`research.html`（研究页，`docs/.gitignore` 让它不进 git）、`explanations/`（用户要求的解释）、`glossary.md`（术语表，研究页里也显示）。`explanations/*.md` 和 `glossary.md` 由协调者用 `rl docs <路径> --message ..` 提交到主线 |
 | `research/` | 记录和工作目录：`state/`（数据库 `research.lattice`、写锁 `write.lock`、观察者的心跳 `observer.json`（schema 6 以前的 watcher 写 `watch.json`）和锁 `watch.lock`、`config.last-read.json`、升级时的备份 `backups/`）、`documents/objects/`（封存的文档）、`snapshots/`（`rl export` 的默认输出位置）、`literature/`（文献检索的记录）、`artifacts/<attempt>/`（本机 run 的输出）、`work/T-x/`（任务的工作文档，在任务的 worktree 里写、随分支合并）、`tree-draft/`（协调者的子代理写的建树草稿 `tree.yaml`，不是记录；`rl tree record` 记下后删掉）。`research/.gitignore` 让 `state/` 和 `artifacts/` 不进 git |
-| 任务的分支和 worktree | 任务得到持有者时，CLI 从主线建分支 `sr/T-x` 和 worktree `<仓库目录>-worktrees/T-x`（放在仓库目录旁边；项目是仓库里的一个子目录时，会话在 worktree 里的同一个子目录工作）：协调者放行时，科学家新建执行或准备任务时，或者认领、派发一个还没有 worktree 的任务时。依赖的任务（`--depends-on`）还没验收时先不建，因为分支要从已经合入前置的主线开出；前置验收时 `rl task accept` 通知创建者认领。主线只在 CLI 接受任务时移动：先在任务分支上做一个合并主线的 merge commit，在它上面跑任务的测试，通过后主 checkout 快进到这个提交。测试没通过仍要移动主线时用 `rl task accept T-x --force --reason ..`（记一个 `force` 标记）；合并冲突不能强制 |
+| 任务的分支和 worktree | 任务得到持有者时，CLI 从主线建分支 `sr/T-x` 和 worktree `<仓库目录>-worktrees/T-x`（放在仓库目录旁边；项目是仓库里的一个子目录时，会话在 worktree 里的同一个子目录工作）：协调者放行时，科学家新建执行或准备任务时，或者认领、派发一个还没有 worktree 的任务时。依赖的任务（`--depends-on`）还没验收时先不建，因为分支要从已经合入前置的主线开出：这时派发只记下研究者，不开会话；最后一个前置验收时，`rl task accept` 为它建分支并通知研究者（还没派发的，通知创建者认领或派发）。主线只在 CLI 接受任务时移动：先在任务分支上做一个合并主线的 merge commit，在它上面跑任务的测试，通过后主 checkout 快进到这个提交。测试没通过仍要移动主线时用 `rl task accept T-x --force --reason ..`（记一个 `force` 标记）；合并冲突不能强制 |
 
 导入的计划不能换：再导入不同的计划会报 CONFLICT，判断依据是已经封存的计划。新的文档或新的方向，由协调者开子代理按 `rl tree prompt --from <文档>` 起草，用户批准后 `rl tree record` 记下（见下面的“假设树”）。
 
@@ -91,12 +91,12 @@ compute:
 1. 还没有假设时，协调者的待办有一项 `build-tree`：开一个子代理（`models.tree` 的模型），只交代“运行 `rl tree prompt`，照它做，把它要的摘要交回来”。`rl tree prompt [--from <文档>...]` 打印给子代理的说明（默认读 `docs/plan.md`），协调者自己不读。宿主不能开子代理时，协调者自己照说明写。
 2. 子代理写 `research/tree-draft/tree.yaml`，用 `rl tree check` 检查格式（只报告，不记录），交回摘要。已经有草稿时，待办改为 `tree-draft`：请用户看草稿，免得重启后又开一个子代理。
 3. 协调者运行 `rl view`，研究页把草稿画出来（标明是草稿），用户在页面上看全文。要改就再开一个子代理，交代用户的原话；草稿改多少次都行。
-4. 用户批准后，`rl tree record --approval "<用户原话>"` 一次记下：假设、存疑标记（`rl hypothesis keep|drop` 由用户决定）、一条路线决定、草稿里共用的准备工作（建成排队的公共准备任务）和用户的批准，然后删掉草稿。不带 `--approval` 照样记下，标记 `unapproved`。
+4. 用户批准后，`rl tree record --approval "<用户原话>"` 一次记下：假设、存疑标记（`rl hypothesis keep|drop` 由用户决定）、一条路线决定和用户的批准，然后删掉草稿。它不建任务：假设下面的工作由它的科学家在动手的时候开（旧草稿里的 `prep` 随草稿封存，只作说明）。不带 `--approval` 照样记下，标记 `unapproved`。
 5. 批准建树就是批准检验这些假设，放行它们的假设任务不再另要批准。以后由裁决引出的新假设，协调者直接排期、放行；只有预计会超出 `docs/constraints.md` 里一开始的预算时，才先问用户（`rl request --kind approval --task T-x ..`，答复用 `rl request answer RQ-x --by user --approve|--change --text "<原话>"`）。
 
 ### 会话
 
-一个会话是一个角色做一件事，名字是 `<角色>-<对象>`：`coordinator`、`scientist-T-0002`、`researcher-T-0003`、`reviewer-RV-0004`、`advisor-AD-0001`。会话有三种打开途径：
+一个会话是一个角色做一件事，名字是 `<角色>-<对象>`：`coordinator`、`scientist-H1`（科学家按假设的标签起名，从放行到裁决都是它；旧记录里的 `scientist-T-0002` 照认）、`researcher-T-0003`、`reviewer-RV-0004`、`advisor-AD-0001`。会话有三种打开途径：
 
 - 交出工作的命令：对方没有开着的会话时，命令先打开它（见下面的“交接和通知”）；
 - `rl session open <名字>`：手动打开（已经开着时，把还没告诉它的事项告诉它）；`--print` 打印在终端里手动启动它的命令，不需要 herdr；
@@ -121,7 +121,7 @@ compute:
 
 启动失败时，CLI 关掉刚建的 tab，会话记录结束，记一条 `session.failed` 事件；交接命令照样成功，并报告没能打开。
 
-会话只由让它的工作结束的那条命令关掉，而且只关空闲的：`rl task accept` 或 `cancel` 关掉这个任务的研究者和它各轮的审核者；假设任务、阶段任务结束时，还关掉对应的科学家和它名下剩下的会话。在忙或停在对话框的会话不关。其余情况下会话留着也没关系，空闲时不花 token；`rl status` 列出工作已结束但还开着的会话，用 `rl session close <名字>` 关掉（`--force` 不管它在做什么）。`rl session list` 列出开着的会话。
+会话只由让它的工作结束的那条命令关掉，而且只关空闲的：`rl task accept` 或 `cancel` 关掉这个任务的研究者和它各轮的审核者；假设任务结束时，还关掉它的科学家和它名下剩下的会话。在忙或停在对话框的会话不关。其余情况下会话留着也没关系，空闲时不花 token；`rl status` 列出工作已结束但还开着的会话，用 `rl session close <名字>` 关掉（`--force` 不管它在做什么）。`rl session list` 列出开着的会话，以及每个会话在做什么、有没有现在要做的事。手动关掉一个工作还没结束的会话时，工作仍在它名下，有事时会再打开。会话只为现在能动手的事打开：任务在等未验收的前置时，不算持有者的待办。
 
 角色卡建议没事就结束回合；在等别人的结果时，对方的命令会告诉它。等自己的短作业时可以自己等。插件不禁止等待。
 
@@ -131,12 +131,12 @@ compute:
 
 | 命令 | 通知谁 |
 |---|---|
-| `rl task release T-x` | 假设、阶段任务：`scientist-T-x`；公共准备任务：`researcher-T-x`；`--to scientist`：`scientist-T-x` |
-| `rl task dispatch`、`rl task answer` | `researcher-T-x` |
-| `rl task block` | 任务的创建者（公共准备任务已经交给科学家时，那位科学家） |
-| `rl task deliver` | 任务的创建者。公共准备任务完成检查通过时，交付时就验收、合并，再照 `accept` 一行通知 |
+| `rl task release T-x` | 假设的科学家（`scientist-H1`） |
+| `rl task dispatch`、`rl task answer` | `researcher-T-x`（前置还没验收时派发的任务：先不通知，前置验收时再通知） |
+| `rl task block` | 任务的创建者 |
+| `rl task deliver` | 任务的创建者。旧记录里协调者建的公共准备任务完成检查通过时，交付时就验收、合并，再照 `accept` 一行通知 |
 | `rl task return` | 持有者 |
-| `rl task accept` | 依赖这个任务的任务的创建者或持有者 |
+| `rl task accept` | 依赖这个任务的任务的持有者（前置时派发的任务这时建分支）或创建者 |
 | `rl task cancel` | 持有者（它正忙、会话关不掉时） |
 | `rl task claim`（接手） | 原来的持有者 |
 | `rl review request` / `rl review answer` | 审核者（复审和改目标叫醒同一个会话）/ 作者 |
@@ -179,7 +179,7 @@ compute:
 | `agents.user_quiet_minutes` | `3` | 用户在协调者的 pane 里说过话之后，这么久之内命令和观察者都不往协调者的 pane 里输入 |
 | `agents.heartbeat_minutes` | `5` | 心跳超过这么久（且至少 2 × `beat_seconds` + 60 秒）算作观察者没在跑。只在 `rl status` 里显示，其他命令不警告 |
 | `agents.page_minutes` | `15` | 研究页至少每隔这么久重画一次；记录变了时每一拍都重画 |
-| `agents.deadlines` | `{default: 240}` | 一条待办事项等了多少分钟后，观察者再提醒一次（每件事只提醒一次）。键是事项的类型，即 `rl inbox` 每条第一行的名字，比如 `hypothesis-task`、`prep-task`、`review-request`、`job-ended`、`decision-request`；没写的类型用 `default` |
+| `agents.deadlines` | `{default: 240}` | 一条待办事项等了多少分钟后，观察者再提醒一次（每件事只提醒一次）。键是事项的类型，即 `rl inbox` 每条第一行的名字，比如 `hypothesis-task`、`task-card`、`review-request`、`job-ended`、`decision-request`；没写的类型用 `default` |
 
 每一拍做这些事：
 
@@ -290,7 +290,7 @@ compute:
 | 变量 | 含义 |
 |---|---|
 | `SMOOTH_RESEARCH_PROJECT` | 项目目录。查找顺序：先看 `--project`，再看这个变量，最后从当前目录往上找 `smooth-research.yaml`（在任务的 worktree 里时，找主 checkout 里的项目）。rl 打开会话时给它的 tab 设它 |
-| `SMOOTH_RESEARCH_SESSION` | 调用者是哪个会话（如 `scientist-T-0002`）。rl 打开会话时给它的 tab 设它；命令以这个会话的身份记录。流程上该由别的角色或别的会话做的事照样做，在记录上留 `role` 或 `not-holder` 标记；没有会话身份时，会写记录的命令拒绝（记不下是谁做的）。pane 外用 `--as <名字>` 指定 |
+| `SMOOTH_RESEARCH_SESSION` | 调用者是哪个会话（如 `scientist-H1`）。rl 打开会话时给它的 tab 设它；命令以这个会话的身份记录。任何会话都可以执行任何命令，谁执行的记在事件里，不留标记；没有会话身份时，会写记录的命令拒绝（记不下是谁做的）。pane 外用 `--as <名字>` 指定 |
 | `SMOOTH_RESEARCH_CHECKOUT` | 会话的工作目录不是项目根目录时（任务的 worktree），rl 打开会话时设成它。代码路径、测试和提交都按这个 checkout 读；研究记录仍写进主项目的 `research/`。当前目录在本项目的某个 worktree 里时，以当前目录为准，这个变量只作后备（`--brief` 等相对路径也这样解析） |
 | `SMOOTH_RESEARCH_HOME` | 插件自己的 CLI 环境的位置（项目外的命令和还没有自己环境的项目用它，见第 6 节）。设了 `XDG_DATA_HOME` 时默认为 `$XDG_DATA_HOME/smooth-research`，否则为 `~/.local/share/smooth-research`。这里有 `env-<build-id>`，Claude 的额度读数存在 `usage/claude.json` |
 | `SMOOTH_RESEARCH_RL` | `bin/rl` 启动器把它设成自己的绝对路径，让 hook 提示、观察者和会话调用同一个 CLI。一般不用手动设 |

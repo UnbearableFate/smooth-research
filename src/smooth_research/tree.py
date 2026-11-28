@@ -6,10 +6,11 @@ a hypothesis and what is a task under it (7.1), the documents to read, the tree 
 the summary to hand back. The subagent writes research/tree-draft/tree.yaml, which is no record: `rl tree check`
 checks its format and records nothing, `rl view` draws it on the research page for the user, and it changes as often
 as the user asks. Once the user approves, `rl tree record --approval "<their words>"` records in one transaction the
-hypotheses (their doubts as the hypothesis's `flag`), one final route decision on why these hypotheses, the shared
-preparation work as queued public prep tasks, and the user's approval as an answered Ask on that decision; then
-the draft is deleted, its content being in the records. Without --approval it is recorded all the same, flagged
-unapproved.
+hypotheses (their doubts as the hypothesis's `flag`), one final route decision on why these hypotheses, and the
+user's approval as an answered Ask on that decision; then the draft is deleted, its content being in the records.
+Without --approval it is recorded all the same, flagged unapproved. It makes no task: the work under a hypothesis is
+opened by its scientist when it is at hand (ownership design 2026-11-28, 3.2); a `prep` list in an older draft is
+kept in the sealed draft as a reference and makes no task.
 
 tree.yaml:
 
@@ -22,8 +23,6 @@ tree.yaml:
         parent: empty, a recorded hypothesis (H-0003 or H1.2), or another entry's key
         cost: the expected use of its whole test
         doubt: {lack: novelty | feasibility, basis, options}   (only when one falls short)
-    prep:
-      - {title, requirement, done_check}
     questions: [what only the user can settle]
 """
 
@@ -50,10 +49,9 @@ CONSTRAINTS_FILE = "constraints.md"  # the draft of docs/constraints.md, approve
 SECTION = "§"  # source: "<document path> § <section>"
 KINDS = ("main", "competing")
 LACKS = ("novelty", "feasibility")
-TOP_KEYS = ("why", "hypotheses", "prep", "questions")
+TOP_KEYS = ("why", "hypotheses", "prep", "questions")  # prep: older drafts, read and sealed, no task made
 HYP_KEYS = ("key", "kind", "title", "statement", "scope", "purpose", "source", "parent", "cost", "doubt")
 DOUBT_KEYS = ("lack", "basis", "options")
-PREP_KEYS = ("title", "requirement", "done_check")
 _ID = re.compile(r"^H-\d+$")
 
 
@@ -100,7 +98,6 @@ class Draft:
     problems that keep it from being recorded, and warnings (recorded all the same)."""
     why: str | None = None
     hypotheses: list[dict] = field(default_factory=list)
-    prep: list[dict] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -153,7 +150,7 @@ def read(project: Project) -> Draft:
     d.parsed = True
     p = d.problems
     if not isinstance(data, dict):
-        p.append("the draft is a mapping with the keys why, hypotheses, prep and questions")
+        p.append("the draft is a mapping with the keys why, hypotheses and questions")
         return d
     _unknown(data, TOP_KEYS, "the draft", p)
     d.why = _text(data.get("why"), "why", p, required=True, why="why these hypotheses: it becomes the route decision")
@@ -214,23 +211,10 @@ def read(project: Project) -> Draft:
                 if h["doubt"]["lack"] and h["doubt"]["lack"] not in LACKS:
                     p.append(f"{where}.doubt.lack: novelty or feasibility, not {h['doubt']['lack']!r}")
         d.hypotheses.append(h)
-    prep = data.get("prep")
-    if prep not in (None, ""):
-        if not isinstance(prep, list):
-            p.append("prep: a list of {title, requirement, done_check}")
-            prep = []
-        for i, raw in enumerate(prep, 1):
-            where = f"prep[{i}]"
-            if not isinstance(raw, dict):
-                p.append(f"{where}: a mapping with title, requirement and done_check")
-                continue
-            _unknown(raw, PREP_KEYS, where, p)
-            d.prep.append({
-                "title": _text(raw.get("title"), f"{where}.title", p, required=True),
-                "requirement": _text(raw.get("requirement"), f"{where}.requirement", p, required=True,
-                                     why="what to produce"),
-                "done_check": _text(raw.get("done_check"), f"{where}.done_check", p, required=True,
-                                    why="a command that exits 0 when it is done")})
+    if data.get("prep") not in (None, "", []):
+        d.warnings.append("prep: no tasks are made from it any more; each hypothesis's scientist opens the work its "
+                          "test needs when it is at hand. It is kept in the sealed draft for them to read; better "
+                          "leave it out")
     questions = data.get("questions")
     if isinstance(questions, (str, int, float)):
         questions = [questions]
@@ -315,7 +299,7 @@ def check(store: Store) -> dict:
     doubts = sum(1 for h in d.hypotheses if h.get("doubt"))
     return {"draft": rel, "warnings": d.warnings,
             "summary": f"{rel}: no problems. {len(d.hypotheses)} hypotheses ({doubts} with a doubt), "
-                       f"{len(d.prep)} shared preparation tasks, {len(d.questions)} questions for the user"
+                       f"{len(d.questions)} questions for the user"
                        + (f"; constraints draft {DRAFT_DIR}/{CONSTRAINTS_FILE}" if cons.is_file() else ""),
             "next": ["hand back the summary rl tree prompt asks for"]}
 
@@ -368,7 +352,7 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         text = "the tree was recorded without the user's approval (rl tree record --approval \"<their words>\")"
         fl.add("unapproved", text)
         hfl.add("unapproved", text)
-    made, preps, doubted, competing = [], [], [], []
+    made, doubted, competing = [], [], []
     with store.write() as tx:
         before = tx.all("Document", path=sealed.source_path)
         if before:  # recorded already (by another rl tree record, or before a crash): its result stands
@@ -412,27 +396,17 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
                 doubted.append((hid, doubt["lack"]))
             if h["kind"] == "competing":
                 competing.append(hid)
-        for item in d.prep:
-            tid = tx.next_id("Task")
-            # a public preparation task, as rl task create --kind prep makes it for the coordinator: queued until
-            # released, then a researcher codes it (3.2)
-            tx.create("Task", {"id": tid, "title": item["title"], "kind": "prep", "state": "queued", "revision": 1,
-                               "creator": "coordinator", "requirement": item["requirement"],
-                               "done_check": item["done_check"], "reason": f"shared preparation of the tree ({dec})"})
-            tx.event("task.created", tid, f"prep: {item['title']}")
-            preps.append((tid, item["title"]))
         rq = None
         if words:
             rq = tx.next_id("Ask")
             tx.create("Ask", {"id": rq, "kind": "approval", "task_id": None, "decision_id": dec, "state": "answered",
-                              "by": actor.name, "stuck": f"approve the hypothesis tree ({len(made)} hypotheses, "
-                                                         f"{len(preps)} shared preparation tasks)",
+                              "by": actor.name, "stuck": f"approve the hypothesis tree ({len(made)} hypotheses)",
                               "options": "approve | change", "recommend": "approve", "answer": words,
                               "answered_by": "user", "answered_at": now, "forwarded_at": now, "choice": "approve"})
             tx.event("ask.answered", rq, f"by user: {words[:200]}")
         fl.write(tx, dec)
         tx.event("decision", dec, f"route {', '.join(ids.values())}: {d.why}")
-        tx.event("tree.recorded", dec, f"{len(made)} hypotheses, {len(preps)} prep tasks"
+        tx.event("tree.recorded", dec, f"{len(made)} hypotheses"
                                        + (f", constraints {cons_ref}" if cons_ref else "")
                                        + (f", approved ({rq})" if rq else ", not approved"))
     warnings = list(d.warnings)
@@ -452,7 +426,6 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         lines.append(f"  {label} {hid} [{state}{', competing' if h['kind'] == 'competing' else ''}"
                      f"{', ' + h['doubt']['lack'] + ' doubt' if h.get('doubt') else ''}] {h['title']}"
                      + (f" · {h['cost']}" if h.get("cost") else ""))
-    lines += [f"  prep {tid} queued: {title}" for tid, title in preps]
     if cons_ref:
         lines.append(f"  constraints {cons_ref}, approved with the tree: written to docs/constraints.md")
     if d.questions:
@@ -461,10 +434,8 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
     nxt = ["make a hypothesis task for each hypothesis to test now: rl task create --kind hypothesis --targets H-x "
            "--priority N --envelope \"<from its cost>\" --reason \"<why now>\" (approving the tree approved testing "
            "them: releasing their tasks needs no further approval)"]
-    if preps:
-        nxt.append("release the shared preparation tasks: " + ", ".join(f"rl task release {t}" for t, _ in preps))
-    nxt.append("usually release one hypothesis task (rl task release T-x): work runs in parallel through the tasks "
-               "its scientist opens under it, not through more hypotheses")
+    nxt.append("usually release one hypothesis task (rl task release T-x): its scientist opens the work under it "
+               "as it goes, cheapest test first, and dispatches it to researchers")
     if doubted:
         nxt.append(f"{', '.join(f'{h} ({lack})' for h, lack in doubted)} stay candidates until the user decides on "
                    "the doubt: rl hypothesis keep|drop H-x with their answer")
@@ -473,7 +444,7 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
                    "the main hypothesis calls for them")
     if not words:
         nxt.append("the user has not approved it (flagged unapproved): show them the tree (rl view) before releasing")
-    return {"id": dec, "approval": rq, "hypotheses": [hid for _, hid, _ in made], "prep": [t for t, _ in preps],
+    return {"id": dec, "approval": rq, "hypotheses": [hid for _, hid, _ in made],
             "summary": "\n".join(lines), "warnings": warnings, "next": nxt, "flags": fl.items}
 
 
@@ -488,11 +459,12 @@ changes the route of the research or what the work can claim. A competing explan
 hypothesis expects is a hypothesis too (kind: competing): it can be tested side by side with the main one.
 
 Everything else that has to be done to test a hypothesis is work under it. The scientist who gets the hypothesis
-plans that work and opens it as tasks; none of it goes into the tree:
+plans that work step by step and opens it as tasks when it is at hand; none of it goes into the tree:
 
+- A cheap first test (a pilot, a small run, a feasibility check): the scientist's first step, not a hypothesis.
 - Premises and engineering (locking the data, porting a baseline, wiring the method to new data, memory,
-  accounting): preparation tasks a researcher codes, each with a done check. Write the ones several hypotheses
-  share under `prep`; leave the rest to the hypothesis's scientist.
+  accounting): tasks the scientist opens when the test needs them. Work several hypotheses need is done once, by
+  the first that needs it, and reused by the others.
 - Settings that need a run to fix (budget levels, gate thresholds, other hyperparameters): calibration runs on a
   development set under the hypothesis; their results freeze the test.
 - Parts of the decision rule (beating each rival separately, a margin, a significance test): the decision rule
@@ -571,10 +543,6 @@ hypotheses:
       lack: novelty              # novelty | feasibility
       basis: <authors, year> (<arXiv id or DOI>), <section>: <what it already shows>
       options: drop | narrow to ... | test another way: ... | go ahead
-prep:                            # preparation several hypotheses share (the rest is their scientists')
-  - title: Lock the splits of D
-    requirement: what to produce, where
-    done_check: a command that exits 0 when it is done
 questions:                       # what only the user can settle
   - ...
 ```
@@ -610,7 +578,6 @@ When `rl tree check` reports no problems, end with this summary and nothing else
 only this, so leave the documents' text out:
 - one line per hypothesis: key, kind, title, cost, and its parent if it has one;
 - the doubts, one line each: the hypothesis, novelty or feasibility, the options;
-- the shared preparation work, one line each;
 - the constraints draft: one line per section, "to be decided" where it is open;
 - the questions for the user.
 """

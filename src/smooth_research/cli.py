@@ -267,7 +267,7 @@ def cmd_session(args):
     if not args.name:
         raise RLError("INVALID", f"rl session {args.action} NAME")
     from .roles import parse
-    parse(args.name)  # a name rl knows (coordinator, scientist-T-x, researcher-T-x, reviewer-RV-x, advisor-AD-x)
+    parse(args.name)  # a name rl knows (coordinator, scientist-H1, researcher-T-x, reviewer-RV-x, advisor-AD-x)
     if args.action == "close":
         return {"summary": sessions.close(store, args.name, "closed by hand", force=args.force)}
     if args.print_:
@@ -454,7 +454,7 @@ def cmd_task(args):
     if a == "claim":
         return tasks.claim(store, actor, args.id)
     if a == "release":
-        return tasks.release(store, actor, args.id, args.to == "scientist")
+        return tasks.release(store, actor, args.id)
     if a == "cancel":
         return tasks.cancel(store, actor, args.id, args.reason)
     if a == "test":
@@ -851,7 +851,6 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reason")
     s = ss.add_parser("release")
     s.add_argument("id")
-    s.add_argument("--to", choices=["scientist"])
     for name in ("cancel", "return"):
         s = ss.add_parser(name)
         s.add_argument("id")

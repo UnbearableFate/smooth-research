@@ -34,7 +34,7 @@ from pathlib import Path
 
 from . import adapters, gitops, herdr, inbox, launch, usage
 from .project import agents_value, usable_entries
-from .roles import parse
+from .roles import parse, scientist_of, task_of
 from .schema import TASK_DONE
 from .store import Store, Tx
 from .util import RLError, now_utc, parse_time
@@ -51,7 +51,11 @@ def _minutes(at: str | None) -> float:
 
 
 def subject_of(tx: Tx, name: str) -> dict | None:
+    """What a session works on: a researcher's task; a scientist's hypothesis task (scientist-H1: the one that tests
+    H1, roles.task_of); a reviewer's or advisor's ticket."""
     actor = parse(name)
+    if actor.role in ("scientist", "researcher"):
+        return task_of(tx, actor)
     return tx.get(actor.subject) if actor.subject else None
 
 
@@ -499,7 +503,8 @@ def close(store: Store, name: str, why: str, force: bool = False) -> str:
         with store.write() as tx:
             tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
             tx.event("session.closed", name, why)
-        return f"{name}: closed ({why})"
+            left = _work_left(tx, name)
+        return f"{name}: closed ({why}){left}"
     try:
         pane, info = launch.bound(store, s)
         if info is None:  # its pane id may have gone stale while its agent lives on in its tab
@@ -518,7 +523,17 @@ def close(store: Store, name: str, why: str, force: bool = False) -> str:
     with store.write() as tx:
         tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
         tx.event("session.closed", name, why)
-    return f"{name}: closed ({why})"
+        left = _work_left(tx, name)
+    return f"{name}: closed ({why}){left}"
+
+
+def _work_left(tx: Tx, name: str) -> str:
+    """What a closed session leaves: its work is still its own, and it opens again when it has something to do."""
+    if name == "coordinator" or finished(tx, name):
+        return ""
+    rec = subject_of(tx, name)
+    return (f"; {rec['id'] if rec else 'its work'} stays with it: it is opened again when there is something for "
+            "it to do")
 
 
 def ending_task(tx: Tx, tid: str) -> list[str]:
@@ -530,7 +545,7 @@ def ending_task(tx: Tx, tid: str) -> list[str]:
     names = [f"researcher-{tid}"] + [f"reviewer-{r['id']}" for r in tx.all("Ticket", task_id=tid)
                                      if r["kind"] == "review"]
     if task["kind"] in ("hypothesis", "phase", "tree"):
-        names.append(f"scientist-{tid}")
+        names.append(scientist_of(task))
         for e in tx.inc(tid, "part_of"):
             names += ending_task(tx, e["id"])
         names += [f"advisor-{a['id']}" for a in tx.all("Ticket", task_id=tid) if a["kind"] == "advice"]
@@ -595,11 +610,15 @@ def rows(store: Store) -> list[str]:
         lines = []
         for s in opened:
             done = " · its work ended (rl session close " + s["name"] + ")" if finished(tx, s["name"]) else ""
+            rec = subject_of(tx, s["name"]) if s["name"] != "coordinator" else None
+            mine = [i for i in items if i.to == s["name"]]
+            on = f" · on {rec['id']} ({rec.get('state') or rec.get('status')})" if rec else ""
+            todo = f" · {len(mine)} to do: {mine[0].type} {mine[0].subject}" if mine else " · nothing to do now"
             ask = f" · at a dialog: {s['needs_decision'][:120]}" if s.get("needs_decision") else ""
             where = (f"terminal pid {(s.get('terminal') or {}).get('pid')}" if s.get("terminal") else
                      f"pane {s.get('herdr_pane') or '-'}")
             lines.append(f"{s['name']} {s['entry']} {where} since "
-                         f"{(s.get('created_at') or '')[:16]}{ask}{done}")
+                         f"{(s.get('created_at') or '')[:16]}{on}{todo}{ask}{done}")
         names = {s["name"] for s in opened}
         idle = sorted({i.to for i in items if i.to not in names and i.to != "user"})
     lines += [f"{n}: has work, no open session (rl session open {n})" for n in idle]

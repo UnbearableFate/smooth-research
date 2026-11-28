@@ -25,7 +25,7 @@ from smooth_research.roles import parse
 from smooth_research.store import Store
 from smooth_research.util import now_utc
 
-S, R, C = "scientist-T-0002", "researcher-T-0003", "coordinator"
+S, R, C = "scientist-H1", "researcher-T-0002", "coordinator"
 ok = flow.ok
 
 
@@ -109,7 +109,7 @@ def test_cancelling_a_task_does_not_close_its_working_agent_behind_a_stale_pane_
     agent = fake.agents.pop(pane)  # herdr renumbered it: it works on in another pane and tab, rl's label kept
     fake.tabs["w1:t9"] = fake.tabs.pop(tab)
     fake.agents["w1:p9"] = {**agent, "agent_status": "working"}
-    ok(rl("task", "cancel", "T-0002", "--reason", "not needed now", who=C))
+    ok(rl("task", "cancel", "T-0001", "--reason", "not needed now", who=C))
     assert "w1:t9" in fake.tabs and not any(c[:2] == ("tab", "close") for c in fake.calls)
     assert opened(project)[S]["herdr_pane"] == "w1:p9"  # bound to where it lives, and left open
     assert "left open (working)" in sessions.close(project, S, "again")
@@ -121,7 +121,7 @@ def test_an_agent_herdr_cannot_classify_is_not_closed(project, rl, fake):
     assert "left open (unknown)" in sessions.close(project, S, "its work is finished")
     assert S in opened(project) and not any(c[:2] == ("tab", "close") for c in fake.calls)
     fake.set(opened(project)[S]["herdr_pane"], "idle")
-    assert sessions.close(project, S, "its work is finished").endswith("closed (its work is finished)")
+    assert "closed (its work is finished)" in sessions.close(project, S, "its work is finished")
 
 
 # -- 3. every blocker and every answer reaches its recipient ---------------------------------------------------
@@ -132,9 +132,9 @@ def test_two_blockers_and_their_answers_each_reach_the_session_they_go_to(projec
     sp, rp = opened(project)[S]["herdr_pane"], opened(project)[R]["herdr_pane"]
     for n, (question, reply) in enumerate((("which seed first?", "seed 0 first"),
                                            ("and the second arm?", "mean3 after single")), 1):
-        ok(rl("task", "block", "T-0003", "--reason", "question", "--note", question, who=R))
+        ok(rl("task", "block", "T-0002", "--reason", "question", "--note", question, who=R))
         assert question in to_pane(fake, sp)[-1], f"blocker {n} did not reach the scientist"
-        ok(rl("task", "answer", "T-0003", "--text", reply, who=S))
+        ok(rl("task", "answer", "T-0002", "--text", reply, who=S))
         assert reply in to_pane(fake, rp)[-1], f"answer {n} did not reach the researcher"
     before = len(fake.prompts)
     assert sessions.wake(project, R) == f"{R}: told already"  # the same answer read again is not news
@@ -146,10 +146,10 @@ def test_two_blockers_and_their_answers_each_reach_the_session_they_go_to(projec
 
 def test_a_review_moved_to_a_changed_design_at_the_same_commit_is_answered_for_that_design(project, rl):
     flow.designed(project, rl)
-    commit = flow.head(project, "T-0003")
-    ok(rl("review", "request", "T-0003", who=S))
+    commit = flow.head(project, "T-0002")
+    ok(rl("review", "request", "T-0002", who=S))
     ok(rl("experiment", "set", "E-0001", "--semantic-tests", "false", who=S))  # no commit changes
-    out = ok(rl("review", "request", "T-0003", "--recheck-of", "RV-0001", who=S))
+    out = ok(rl("review", "request", "T-0002", "--recheck-of", "RV-0001", who=S))
     assert "moved" in out
     with project.read() as tx:
         p = tx.require("RV-0001")["passes"][-1]
@@ -169,15 +169,15 @@ def test_a_review_moved_to_a_changed_design_at_the_same_commit_is_answered_for_t
 
 def test_a_design_named_in_the_answer_is_always_checked_and_names_its_digest(project, rl):
     flow.designed(project, rl)
-    commit = flow.head(project, "T-0003")
-    ok(rl("review", "request", "T-0003", who=S))
+    commit = flow.head(project, "T-0002")
+    ok(rl("review", "request", "T-0002", who=S))
     err = refused(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", f"{commit[:12]}+E-0001@9#00000000",
                      who="reviewer-RV-0001"))
     assert "waits on the design" in err
     seen = []
     for tests in ("false", "true"):  # two changes of the design while the review waits, at one commit
         ok(rl("experiment", "set", "E-0001", "--semantic-tests", tests, who=S))
-        ok(rl("review", "request", "T-0003", "--recheck-of", "RV-0001", who=S))
+        ok(rl("review", "request", "T-0002", "--recheck-of", "RV-0001", who=S))
         with project.read() as tx:
             seen.append(reviews.target_text(tx.require("RV-0001")["passes"][-1]))
     assert seen[0] != seen[1] and all(re.fullmatch(r"[0-9a-f]{12}\+E-0001@\d+#[0-9a-f]{8}", t) for t in seen)
@@ -190,11 +190,11 @@ def test_a_design_named_in_the_answer_is_always_checked_and_names_its_digest(pro
 
 
 def _prep(project, rl, check: str) -> None:
-    """The scientist's preparation task T-0003 (done check `check`), dispatched to researcher-T-0003, a commit."""
+    """The scientist's preparation task T-0002 (done check `check`), dispatched to researcher-T-0002, a commit."""
     flow.approved(project, rl)
     ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", check, who=S))
-    ok(rl("task", "dispatch", "T-0003", who=S))
-    wt = flow.worktree(project, "T-0003")
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    wt = flow.worktree(project, "T-0002")
     (wt / "f.txt").write_text("x")
     git(wt, "add", "-A")
     git(wt, "commit", "-qm", "work")
@@ -202,10 +202,10 @@ def _prep(project, rl, check: str) -> None:
 
 def test_a_delivery_check_runs_on_the_delivered_commit_not_on_files_left_uncommitted(project, rl):
     _prep(project, rl, "test -f marker")
-    (flow.worktree(project, "T-0003") / "marker").write_text("only in the worktree")
-    out = ok(rl("task", "deliver", "T-0003", "--conclusion", "made", "--limitations", "none", who=R))
+    (flow.worktree(project, "T-0002") / "marker").write_text("only in the worktree")
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "made", "--limitations", "none", who=R))
     assert "flag: [done-check]" in out
-    t = task(project, "T-0003")
+    t = task(project, "T-0002")
     assert t["state"] == "delivered" and t["tests"][-1]["commit"] == t["delivered_commit"]
     assert t["tests"][-1]["outcome"] == "fail"
 
@@ -215,21 +215,21 @@ def test_a_cancellation_while_the_delivery_check_runs_is_not_overwritten(project
     real = tasks.run_check
 
     def cancelled_meanwhile(*args, **kw):
-        tasks.cancel(project, parse(S), "T-0003", "not needed now")
+        tasks.cancel(project, parse(S), "T-0002", "not needed now")
         return real(*args, **kw)
     monkeypatch.setattr(tasks, "run_check", cancelled_meanwhile)
-    err = refused(rl("task", "deliver", "T-0003", "--conclusion", "made", "--limitations", "none", who=R))
+    err = refused(rl("task", "deliver", "T-0002", "--conclusion", "made", "--limitations", "none", who=R))
     assert "changed while it was being delivered" in err
-    assert task(project, "T-0003")["state"] == "cancelled"
+    assert task(project, "T-0002")["state"] == "cancelled"
     with project.read() as tx:
-        assert not [e for e in tx.all("Event", entity_id="T-0003") if e["type"] == "task.delivered"]
+        assert not [e for e in tx.all("Event", entity_id="T-0002") if e["type"] == "task.delivered"]
 
 
 # -- 7. the code a run was registered at ---------------------------------------------------------------------------
 
 
 def _register(rl, *extra):
-    return rl("--json", "run", "register", "--task", "T-0003", "--arm", "single", "--seed", "0", "--config",
+    return rl("--json", "run", "register", "--task", "T-0002", "--arm", "single", "--seed", "0", "--config",
               json.dumps({"k": 1}), "--minutes", "1", *extra, who=R)
 
 
@@ -237,11 +237,11 @@ def test_a_retry_is_checked_as_its_run_whatever_flag_it_gives(project, rl):
     flow.dispatched(project, rl)
     first = json.loads(ok(_register(rl, "--request-id", "a")))
     run = first.get("run") or task(project, first["attempt"])["run_id"]
-    sim = flow.worktree(project, "T-0003") / "src" / "avg" / "sim.py"
+    sim = flow.worktree(project, "T-0002") / "src" / "avg" / "sim.py"
     sim.write_text(sim.read_text() + "\n# edited after registering\n")
     err = refused(_register(rl, "--request-id", "b", "--trial", "--run", run))
     assert "uncommitted changes" in err
-    head = flow.head(project, "T-0003")  # naming the commit does not change what runs here: the worktree
+    head = flow.head(project, "T-0002")  # naming the commit does not change what runs here: the worktree
     for extra in (("--commit", head), ("--trial", "--run", run, "--commit", head)):
         assert "uncommitted changes" in refused(_register(rl, "--request-id", "c" + extra[-1][:3], *extra))
 
@@ -256,13 +256,13 @@ def test_a_commit_the_repository_does_not_have_is_refused(project, rl):
 
 
 def _interrupted(project, pid: int) -> str:
-    """T-0003's local acceptance recorded its candidate and process, then stopped before the mainline moved."""
-    t = task(project, "T-0003")
-    commit, _, _ = gitops.merge_candidate(project.project, "T-0003", t["delivered_commit"])
+    """T-0002's local acceptance recorded its candidate and process, then stopped before the mainline moved."""
+    t = task(project, "T-0002")
+    commit, _, _ = gitops.merge_candidate(project.project, "T-0002", t["delivered_commit"])
     with project.write() as tx:
-        tx.update("T-0003", {"merge_commit": commit, "merge_state": "merging", "revision": t["revision"] + 1,
+        tx.update("T-0002", {"merge_commit": commit, "merge_state": "merging", "revision": t["revision"] + 1,
                              "merge_proc": {"host": socket.gethostname(), "pid": pid, "at": now_utc()}})
-        tx.event("task.merging", "T-0003", f"candidate {commit[:12]}")
+        tx.event("task.merging", "T-0002", f"candidate {commit[:12]}")
     return commit
 
 
@@ -272,8 +272,8 @@ def test_a_pid_alive_after_the_tests_could_have_run_is_not_the_acceptance(projec
     try:
         _interrupted(project, proc.pid)
         monkeypatch.setattr(tasks, "STALE_MERGE_MINUTES", -1)  # its acceptance started longer ago than tests take
-        out = ok(rl("task", "accept", "T-0003", who=S))
-        assert "starts again" in out and task(project, "T-0003")["state"] == "accepted"
+        out = ok(rl("task", "accept", "T-0002", who=S))
+        assert "starts again" in out and task(project, "T-0002")["state"] == "accepted"
     finally:
         proc.kill()
 
@@ -284,15 +284,15 @@ def test_an_interrupted_local_acceptance_starts_again_and_a_running_one_is_left_
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
         _interrupted(project, proc.pid)
-        out = ok(rl("task", "accept", "T-0003", who=S))
+        out = ok(rl("task", "accept", "T-0002", who=S))
         assert f"runs in process {proc.pid}" in out and "job" not in out
-        assert task(project, "T-0003")["state"] == "delivered" and main_at(project) == main_before
+        assert task(project, "T-0002")["state"] == "delivered" and main_at(project) == main_before
     finally:
         proc.kill()
         proc.wait()
-    out = ok(rl("task", "accept", "T-0003", who=S))  # its process is gone now
+    out = ok(rl("task", "accept", "T-0002", who=S))  # its process is gone now
     assert "interrupted before the mainline moved: it starts again" in out and "accepted and merged" in out
-    t = task(project, "T-0003")
+    t = task(project, "T-0002")
     assert t["state"] == "accepted" and t.get("merge_proc") is None
     assert main_at(project) == t["merge_commit"]
 
@@ -341,17 +341,17 @@ def test_force_in_job_mode_runs_the_test_job_first_and_applies_once_it_failed(pr
     flow.delivered(project, rl)
     project = _job_mode(project)
     main_before = main_at(project)
-    out = ok(rl("task", "accept", "T-0003", "--force", "--reason", "slow cluster", who=S))
+    out = ok(rl("task", "accept", "T-0002", "--force", "--reason", "slow cluster", who=S))
     assert "none has failed for this delivery yet" in out and "run its tests as a short job" in out
-    assert task(project, "T-0003")["state"] == "merging" and main_at(project) == main_before
-    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0003", "--request-id", "m", "--purpose",
+    assert task(project, "T-0002")["state"] == "merging" and main_at(project) == main_before
+    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m", "--purpose",
                            "merge-test", "--minutes", "5", who=S)))["attempt"]
     ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "failed", who=S))
-    t = task(project, "T-0003")
+    t = task(project, "T-0002")
     assert t["state"] == "delivered" and t["merge_state"] == "conflict"
-    out = ok(rl("task", "accept", "T-0003", "--force", "--reason", "the job's node lacked a GPU", who=S))
-    assert f"its test job {att} failed" in json.dumps(task(project, "T-0003")["flags"]) and "flag: [force]" in out
-    assert task(project, "T-0003")["state"] == "accepted"
+    out = ok(rl("task", "accept", "T-0002", "--force", "--reason", "the job's node lacked a GPU", who=S))
+    assert f"its test job {att} failed" in json.dumps(task(project, "T-0002")["flags"]) and "flag: [force]" in out
+    assert task(project, "T-0002")["state"] == "accepted"
 
 
 def test_a_public_preparations_failed_test_job_is_handed_to_the_coordinator(project, rl):
@@ -373,7 +373,8 @@ def test_a_public_preparations_failed_test_job_is_handed_to_the_coordinator(proj
     assert any(i.type == "merge-conflict" and i.subject == "T-0001" for i in flow.items(project, C))
 
 
-def test_a_public_preparation_whose_done_check_fails_goes_to_the_scientist_it_is_handed_to(project, rl):
+def test_a_public_preparation_whose_done_check_fails_goes_to_the_coordinator(project, rl):
+    """A prep task of the coordinator's own (older records): no scientist is opened for it (ownership 3.3)."""
     ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", "false", who=C))
     ok(rl("task", "release", "T-0001", who=C))
     wt = flow.worktree(project, "T-0001")
@@ -382,11 +383,11 @@ def test_a_public_preparation_whose_done_check_fails_goes_to_the_scientist_it_is
     git(wt, "commit", "-qm", "work")
     out = json.loads(ok(rl("--json", "task", "deliver", "T-0001", "--conclusion", "made", "--limitations", "none",
                            who="researcher-T-0001")))
-    assert out["wake"] == ["coordinator"] and "hands it to a scientist" in out["summary"]
+    assert out["wake"] == ["coordinator"] and "coordinator accepts it or returns it" in out["summary"]
     assert [i.type for i in flow.items(project, C) if i.subject == "T-0001"] == ["task-conclusion"]
-    out = json.loads(ok(rl("--json", "task", "release", "T-0001", "--to", "scientist", who=C)))
-    assert "scientist-T-0001" in out["wake"]
-    assert [i.type for i in flow.items(project, "scientist-T-0001") if i.subject == "T-0001"] == ["task-conclusion"]
+    with pytest.raises(SystemExit):  # argparse: --to scientist is gone
+        rl("task", "release", "T-0001", "--to", "scientist", who=C)
+    ok(rl("task", "return", "T-0001", "--reason", "the done check fails", who=C))
     assert not [i for i in flow.items(project, C) if i.subject == "T-0001"]
 
 
@@ -408,7 +409,7 @@ def test_a_tree_draft_is_recorded_once_with_its_questions(project, rl):
     out = json.loads(ok(rl("--json", "tree", "record", "--approval", "approve", who=C)))
     assert out["duplicate"] and out["id"] == "D-0001" and not path.exists()
     with project.read() as tx:
-        assert len(tx.all("Hypothesis")) == 1 and len(tx.all("Task")) == 1 and len(tx.all("Decision")) == 1
+        assert len(tx.all("Hypothesis")) == 1 and len(tx.all("Task")) == 0 and len(tx.all("Decision")) == 1
 
 
 def test_a_draft_with_crlf_line_ends_is_recorded_as_written(project, rl):

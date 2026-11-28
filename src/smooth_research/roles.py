@@ -1,9 +1,14 @@
 """Who is calling: the session a command runs in, from the environment rl gives each pane it opens.
 
-A session is one role on one thing: the coordinator on the project, a scientist on a hypothesis or phase task (or a
-handed-over preparation task; tree tasks in older records), a researcher on a task, a reviewer on a review round, an
-advisor on an advice ticket. Its name is <role>-<subject> (scientist-T-0040, reviewer-RV-0036); the coordinator's is
-"coordinator". Commands outside a session (a person at a shell, tests) name the session with --as.
+A session is one role on one thing: the coordinator on the project, a scientist on a hypothesis (the whole test of
+it, from its release to its verdict), a researcher on a task, a reviewer on a review round, an advisor on an advice
+ticket. Its name is <role>-<subject> (scientist-H1, researcher-T-0042, reviewer-RV-0036); the coordinator's is
+"coordinator". A scientist is named after its hypothesis by the label (design 2026-11-28 ownership, 3.3); in older
+records it is named after its task (scientist-T-0040), and both are read. Commands outside a session (a person at a
+shell, tests) name the session with --as.
+
+Who runs a command is recorded with every event (Event.actor) and is never refused or flagged: any session may run
+any command (AGENTS.md, principle 2).
 """
 
 from __future__ import annotations
@@ -11,7 +16,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from .schema import ROLES
+from .schema import ROLES, TASK_DONE
 from .util import RLError
 
 ENV_SESSION = "SMOOTH_RESEARCH_SESSION"  # the session name
@@ -39,7 +44,8 @@ def parse(name: str) -> Actor:
     role, _, subject = name.partition("-")
     if role not in ROLES or not subject:
         raise RLError("INVALID", f"{name!r} is not a session name: <role>-<subject> with role one of "
-                                 f"{', '.join(ROLES)} (scientist-T-0040, reviewer-RV-0036), or coordinator")
+                                 f"{', '.join(ROLES)} (scientist-H1, researcher-T-0042, reviewer-RV-0036), or "
+                                 "coordinator")
     return Actor(name, role, subject)
 
 
@@ -50,16 +56,48 @@ def current(explicit: str | None = None) -> Actor | None:
 
 
 def need(actor: Actor | None, *roles: str, what: str = "this", flags=None) -> Actor:
-    """The calling session. Without one nothing could say who recorded the step, so the command is refused; a
-    session of another role than the process names does it anyway, with a role flag (flags.Flags) on what it
-    records (design 2026-11-27, 5.1). Without flags given, the role is only reported back (warnings)."""
+    """The calling session. Without one nothing could say who recorded the step, so the command is refused. The
+    roles are the ones that usually do the step: they are named for the reader only; a session of another role does
+    it all the same and nothing is flagged (its name is on the event)."""
     if actor is None:
         raise RLError("INVALID", f"{what} is recorded with the session that does it: run it in a session's pane "
                                  f"(it sets {ENV_SESSION}), or name the session with --as <name>")
-    if actor.role not in roles and flags is not None:
-        flags.add("role", f"{what} is the {' or '.join(roles)}'s step; {actor.name} did it")
     return actor
 
 
 def is_role(actor: Actor | None, *roles: str) -> bool:
     return actor is not None and actor.role in roles
+
+
+# -- a scientist and its hypothesis ---------------------------------------------------------------------------
+
+
+def scientist_of(task: dict) -> str:
+    """The scientist session of a hypothesis task: named after its hypothesis and written on the task when it is
+    made (scientist-H1); in older records, and on phase and tree tasks, the one named after the task."""
+    return task.get("scientist_session") or session_name("scientist", task["id"])
+
+
+def task_of(tx, who: Actor | str | None) -> dict | None:
+    """The task a session is on: T-x of researcher-T-x (and of scientist-T-x in older records); for a scientist
+    named after its hypothesis, the hypothesis task that tests it: the unfinished one, else the newest. None for
+    the coordinator, a reviewer or an advisor, and for a name that leads to no task."""
+    actor = parse(who) if isinstance(who, str) else who
+    if actor is None or not actor.subject or actor.role not in ("scientist", "researcher"):
+        return None
+    try:
+        if actor.subject.startswith("T-"):
+            return tx.get(actor.subject, "Task")
+        if actor.role != "scientist":
+            return None
+        from . import labels
+        hid = labels.resolve(tx, actor.subject)
+        if tx.get(hid, "Hypothesis") is None:
+            return None
+    except RLError:
+        return None
+    tasks = sorted((t for t in (tx.get(e["id"], "Task") for e in tx.inc(hid, "targets") if e["label"] == "Task")
+                    if t and t["kind"] == "hypothesis"), key=lambda t: t["id"])
+    mine = [t for t in tasks if scientist_of(t) == actor.name] or tasks
+    unfinished = [t for t in mine if t["state"] not in TASK_DONE]
+    return (unfinished or mine or [None])[-1]
