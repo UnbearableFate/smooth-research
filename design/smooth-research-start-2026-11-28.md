@@ -1,6 +1,6 @@
 # Smooth Research 启动流程
 
-2026-11-28 · 草案，代码还没改
+2026-11-28 · 已实现（`487e2ab` 及之后，插件 0.4.x）；实现时定下的和试跑结果见第 9 章
 
 本文改写 `design/smooth-research-redesign-2026-11-27.md`（下称“11-27 设计”）里项目怎样开始的部分：3.3 的 `rl resume`、7.2 的建树，以及 8.4 中 skill 的 “Starting a project”。其余沿用 11-27 设计。按 AGENTS.md 第 4 条，本文是事前的参考，实现时按实际情况调整，再回写本文。
 
@@ -128,12 +128,10 @@ $ rl start --plan plan.md          # 建记录，封存计划，提交，开协�
 
 ## 7. 实现时再定
 
-- Codex 命令行能不能带初始提示，以及 exec 起来的 Codex 协调者的 `host_session_id` 怎样拿到。建议由 SessionStart hook 从事件的 `session_id` 写进记录；Claude Code 的事件里也有这个字段，可以顺带核对。
-- 终端会话判断进程还活着时，怎样核对开始时间：Linux 读 `/proc/<pid>/stat`；macOS 用 `ps -o lstart`。可以照 `merge_proc` 的做法。
-- Claude 和 Codex 都装了插件、版本又不同时，shim 用哪一个。建议用构建号较新的那个；两份都来自同一棵源码树时（`upgrade.same_source`），用哪个都行。还要定开发检出（`dist/`）怎样优先。
+- Codex 命令行带初始提示的写法，在终端 exec 时还没有真的试过（第 9 章）。
+- macOS 上核对终端会话进程的开始时间（现在只读 Linux 的 `/proc`，读不到就只看进程号）。
 - 在 herdr 里也 exec 到当前 pane，再由 SessionStart hook 把 pane、agent 名和标签页名绑定到协调者的记录上：这样“当前 pane 就是协调者”，不用切标签页。要先确认 herdr 在 hook 运行时已经认出这个 agent，再决定要不要做。
 - 建树子代理的模型已经由 `models.tree` 配置（11-27 设计 7.2，`project.tree_entry`）：按协调者所在的宿主取同家族的那一条，没有就取第一条。限制是子代理只能用协调者宿主的模型，例如 Claude Code 的协调者开不了 Codex 的子代理；而且 Claude Code 开子代理时只认 `fable`、`opus` 这样的别名。如果用户要跨家族建树（例如协调者用 Claude、建树用 gpt-6.2-astra），就不能用子代理了，要改成 rl 起一个一次性的进程（`claude -p` 或 `codex exec`），待用户定。
-- `rl init` 再接受 `--plan` 时：直接报参数错误，还是提示“计划交给 `rl start --plan`”。
 
 ## 8. 实现顺序
 
@@ -144,3 +142,25 @@ $ rl start --plan plan.md          # 建记录，封存计划，提交，开协�
 5. skill、角色卡、README、`docs/configuration.md`。
 6. 由 codex 审一轮（AGENTS.md 第 5 条）。
 7. 重建插件，在一个空目录里从 `rl init` 走到建树草稿，herdr 里和 herdr 外各走一次。
+
+## 9. 实现时定下的和试跑（11-28）
+
+**实现时定下的：**
+
+- `rl tree check`：既没有 constraints 草稿、项目也没有 `docs/constraints.md` 时，算作问题，子代理会改到没有问题为止；`rl tree record` 碰到这种情况只提醒。constraints 草稿解码不了 UTF-8 时，check 和 record 都报出来，什么也不记。
+- `rl start` 只有在标准输入和标准输出都是终端时才 exec；`--no-exec` 改为只打印命令。计划要能按 UTF-8 读；已经开始过的项目再 `rl start`，等于 `rl resume`。
+- Codex 会话的 `host_session_id`：rl 打开的会话记录里缺这个字段时，SessionStart hook 用事件里的 `session_id` 补上。所有宿主都这样做，不只是终端里的协调者。
+- 终端会话还活着没有：Linux 上用 `/proc/<pid>/stat` 里的开始时间核对；在别的主机上看不到，就当它还开着。
+- `~/.local/bin/rl`：先找 Claude Code 装的插件（`installed_plugins.json`），再找最新的 Codex 插件，最后用写这个文件的那个 `bin/rl`。开发检出不优先。Claude Code 只在它自己的 Bash 里把插件的 `bin/` 加到 PATH 上，所以 `which rl` 判断不了，SessionStart hook 只看 `~/.local/bin/rl` 存不存在，不存在才提示。
+- `rl init` 不再接受 `--plan`，参数解析直接报错；init 的输出写明下一步是 `rl start --plan`。init 里 uv 那一步不再说“提交 pyproject.toml 和 uv.lock”，因为 `rl start` 会提交它们。
+- Session 新增的 `terminal` 字段是可选的，旧记录不缺它，所以 schema 不升版本。
+
+**试跑**（插件 0.4.0，在 herdr 的新 pane 里，用最便宜的模型：Claude Haiku 5.5 low，Codex gpt-6-luna low；计划是一份关于平均降低误差的小计划）：
+
+- 在 agent 会话里说“在当前目录初始化smooth_research项目”：两个宿主都执行了 `rl setup --link` 和 `rl init`，列出配置，请用户在终端里执行 `rl start --plan plan.md`，自己没有执行 `rl start`。
+- 在新 pane 里执行 `rl start --plan plan.md`（通过 `~/.local/bin/rl`）：封存计划，提交工作树，在新 tab 里打开协调者并切到前面，再启动观察者。
+- 两个宿主上，协调者都开了子代理，一次写出 `tree.yaml` 和 `constraints.md`，研究页上画出两份草稿。计划没写的项标成“待用户定”，并提出问题。Codex 的 Stop hook 把新出现的 `tree-draft` 事项交给了协调者。
+- Claude 上批准后，`rl tree record` 写入 `docs/constraints.md`，删掉草稿。协调者随即放行了假设任务，按默认配置用 Opus @high 开了科学家。这是设计里的行为（批准树就是批准检验），但超出了这次试跑，所以手动关掉了。
+- 发现并改掉的：init 的提示要用户提交 `.venv` 和 `uv.lock`（见上）。
+- 记下、没改的：用户通过 `~/.local/bin/rl` 执行 `rl start` 时，`SMOOTH_RESEARCH_RL` 指向 Claude Code 装的插件，所以 Codex 协调者一开始调用的是 Claude 那份构建里的 rl。两份构建来自同一棵源码树（`upgrade.same_source`），没有影响。
+- 没试的：herdr 外在终端里 exec 协调者，只有单元测试（`tests/test_start.py`）覆盖。

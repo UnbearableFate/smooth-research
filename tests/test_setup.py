@@ -75,7 +75,8 @@ def test_init_makes_the_environment_and_the_configuration_and_start_the_records(
     assert (root / "src/noise_study/__init__.py").is_file() and (root / "research/state/research.lattice").is_file()
     assert (root / ".venv/.smooth-research-deps").read_text() == "\n".join(DEPS)
     assert (root / ".git").is_dir() and ".venv" in (root / ".gitignore").read_text().split()
-    assert "made " in done.stderr and "commit pyproject.toml and uv.lock" in done.stderr
+    assert "made " in done.stderr and "(uv add, in pyproject.toml and uv.lock)" in done.stderr
+    assert "commit pyproject.toml" not in done.stderr  # rl start commits them
     assert "environment: Python 3.13" in done.stdout and "on the project's .venv" in done.stdout
 
     for cwd in (root, root / "src"):  # later commands, also from below the root, run on the same environment

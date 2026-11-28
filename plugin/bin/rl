@@ -171,7 +171,11 @@ build_project() {
   fi
   set +f
   printf '%s' "$deps" > "$target/.venv/.smooth-research-deps"
-  say "$target/.venv has rl's dependencies $(echo $deps) (uv add): commit pyproject.toml and uv.lock"
+  if [ "${for_init-}" = 1 ]; then  # rl start commits the working tree, these files with it
+    say "$target/.venv has rl's dependencies $(echo $deps) (uv add, in pyproject.toml and uv.lock)"
+  else
+    say "$target/.venv has rl's dependencies $(echo $deps) (uv add): commit pyproject.toml and uv.lock"
+  fi
 }
 
 project_env() {  # $1 force|auto
@@ -267,7 +271,8 @@ case ${1-} in
     dir=$(option --dir "$@") || dir=.
     mkdir -p -- "$dir"
     target=$(CDPATH= cd -- "$dir" && pwd -P)
-    project_env auto  # the environment first: the records are created on it
+    for_init=1
+    project_env auto  # the environment first: the configuration is written on it
     run_project "$@"
     ;;
   setup)
