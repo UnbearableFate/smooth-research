@@ -50,8 +50,11 @@ def parse(name: str) -> Actor:
 
 
 def current(explicit: str | None = None) -> Actor | None:
-    """The calling session: --as, else the pane's environment; None outside any session."""
-    name = explicit or os.environ.get(ENV_SESSION)
+    """The calling session: --as (any value given, an empty one too, is parsed), else the pane's environment; None
+    outside any session."""
+    if explicit is not None:
+        return parse(explicit)
+    name = os.environ.get(ENV_SESSION)
     return parse(name) if name else None
 
 
@@ -79,19 +82,21 @@ def scientist_of(task: dict) -> str:
 
 
 def task_of(tx, who: Actor | str | None) -> dict | None:
-    """The task a session is on. For researcher-T-x: T-x while it is unfinished, else the newest unfinished task it
-    holds (a follow-up it recorded under the hypothesis), else T-x (and T-x of scientist-T-x in older records). For a
-    scientist named after its hypothesis, the hypothesis task that tests it: the unfinished one it holds, else an
-    unfinished released one, else the newest it was on; a queued one only when there is no other (a retest queued
-    meanwhile takes the session neither from its current task nor from the one that just ended: design 11, item 15).
-    None for the coordinator, a reviewer or an advisor, and for a name that leads to no task."""
+    """The task a session is on. For researcher-T-x: T-x while it is unfinished and nobody else took it, else the
+    newest unfinished task it holds (a follow-up it recorded under the hypothesis), else T-x (T-x of scientist-T-x
+    in older records). For a scientist named after its hypothesis, the hypothesis task that tests it: the unfinished
+    one it holds, else an unfinished released one, else the newest it held; a queued or never-held one only when
+    there is no other (a retest queued meanwhile takes the session neither from its current task nor from the one
+    that just ended: design 11, items 15 and 16). None for the coordinator, a reviewer or an advisor, and for a name
+    that leads to no task."""
     actor = parse(who) if isinstance(who, str) else who
     if actor is None or not actor.subject or actor.role not in ("scientist", "researcher"):
         return None
     try:
         if actor.subject.startswith("T-"):
             own = tx.get(actor.subject, "Task")
-            if actor.role == "researcher" and (own is None or own["state"] in TASK_DONE):
+            if actor.role == "researcher" and (own is None or own["state"] in TASK_DONE
+                                               or own.get("holder") not in (None, actor.name)):
                 more = [t for t in tx.all("Task", holder=actor.name) if t["state"] not in TASK_DONE]
                 if more:
                     return max(more, key=lambda t: t["id"])
@@ -110,5 +115,5 @@ def task_of(tx, who: Actor | str | None) -> dict | None:
     unfinished = [t for t in mine if t["state"] not in TASK_DONE]
     held = [t for t in unfinished if t.get("holder") == actor.name]
     released = [t for t in unfinished if t["state"] != "queued"]
-    was_on = [t for t in mine if t["state"] != "queued"]
+    was_on = [t for t in mine if any(h.get("holder") == actor.name for h in t.get("holders") or [])]
     return (held or released or was_on or mine or [None])[-1]

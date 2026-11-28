@@ -52,7 +52,7 @@ def _store(args) -> Store:
     try:  # every event names the session that ran the command: --as, else its pane's environment
         who = current(explicit)
     except RLError:
-        if explicit:  # a name typed wrong is said before anything is recorded under another name
+        if explicit is not None:  # a name typed wrong is said before anything is recorded under another name
             raise
         who = None  # a malformed environment: outside any session
     args.store = Store(project, who.name if who else "user", read_only=read_only)

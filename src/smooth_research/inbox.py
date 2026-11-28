@@ -121,6 +121,24 @@ class Rules:
             return task.get("scientist_session") or "coordinator"
         return task["creator"]
 
+    def task_jobs(self, tid: str) -> list[dict]:
+        """The jobs of a task's runs before their expected end."""
+        return [a for a in self.attempts if a["execution_state"] != "ended" and a.get("expected_end")
+                and _ts(a["expected_end"]) > self.now and (self.runs.get(a.get("run_id")) or {}).get("task_id") == tid]
+
+    def elsewhere(self, who: str, task: dict, note: str | None) -> str | None:
+        """A session kept open across tasks started in another checkout: the handoff names the one to work in."""
+        s = next((x for x in reversed(self.sessions) if x["name"] == who and x["status"] == "open"), None)
+        if not s or not s.get("cwd") or not task.get("worktree") or self.project is None:
+            return note
+        try:
+            here = str(gitops.checkout_in(self.project, task["id"]))
+        except RLError:  # no repository to say where (a project restored elsewhere): nothing to add
+            return note
+        if s["cwd"] == here:
+            return note
+        return f"work in {here} (your pane started in {s['cwd']})" + (f" · {note}" if note else "")
+
     def running_jobs(self, submitter: str) -> list[dict]:
         out = []
         for a in self.attempts:
@@ -144,7 +162,7 @@ class Rules:
         kids = self.children(task["id"])
         holder = task.get("holder")
         own = [k for k in kids if k["state"] == "active" and k.get("holder") == holder and not self.unfinished_deps(k)
-               and not self.waiting_rounds([k["id"]])]
+               and not self.waiting_rounds([k["id"]]) and not self.task_jobs(k["id"])]
         if own:
             return None
         waiting = self.unfinished_deps(task)
@@ -184,7 +202,7 @@ class Rules:
         deps = [d for d in self.deps(task) if d["state"] == "accepted" and d.get("merge_commit")]
         if not deps or not task.get("branch") or self.project is None:
             return None
-        late = [d["id"] for d in deps if not gitops.is_ancestor(self.project, d["merge_commit"], task["branch"])]
+        late = [d["id"] for d in deps if gitops.contains(self.project, d["merge_commit"], task["branch"]) is False]
         return ",".join(sorted(late)) or None
 
     def researcher_waits(self, task: dict) -> str | None:
@@ -243,13 +261,14 @@ class Rules:
                     rev = t["revision"] if t.get("return_note") else f"done{len(ended)}" if ended else None
                     # and so is the end of a wait on its prerequisites (accepted or cancelled): the scientist that
                     # waited is woken (design 11, item 15)
-                    came = ",".join(sorted(d["id"] for d in self.deps(t) if d["state"] in TASK_DONE))
+                    came = ",".join(sorted({d["id"] for x in [t] + [k for k in kids if k.get("holder") == who]
+                                            for d in self.deps(x) if d["state"] in TASK_DONE}))
                     self.add(type=f"{t['kind']}-task" if not t.get("return_note") else "returned", to=who,
                              subject=t["id"], ask=ask, cmd=f"rl task deliver {t['id']}",
                              extra={**({"rev": rev} if rev is not None else {}),
                                     **({"prerequisites": came} if came else {})},
                              since=self.since([t["id"]] + [k["id"] for k in self.children(t["id"])]),
-                             frm="coordinator", note=_with_flags(t, t.get("return_note")))
+                             frm="coordinator", note=self.elsewhere(who, t, _with_flags(t, t.get("return_note"))))
             elif t["kind"] == "prep" and t["creator"] == "coordinator" and t.get("scientist_session") \
                     and t["state"] not in TASK_DONE:
                 if t["state"] == "blocked":
@@ -282,7 +301,10 @@ class Rules:
                 if came:  # its branch was made before they were in (a dependency found later, a task taken early)
                     note = (f"{came.replace(',', ', ')} is accepted and not in the branch: merge the mainline into it"
                             + (f" · {note}" if note else ""))
-                    extra = {**extra, "prerequisites": came}  # news to a researcher that waited on them
+                ended = ",".join(sorted(d["id"] for d in self.deps(t) if d["state"] in TASK_DONE))
+                if ended:  # news to a researcher that waited on them, whether or not its branch has them already
+                    extra = {**extra, "prerequisites": ended}
+                note = self.elsewhere(who, t, note)
                 if gone:
                     note = (f"{', '.join(gone)}, which it depended on, was cancelled: go on without it, or block"
                             + (f" · {note}" if note else ""))
@@ -731,6 +753,7 @@ class Rules:
         """A session still open on a task cancelled, or taken from it (3.2): told once to stop working on it; the
         item leaves when its session closes."""
         open_names = {s["name"] for s in self.sessions if s["status"] == "open"}
+        told = {s["name"]: s.get("told") or {} for s in self.sessions if s["status"] == "open"}
         for t in self.tasks:
             if t["state"] not in ("cancelled", "active", "blocked"):
                 continue
@@ -744,15 +767,17 @@ class Rules:
             for role, who in [("researcher", r) for r in dict.fromkeys(researchers)] + [("scientist", scientist)]:
                 if not who or who not in open_names:
                     continue
-                now_on = task_of(self.tx, who) if role == "scientist" and t["kind"] == "hypothesis" else None
-                if now_on and now_on["id"] != t["id"] and now_on["state"] not in TASK_DONE:
-                    continue  # the scientist of the hypothesis works on another task of it
+                now_on = task_of(self.tx, who)
+                moved_on = bool(now_on and now_on["id"] != t["id"] and now_on["state"] not in TASK_DONE
+                                and now_on.get("holder") == who)
+                if role == "scientist" and t["kind"] == "hypothesis" and moved_on and (
+                        not any(h.get("holder") == who for h in t.get("holders") or [])
+                        or f"task-cancelled:{t['id']}:{who}" in told.get(who, {})):
+                    continue  # it works on another task of the hypothesis: one it never held, or told already
                 if t["state"] == "cancelled":
                     if role == "researcher" and who not in (t.get("holder"), session_name("researcher", t["id"])):
                         continue  # it was taken from that one before: told then
-                    left = task_of(self.tx, who) if role == "researcher" else None
-                    rest = (f"; go on with {left['id']}" if left and left["id"] != t["id"]
-                            and left["state"] not in TASK_DONE else "; end your turn")
+                    rest = f"; go on with {now_on['id']}" if moved_on else "; end your turn"
                     self.add(type="task-cancelled", to=who, subject=t["id"], ask=f"stop working on {t['id']}: it was "
                              f"cancelled{rest}", cmd=f"rl show {t['id']}", since=self.since([t["id"]]),
                              frm="cli", note=t.get("cancel_reason"))

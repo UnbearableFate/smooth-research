@@ -313,3 +313,14 @@ def commit_paths(project: Project, paths: list[str], message: str) -> str:
 def is_ancestor(project: Project, commit: str, tip: str) -> bool:
     out = subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=top(project), capture_output=True)
     return out.returncode == 0
+
+
+def contains(project: Project, commit: str, tip: str) -> bool | None:
+    """Whether tip has commit: None when git cannot say (no repository, a ref or commit it does not have, as in a
+    project restored elsewhere), so a reader that only advises says nothing rather than something false."""
+    try:
+        out = subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=top(project),
+                             capture_output=True, check=False)
+    except (RLError, OSError):
+        return None
+    return {0: True, 1: False}.get(out.returncode)

@@ -278,15 +278,18 @@ def cancel(store: Store, actor: Actor, tid: str, reason: str) -> dict:
         freed = [d for d in (tx.require(e["id"]) for e in tx.inc(tid, "depends_on"))
                  if d["state"] in ("open", "active", "blocked") and not waits_on(tx, d["id"])]
     holder = task.get("holder")
-    told = [holder] if holder else []
-    if freed:  # whoever has the item that says so now: the holder, the scientist of a released hypothesis task,
-        # the creator of one not started (design 11, item 15)
+    told, warnings = [holder] if holder else [], []
+    if freed:  # whoever has the item that says so now: the holder, the scientist of a released hypothesis task or
+        # of the hypothesis whose card stands for a task it does itself, the creator of one not started (item 15)
         from .inbox import all_items
-        ids = {d["id"] for d in freed}
-        with store.read() as tx:
-            told += [i.to for i in all_items(tx, store.project.config) if i.subject in ids and i.to != "user"]
+        try:
+            with store.read() as tx:
+                ids = {d["id"] for d in freed} | {e["id"] for d in freed for e in tx.out(d["id"], "part_of")}
+                told += [i.to for i in all_items(tx, store.project.config) if i.subject in ids and i.to != "user"]
+        except RLError as exc:  # the cancellation is recorded: only the notice is missing
+            warnings.append(f"could not work out whom to tell ({exc.message[:200]}): rl inbox shows it")
     return _result(tid, f"{tid} cancelled: {reason} (running jobs are not cancelled by this)", fl, close=[tid],
-                   wake=list(dict.fromkeys(told)) or None,
+                   wake=list(dict.fromkeys(told)) or None, warnings=warnings,
                    next=[f"{d['id']} waited on {tid} and waits on nothing now: its holder or creator decides how it "
                          "goes on" for d in freed])
 

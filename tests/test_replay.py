@@ -11,6 +11,7 @@ from conftest import git
 from test_watch import FakeHerdr, opened  # noqa: F401  (the fake fixture below uses FakeHerdr)
 
 from smooth_research import adapters, gitops, herdr, sessions, usage, watch
+from smooth_research.util import RLError
 
 ok = flow.ok
 C, S = "coordinator", "scientist-H1"
@@ -528,6 +529,8 @@ def test_a_researcher_holding_a_follow_up_stays_on_it(project, rl, fake):
         assert sessions.folder(project, tx, r) == str(gitops.checkout_in(project.project, "T-0003"))
     assert "T-0003 prep · active · held by researcher-T-0002" in ok(rl("pack", who=r))
     assert "on T-0003 (active)" in ok(rl("session", "list"))
+    [card] = [i for i in flow.items(project, r) if i.subject == "T-0003"]
+    assert f"work in {gitops.checkout_in(project.project, 'T-0003')}" in card.note  # its pane started in T-0002's
     fake.agents[opened(project)[r]["herdr_pane"]]["agent_status"] = "working"  # busy: told, not closed
     ok(rl("task", "cancel", "T-0003", "--reason", "not needed", who=S))
     [stop] = [i for i in flow.items(project, r) if i.type == "task-cancelled"]
@@ -574,3 +577,135 @@ def test_a_coordinator_phase_conclusion_is_reported_once(project, rl, fake):
     assert "no-verdict" not in out and flow.types(project, "user") == []
     with project.read() as tx:
         assert len(tx.all("Ask", kind="report")) == 1
+
+
+# -- the final recheck of 17a460e (reports/DOING/code_review/gpt-6.2-astra_17a460e_recheck_261128-0653.md) ---------
+
+
+def test_when_git_cannot_say_the_card_says_nothing_and_every_list_still_works(project, rl, fake, monkeypatch):
+    """Final recheck, first regression: in a restored project git could not compare, every inbox failed, and a
+    commit git did not know was reported as missing from the branch."""
+    released(project, rl)
+    prep(rl, "env")                       # T-0002
+    prep(rl, "pkg")                       # T-0003
+    ok(rl("task", "dispatch", "T-0003", who=S))
+    with project.write() as tx:           # accepted, with a commit this repository does not have
+        tx.update("T-0002", {"state": "accepted", "merge_commit": "0123456789abcdef0123456789abcdef01234567"})
+        tx.link("depends_on", "T-0003", "T-0002")
+    [card] = flow.items(project, "researcher-T-0003")
+    assert "merge the mainline" not in (card.note or "")
+    def no_repo(project_):
+        raise RLError("INVALID", "no repository here")
+    monkeypatch.setattr(gitops, "top", no_repo)
+    assert [i.type for i in flow.items(project, "researcher-T-0003")] == ["task-card"]
+    assert flow.types(project, C) is not None
+
+
+def test_cancelling_the_prerequisite_of_the_scientists_own_task_wakes_it(project, rl, fake):
+    """Final recheck, second regression: the freed task was the scientist's own, the item that stands for it is its
+    hypothesis card, and the cancel woke only scientist-H2."""
+    released(project, rl)
+    ok(rl("hypothesis", "add", "--title", "B", "--statement", "s", "--purpose", "p", who=C))  # H2
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H2", "--priority", "2", "--envelope", "1 h",
+          "--reason", "first", who=C))  # T-0002
+    ok(rl("task", "release", "T-0002", who=C))
+    prep(rl, "env")                                             # T-0003, its own
+    ok(rl("link", "T-0003", "depends_on", "T-0002", who=S))
+    prep(rl, "pkg")                                             # T-0004, with a researcher
+    ok(rl("task", "dispatch", "T-0004", who=S))
+    assert flow.types(project, S) == []
+    sessions.close(project, S, "nothing to do", force=True)
+    code, out, _ = rl("--json", "task", "cancel", "T-0002", "--reason", "not needed", who=C)
+    assert code == 0 and S in json.loads(out)["wake"]
+    assert S in opened(project)
+
+
+def test_a_researcher_whose_branch_has_the_prerequisite_already_hears_it_was_accepted(project, rl, fake):
+    """Final recheck, third regression: the prerequisite changed no code, so its acceptance was already in the
+    branch and the waiting researcher was told nothing."""
+    released(project, rl)
+    ok(rl("task", "create", "--kind", "prep", "--title", "check", "--requirement", "r", "--done-check", "true",
+          who=S))                                               # T-0002, no code
+    prep(rl, "pkg")                                             # T-0003
+    ok(rl("task", "dispatch", "T-0003", who=S))
+    ok(rl("link", "T-0003", "depends_on", "T-0002", who="researcher-T-0003"))
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "checked", "--limitations", "none", who="researcher-T-0002"))
+    before = len(fake.prompts)
+    ok(rl("task", "accept", "T-0002", who=S))
+    pane = opened(project)["researcher-T-0003"]["herdr_pane"]
+    assert any(p == pane and "T-0003" in text for p, text in fake.prompts[before:])
+    [card] = flow.items(project, "researcher-T-0003")
+    assert "merge the mainline" not in (card.note or "")
+
+
+def test_a_scientist_whose_own_task_runs_a_job_waits(project, rl, fake):
+    """Final recheck, fourth regression: a trial running on the scientist's only own task counted as work now."""
+    released(project, rl)
+    prep(rl, "env")  # T-0002, its own
+    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "t1", "--minutes", "60",
+                           "--trial", who=S)))["attempt"]
+    ok(rl("run", "record", "--attempt", att, "--state", "running", who=S))
+    assert flow.types(project, S) == []
+    sessions.close(project, S, "waits on its job", force=True)
+    ok(rl("resume"))
+    assert S not in opened(project)
+
+
+def test_a_busy_scientist_hears_of_the_cancellation_before_the_retest(project, rl, fake):
+    """Final recheck, first remaining failure: T-0001 cancelled while its scientist worked, then T-0002 released
+    before it ended its turn: the stop was dropped, and the retest's card did not say where to work."""
+    released(project, rl)
+    retest(rl)  # T-0002, queued
+    pane = opened(project)[S]["herdr_pane"]
+    fake.agents[pane]["agent_status"] = "working"
+    ok(rl("task", "cancel", "T-0001", "--reason", "the premise failed", who=C))
+    ok(rl("task", "release", "T-0002", who=C))
+    items = flow.items(project, S)
+    [stop] = [i for i in items if i.type == "task-cancelled"]
+    assert stop.subject == "T-0001" and "go on with T-0002" in stop.ask
+    [card] = [i for i in items if i.subject == "T-0002"]
+    assert f"work in {gitops.checkout_in(project.project, 'T-0002')}" in card.note
+    with project.read() as tx:
+        sid = sessions.open_record(tx, S)["id"]
+    sessions.mark_told(project, sid, [stop], "test")
+    assert "task-cancelled" not in flow.types(project, S)  # told once; it goes on with T-0002
+
+
+def test_a_cancelled_queued_retest_never_becomes_the_scientists_task(project, rl, fake):
+    """Final recheck, first remaining failure: a retest cancelled before release counted as a task the scientist
+    had been on, and took its decisions once T-0001 ended."""
+    from smooth_research import roles
+    released(project, rl)
+    retest(rl)
+    ok(rl("task", "cancel", "T-0002", "--reason", "not needed", who=C))
+    ok(rl("task", "cancel", "T-0001", "--reason", "the premise failed", who=C))
+    with project.read() as tx:
+        assert roles.task_of(tx, S)["id"] == "T-0001"
+
+
+def test_a_researcher_whose_task_was_taken_stays_on_its_follow_up(project, rl, fake):
+    """Final recheck, second remaining failure: the coordinator took T-0002 while its researcher held T-0003; the
+    researcher's records went to T-0002, and T-0003's stop said to go on with T-0002."""
+    from smooth_research import roles
+    released(project, rl)
+    prep(rl, "env")
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    r = "researcher-T-0002"
+    ok(rl("task", "create", "--kind", "prep", "--title", "fix", "--requirement", "r", "--done-check", "true", who=r))
+    ok(rl("task", "claim", "T-0002", who=C))
+    with project.read() as tx:
+        assert roles.task_of(tx, r)["id"] == "T-0003"
+    fake.agents[opened(project)[r]["herdr_pane"]]["agent_status"] = "working"
+    ok(rl("task", "cancel", "T-0003", "--reason", "not needed", who=S))
+    [stop] = [i for i in flow.items(project, r) if i.type == "task-cancelled"]
+    assert "go on with" not in stop.ask
+
+
+def test_an_empty_as_is_no_identity(project, rl):
+    """Final recheck, eighth finding (low): --as "" recorded the step as the user."""
+    released(project, rl)
+    code, _, err = rl("--as", "", "hypothesis", "add", "--title", "B", "--statement", "s", "--purpose", "p")
+    assert code != 0 and "is not a session name" in err
+    with project.read() as tx:
+        assert len(tx.all("Hypothesis")) == 1
