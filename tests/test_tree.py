@@ -62,10 +62,15 @@ def ok(result) -> str:
     return out
 
 
-def write_draft(store: Store, text: str = DRAFT) -> None:
+CONSTRAINTS = "# Constraints\n\n## Goal and claims in scope\nAveraging on N(5,1).\n## Resource ceiling\n1 cpu·h.\n"
+
+
+def write_draft(store: Store, text: str = DRAFT, constraints: str | None = CONSTRAINTS) -> None:
     path = tree.draft_path(store.project)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    if constraints is not None:
+        tree.constraints_draft(store.project).write_text(constraints, encoding="utf-8")
 
 
 def records(store: Store, label: str) -> list[dict]:
@@ -353,3 +358,38 @@ def test_the_coordinator_writes_a_route_decision_unflagged(project, rl):
     out = ok(rl("decide", "--kind", "verdict", "--targets", "H1", "--status", "supported", "--rationale", "r",
                 "--did", "d", "--means", "m", who=C))
     assert "flag: [role]" in out and "next: rl review request D-0002 --kind conclusion" in out
+
+
+# -- the constraints draft, approved with the tree (design 2026-11-28, 4) -------------------------------------------
+
+
+def test_the_prompt_asks_for_the_constraints_draft(project, rl):
+    out = ok(rl("tree", "prompt"))
+    assert "research/tree-draft/constraints.md" in out and "Resource ceiling" in out
+    assert "to be decided by the user" in out and "keep the rest word for word" not in out
+    (project.project.root / "docs" / "constraints.md").write_text("# Constraints\nmine\n", encoding="utf-8")
+    assert "keep the rest word for word" in ok(rl("tree", "prompt"))
+
+
+def test_check_wants_constraints_while_the_project_has_none(project, rl):
+    write_draft(project, constraints=None)
+    code, _, err = rl("tree", "check")
+    assert code == 1 and "constraints.md" in err
+    (project.project.root / "docs" / "constraints.md").write_text("# Constraints\nmine\n", encoding="utf-8")
+    assert "no problems" in ok(rl("tree", "check"))  # the project's own ones stand
+
+
+def test_record_writes_and_seals_the_approved_constraints(project, rl):
+    write_draft(project)
+    ok(rl("view"))
+    page = (project.project.root / "docs" / "research.html").read_text(encoding="utf-8")
+    assert "约束草稿" in page and "Averaging on N(5,1)." in page
+    out = ok(rl("tree", "record", "--approval", "ok", who=C))
+    assert "written to docs/constraints.md" in out
+    assert (project.project.root / "docs" / "constraints.md").read_text(encoding="utf-8") == CONSTRAINTS
+    with project.read() as tx:
+        docs = [d for d in tx.all("Document") if d["doc_type"] == "constraints"]
+        assert len(docs) == 1 and docs[0]["owner"] == "D-0001"
+        rev = tx.require(f"{docs[0]['id']}@1")
+    assert (project.project.root / rev["object_path"]).read_text(encoding="utf-8") == CONSTRAINTS
+    assert not tree.draft_dir(project.project).exists()

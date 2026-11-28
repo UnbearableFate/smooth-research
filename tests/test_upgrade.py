@@ -64,7 +64,7 @@ def test_a_project_from_before_the_redesign_is_refused_with_what_to_do(tmp_path,
     root, _ = restored("schema-5", tmp_path, monkeypatch)
     _set_version(root, 4)
     code, _, err = rl("status")
-    assert code == 1 and "before the 2026-11 redesign" in err and "rl init --plan" in err
+    assert code == 1 and "before the 2026-11 redesign" in err and "rl start --plan" in err
 
 
 def test_a_project_written_by_a_newer_plugin_is_read_but_not_written(tmp_path, rl, monkeypatch):

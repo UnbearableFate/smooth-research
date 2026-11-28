@@ -84,12 +84,22 @@ codex plugin marketplace add <repo path>
 codex plugin add smooth-research@smooth-research
 ```
 
+Then put `rl` on PATH for terminals, once (an agent session can do it for you: the session-start hook gives it
+the plugin's path and asks it to):
+
+```bash
+<plugin>/bin/rl setup --link            # writes ~/.local/bin/rl, which runs the installed plugin's rl
+```
+
+The link looks the plugin up on every call (Claude Code's install first, then the newest Codex one), so a plugin
+update needs no new link.
+
 A project also needs herdr to open and tell sessions (`HERDR_ENV=1` in the pane) and uv. Without herdr the
 commands still record, and `rl session open NAME --print` prints the command that starts a session by hand.
 
 Inside a research project `rl` runs on the project's own environment: `rl init [--python 3.13]` first makes the
 project directory a uv project (`uv init --no-workspace`), adds rl's dependencies to it (`uv add`, which creates
-`.venv`), and only then creates the records with that environment. rl's code comes from the plugin; the project
+`.venv`), and only then writes the default configuration with that environment. rl's code comes from the plugin; the project
 pins the libraries in its `uv.lock`. Outside a project, `rl` runs on the plugin's own environment, built from the
 bundled, locked package (needs uv) once per plugin version: the session-start hook starts the build in the
 background and the first `rl` command waits for it (`<plugin>/bin/rl setup` rebuilds it). Skills in Claude Code
@@ -103,14 +113,18 @@ continue them with the plugin version that made them, or start a new project fro
 ## A typical start
 
 ```bash
-rl init --plan plan.md        # uv init, uv add, then the records; the plan is sealed as docs/plan.md
-git add -A && git commit -m "Start the research project"   # task branches start from the mainline
-$EDITOR docs/constraints.md   # goal and claims in scope, data, resource ceiling, actions that need the user
-rl resume                     # in a herdr pane: the coordinator's pane, sessions with work, the observer; status
+rl init                       # uv init, uv add, the default smooth-research.yaml (it prints the models)
+$EDITOR smooth-research.yaml  # models per role, models.tree, compute
+rl start --plan plan.md       # the records, the plan sealed as docs/plan.md, a commit of the whole working tree,
+                              # then the coordinator (its own herdr tab, in front; outside herdr: this terminal)
+                              # and the observer
 ```
 
-The coordinator's first step is the hypothesis tree: its subagent drafts it from the plan, the user reads the
-draft on the research page and approves it, and `rl tree record` records it. The coordinator then releases a
+Run both in a terminal, not through an agent session: the coordinator is the one agent the user talks to.
+`rl start` commits everything in the project directory that `.gitignore` does not exclude, so keep large data
+out of it first. The coordinator's first step is the hypothesis tree: its subagent drafts it and
+`docs/constraints.md` from the plan, the user reads both drafts on the research page and approves them together,
+and `rl tree record` records them. The coordinator then releases a
 hypothesis task; its scientist creates preparation and execute tasks for researchers, many at once.
 `rl status` shows the state without starting anything: what waits on the user, what was not done by the process
 (flags), sessions with work but none open, sessions whose work ended. `rl resume` runs once and can be run again

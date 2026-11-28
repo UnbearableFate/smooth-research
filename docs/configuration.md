@@ -64,7 +64,7 @@ compute:
 | 位置 | 内容 |
 |---|---|
 | `src/` | 实验代码。`rl init` 先把项目目录建成 uv 项目（见第 4 节），代码包在 `src/<包名>/`。init 在 `src/` 放一个忽略 `__pycache__/` 和 `*.py[cod]` 的 `.gitignore` |
-| `docs/` | 只放给人读的文档：`plan.md`（`rl init --plan` 导入的计划，封存）、`constraints.md`（约束文档，见第 2 节）、`research.html`（研究页，`docs/.gitignore` 让它不进 git）、`explanations/`（用户要求的解释）、`glossary.md`（术语表，研究页里也显示）。`explanations/*.md` 和 `glossary.md` 由协调者用 `rl docs <路径> --message ..` 提交到主线 |
+| `docs/` | 只放给人读的文档：`plan.md`（`rl start --plan` 导入的计划，封存）、`constraints.md`（约束文档，见第 2 节）、`research.html`（研究页，`docs/.gitignore` 让它不进 git）、`explanations/`（用户要求的解释）、`glossary.md`（术语表，研究页里也显示）。`explanations/*.md` 和 `glossary.md` 由协调者用 `rl docs <路径> --message ..` 提交到主线 |
 | `research/` | 记录和工作目录：`state/`（数据库 `research.lattice`、写锁 `write.lock`、观察者的心跳 `observer.json`（schema 6 以前的 watcher 写 `watch.json`）和锁 `watch.lock`、`config.last-read.json`、升级时的备份 `backups/`）、`documents/objects/`（封存的文档）、`snapshots/`（`rl export` 的默认输出位置）、`literature/`（文献检索的记录）、`artifacts/<attempt>/`（本机 run 的输出）、`work/T-x/`（任务的工作文档，在任务的 worktree 里写、随分支合并）、`tree-draft/`（协调者的子代理写的建树草稿 `tree.yaml`，不是记录；`rl tree record` 记下后删掉）。`research/.gitignore` 让 `state/` 和 `artifacts/` 不进 git |
 | 任务的分支和 worktree | 任务得到持有者时，CLI 从主线建分支 `sr/T-x` 和 worktree `<仓库目录>-worktrees/T-x`（放在仓库目录旁边；项目是仓库里的一个子目录时，会话在 worktree 里的同一个子目录工作）：协调者放行时，科学家新建执行或准备任务时，或者认领、派发一个还没有 worktree 的任务时。依赖的任务（`--depends-on`）还没验收时先不建，因为分支要从已经合入前置的主线开出；前置验收时 `rl task accept` 通知创建者认领。主线只在 CLI 接受任务时移动：先在任务分支上做一个合并主线的 merge commit，在它上面跑任务的测试，通过后主 checkout 快进到这个提交。测试没通过仍要移动主线时用 `rl task accept T-x --force --reason ..`（记一个 `force` 标记）；合并冲突不能强制 |
 
@@ -276,14 +276,14 @@ compute:
 
 ## 2. 约束文档 `docs/constraints.md`
 
-`rl init` 生成一个模板，有四项要填：
+建树时由协调者的子代理按计划起草（`research/tree-draft/constraints.md`），和假设树一起给用户看、一起批准；`rl tree record` 把它写进 `docs/constraints.md`，并和树一起封存在那条路线决定上。之后要改，用户直接编辑这个文件。它有四项：
 
 - 研究目标和结论范围；
 - 允许的数据，以及哪些计算资源可以用于什么（资源本身写在 `smooth-research.yaml` 的 `compute`）；
 - 资源上限（总量，用 GPU·h、MIG·h、node·h 这样的单位）；
 - 需要用户先决定的动作。
 
-它写的是只有用户能改的东西。协调者和用户一起按计划填一次，所有角色都遵守；它不允许的事作为决定请求交给用户。CLI 不解析、不执行它：资源预算、可用的队列和各资源的使用范围只写在这里。协调者的 pack 附上它的前 25 行。由裁决引出的新假设，预计用量（假设的 `cost`）加上已用量（`rl status` 的 compute used 一节，按阶段列出；研究页上也有各假设任务的花费）会超出这里的资源上限时，协调者先问用户再放行；超没超出由协调者判断。
+它写的是只有用户能改的东西。计划里没写的，草稿里写“待用户定”，并列进要问用户的事；所有角色都遵守它；它不允许的事作为决定请求交给用户。CLI 不解析、不执行它：资源预算、可用的队列和各资源的使用范围只写在这里。协调者的 pack 附上它的前 25 行。由裁决引出的新假设，预计用量（假设的 `cost`）加上已用量（`rl status` 的 compute used 一节，按阶段列出；研究页上也有各假设任务的花费）会超出这里的资源上限时，协调者先问用户再放行；超没超出由协调者判断。
 
 ## 3. 环境变量
 
@@ -304,12 +304,14 @@ compute:
 
 - 全局选项：`--project`、`--json`（输出完整 JSON）、`--as <会话名>`（以这个会话的身份运行，默认取 `SMOOTH_RESEARCH_SESSION`）、`--read-only`。`--project`、`--json` 和 `--as` 也可以写在子命令后面。出错时在标准错误上打印 `error[代码]: ...`，退出码 1；冲突和过期的修订（CONFLICT、STALE_REVISION）退出码 3。
 - 只读：`rl --read-only <命令>` 什么都不改：不升级旧格式的记录，不更新项目的 Python 环境（启动器不跑 uv add，用现有的 `.venv`，没有时用插件自己的环境），不写记录、文件和缓存。会写东西的命令直接拒绝（READ_ONLY）。能用的有 `status`、`show`、`history`、`tree`、`doctor`、`inbox`、`pack`、`refs`、`usage`、`hypothesis list`、`task list` 和 `run show`。
-- `rl init [--plan <计划>] [--dir <目录>] [--python 3.13]`：记录由项目自己的 Python 环境生成，所以顺序是：
+- `rl init [--dir <目录>] [--python 3.13]`：只准备环境和配置，不建记录。顺序是：
   1. 在项目目录运行 `uv init . --no-workspace --python=<版本> --name <目录名>`：写 `pyproject.toml`、`.python-version` 和 `src/<包名>/__init__.py`；项目不在任何 git 仓库里时 uv 还会 `git init`。已经有 `pyproject.toml` 时跳过。`--no-workspace` 让放在别的 uv 项目里面的研究项目保持独立。
   2. `uv add` rl 的依赖（取自插件的 `pyproject.toml`）：写进项目的 `pyproject.toml` 和 `uv.lock`，并建好 `.venv`。`.gitignore` 不存在时 rl 写 uv 的那一份，已有时在后面加 `.venv`。
-  3. 用项目的 `.venv/bin/python` 运行 init：生成配置、目录和数据库，导入并封存计划。输出和 `project.init` 事件写明用的是哪个环境（Python 版本、latticedb 版本）。
+  3. 用项目的 `.venv/bin/python` 写默认的 `smooth-research.yaml`（已有就不动），并列出各角色的模型、`models.tree` 和 compute，请用户看过再 `rl start`。
 
-  前两步在 `bin/rl` 启动器里用 shell 完成。`--python` 低于 rl 要求的版本（3.13）时拒绝。uv 失败时 init 停下，不生成记录。之后把新项目提交一次（包括 `pyproject.toml` 和 `uv.lock`）：任务分支从主线建。
+  前两步在 `bin/rl` 启动器里用 shell 完成。`--python` 低于 rl 要求的版本（3.13）时拒绝。uv 失败时 init 停下。
+- `rl start --plan <计划.md> [--title ..] [--no-exec]`：用户确认配置后在终端里运行（设计 2026-11-28）。生成目录和数据库，把计划（一个 Markdown 文件）复制成 `docs/plan.md` 并封存；不是 git 仓库时先 `git init`，然后 `git add -A` 提交项目目录里的全部内容（`.gitignore` 照常生效）：任务分支从主线建。提交失败只报告，后面照做。然后和 `rl resume` 一样打开协调者和观察者：在 herdr 里，协调者开在自己的 tab 并切到前面；不在 herdr 里、又是在终端里运行时，协调者就在这个终端里运行（exec，会话记录里记下主机和进程号，靠它判断协调者还在不在；新事项由它的 hook 送达），观察者不启动；不是终端（例如在 agent 的命令工具里）或带 `--no-exec` 时，只打印启动协调者的命令。已经开始过的项目再运行，等于 `rl resume`；给的计划和已封存的不同时拒绝。新项目没带 `--plan` 时拒绝。
+- `rl setup [--link]`：重建插件自己的 CLI 环境；`--link` 只写 `~/.local/bin/rl`（`SMOOTH_RESEARCH_BIN` 可改目录）：一个小脚本，每次调用时找已安装的插件（先 Claude Code 的，再最新的 Codex 的）运行它的 `bin/rl`，插件升级后不用重写。那里已有别的 `rl` 时不覆盖。
 - `rl resume`：一次性操作，随时可以再跑：先接着做中断了的验收合并，再打开协调者的 pane（没打开时），然后打开所有有待办却没开着会话的会话，启动观察者（没在运行时），最后打印状态。没有 herdr 时只做第一步，并提示 `rl session open <名字> --print`。
 - `rl status`：只打印状态，不启动任何东西：观察者在不在跑（只作信息）、正在进行的工作、等用户的事、“没按流程做的事”（标记）、有事却没开会话的、工作已结束但还开着的会话、停在对话框的会话。
 - `rl session open|close|list [<名字>] [--print] [--force]`：见第 1 节“会话”。
@@ -341,7 +343,7 @@ compute:
 
 - 项目的环境。研究项目里的 `rl` 命令都在项目自己的 `.venv` 上运行：代码来自插件（`src/`，不装进项目），依赖（`latticedb`、`pyyaml`）是项目 `uv.lock` 锁定的版本。任务 worktree 里的命令也找到主 checkout 的项目，用它的 `.venv`。插件升级后 rl 的依赖变了时，项目里第一条命令先 `uv add` 新的依赖（几个命令同时来时只做一次），并提示提交 `pyproject.toml` 和 `uv.lock`；会话开始的 hook 在后台做，不等它。删掉 `.venv` 也没关系，下一条命令会重建。
 - 插件自己的环境。每个插件 build 一个（`$SMOOTH_RESEARCH_HOME/env-<build>`），只给研究项目以外的命令和还没有自己环境的项目用。会话开始的 hook 在后台开始构建，第一条要用它的命令等它构建完；几个会话同时启动时只构建一次。`<plugin>/bin/rl setup` 强制重建它，在项目里还更新项目的环境。需要 uv。
-- 记录格式 5 以前的项目不打开。2026-11 重新设计之前建的项目（记录格式低于 5）打开时报 UNSUPPORTED：用建它的插件版本继续，或者从它的计划新建一个项目（`rl init --plan <计划>`），旧记录不带过来。
+- 记录格式 5 以前的项目不打开。2026-11 重新设计之前建的项目（记录格式低于 5）打开时报 UNSUPPORTED：用建它的插件版本继续，或者从它的计划新建一个项目（`rl init`，再 `rl start --plan <计划>`），旧记录不带过来。
 - 之后的格式自动升级。新版本的 CLI 第一次打开记录格式较旧（5 或以上）的项目时，在写锁下先把数据库文件复制到 `research/state/backups/schema-<旧格式>-<时间>/`，再在一个事务里运行旧格式到当前格式之间的全部迁移（`upgrade.MIGRATIONS`），记一条 `project.upgrade` 事件。迁移只补充和填写，不删除记录，不改记录下来的事实，不碰封存的文档。`--read-only` 遇到较旧的格式时拒绝（READ_ONLY），不升级。现在的格式是 6：5 → 6 的迁移去掉并行上限和阶段的科学家上限，把升级了的或已审过两次的审核轮次和等顾问裁决的单子改为结束，补上批准的选项（approve 或 change）和空的标记字段；拆树任务、树审核和复合假设留着，照读（设计 2026-11-27 第 9 章）。
 - 更新的项目只读。项目由更新的插件写过（记录格式比 CLI 新）时，CLI 照常读取，但拒绝写入（UNSUPPORTED），提示更新插件。
 - `rl upgrade` 显示项目的记录格式和插件 build、Python 环境、最近的升级和调整、配置警告、找不到的文档和记录问题，补建新布局要的目录，并说明 agent 可以自己调整什么；运行后记下当前 build。`--note "<改了什么>"` 记下 agent 手工做的调整（`project.adjusted` 事件）。`--move <旧> <新>` 移动文件或目录，并在同一个事务里改写记录里的路径；事务失败时文件移回原处。数据库和封存对象（`research/state/`、`research/documents/`）不能移动。

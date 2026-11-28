@@ -17,12 +17,20 @@ yet, so a notice is only a pointer and a missed one loses nothing. By the state 
 
 A session is closed only by the command that ends its work, and only while it is idle (close_for_task). Nothing
 here claims or assigns a task.
+
+The coordinator may also run in a terminal outside herdr: rl start execs it there (design 2026-11-28, 3.3). Its
+record has no pane but a `terminal` (host, process id and its start), which tells whether it still runs; nothing
+is typed into it, and its Stop and UserPromptSubmit hooks hand it the items.
 """
 
 from __future__ import annotations
 
+import os
 import shlex
+import socket
+import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from . import adapters, gitops, herdr, inbox, launch, usage
 from .project import agents_value, usable_entries
@@ -139,7 +147,126 @@ def folder(store: Store, tx: Tx, name: str) -> str:
 def starting(s: dict) -> bool:
     """The session is being started: its record is open but the opener has not yet written its pane. Others leave
     it alone (ending it would orphan the agent the opener is starting)."""
-    return not s.get("herdr_pane") and _minutes(s.get("created_at")) < START_MINUTES
+    return not s.get("herdr_pane") and not s.get("terminal") and _minutes(s.get("created_at")) < START_MINUTES
+
+
+# -- a session in a terminal outside herdr (the coordinator rl start execs) ---------------------------------------
+
+
+def _proc_start(pid: int) -> str | None:
+    """The start of a process (Linux: its start time in clock ticks), to tell it from a later one with its id."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rindex(")") + 2:].split()[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def this_terminal() -> dict:
+    """The `terminal` of a session that runs in this process (exec keeps the process id)."""
+    pid = os.getpid()
+    return {"host": socket.gethostname(), "pid": pid, "start": _proc_start(pid), "at": now_utc()}
+
+
+def terminal_alive(s: dict) -> bool | None:
+    """Whether a terminal session's process still runs: None when that cannot be seen from here (another host)."""
+    t = s.get("terminal") or {}
+    if t.get("host") != socket.gethostname() or not t.get("pid"):
+        return None
+    try:
+        os.kill(int(t["pid"]), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError, ValueError):
+        pass
+    start = _proc_start(int(t["pid"]))
+    return not (t.get("start") and start and start != t["start"])
+
+
+def terminal_coordinator(store: Store) -> dict | None:
+    """The coordinator's open record when it runs in a terminal (or may: on another host); its record ends when its
+    process is gone."""
+    with store.read() as tx:
+        s = open_record(tx, "coordinator")
+    if not s or not s.get("terminal"):
+        return None
+    if terminal_alive(s) is False:
+        with store.write() as tx:
+            tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
+            tx.event("session.closed", "coordinator", "its terminal process is gone")
+        return None
+    return s
+
+
+def terminal_line(s: dict) -> str:
+    t = s.get("terminal") or {}
+    where = f"process {t.get('pid')} on {t.get('host')}"
+    return (f"{s['name']} runs in a terminal outside herdr ({where}): nothing is typed into it; its hooks hand it "
+            "the new items, and rl inbox lists them")
+
+
+def exec_coordinator(store: Store) -> None:
+    """Run the coordinator in this terminal (rl start outside herdr): its record first, then exec, which keeps this
+    process id; returns only when it cannot start (the reason is printed)."""
+    entry = choose_entry(store, "coordinator")
+    if entry is None:
+        print("could not start the coordinator: no usable model entry (models.coordinator)", flush=True)
+        return
+    if terminal_coordinator(store):
+        print("the coordinator runs already in a terminal; rl session close coordinator ends its record",
+              flush=True)
+        return
+    with store.read() as tx:
+        rows = tx.all("Session", name="coordinator")
+    earlier = next((o for o in reversed(rows) if o.get("host_session_id") and o.get("entry") == str(entry)), None)
+    resume = earlier["host_session_id"] if earlier else None
+    host_session = resume or (str(uuid.uuid4()) if entry.entry in ("claude", "pi") else None)
+    root = str(store.project.root)
+    with store.write() as tx:
+        for o in tx.all("Session", name="coordinator"):
+            if o["status"] == "open":  # a stale record (its pane is gone): this terminal replaces it
+                tx.update(o["id"], {"status": "ended", "ended_at": now_utc()})
+        sid = tx.next_id("Session")
+        tx.create("Session", {"id": sid, "name": "coordinator", "role": "coordinator", "subject": "project",
+                              "host": entry.entry, "entry": str(entry), "model": entry.model, "effort": entry.effort,
+                              "status": "open", "cwd": root, "host_session_id": host_session,
+                              "terminal": this_terminal(), "last_active_at": now_utc(),
+                              "conversations": 1 + sum(o.get("conversations") or 0 for o in rows)})
+        tx.event("session.opened", "coordinator", f"{entry} in a terminal in {root}"
+                 + (f", going on with {resume}" if resume else ""))
+    rl = launch.rl_command()
+    with store.read() as tx:
+        items = inbox.for_recipient(tx, store.project.config, "coordinator")
+    first = (f"{NOTICE} You are coordinator. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
+             "waits on you. ") + " | ".join(notice_line(i) for i in items[:3])
+    args = launch.launch_args(store, entry, "coordinator", "coordinator", host_session, resume=bool(resume))
+    argv = [adapters.EXECUTABLES[entry.entry], *[a for a in args if a], first]
+    env = {**os.environ, "SMOOTH_RESEARCH_PROJECT": root, "SMOOTH_RESEARCH_SESSION": "coordinator",
+           "SMOOTH_RESEARCH_RL": rl}
+    if items:
+        mark_told(store, sid, items[:3], "in the first prompt")
+    os.chdir(root)
+    try:
+        os.execvpe(argv[0], argv, env)
+    except OSError as exc:
+        with store.write() as tx:
+            tx.update(sid, {"status": "ended", "ended_at": now_utc()})
+            tx.event("session.failed", "coordinator", str(exc)[:300])
+        print(f"could not start the coordinator: {exc}", flush=True)
+
+
+def focus(store: Store, name: str) -> str | None:
+    """Bring the session's tab to the front (rl start); None when done, else why not."""
+    with store.read() as tx:
+        s = open_record(tx, name)
+    tab = (s or {}).get("herdr_tab")
+    if not tab:
+        return None
+    try:
+        herdr.call("tab", "focus", tab, timeout=15)
+    except RLError as exc:
+        return f"could not bring {name}'s tab to the front: {exc.message[:200]}"
+    return f"{name}'s tab is in front ({tab})"
 
 
 def _rebind_row(rows: list[dict]) -> dict | None:
@@ -181,6 +308,11 @@ def live(store: Store, name: str) -> tuple[dict | None, str | None, dict | None]
     agent under its name."""
     with store.read() as tx:
         s = open_record(tx, name)
+    if s and s.get("terminal"):
+        alive = terminal_coordinator(store) if name == "coordinator" else s
+        if alive:
+            return alive, None, None
+        s = None
     if s and starting(s):
         return s, None, None
     if s:
@@ -248,6 +380,12 @@ def wake(store: Store, name: str, open_it: bool = True) -> str:
     if name == "user":
         return "the user: it is in their to-do list (rl status); the coordinator asks them"
     try:
+        if name == "coordinator":
+            t = terminal_coordinator(store)
+            if t:
+                with store.read() as tx:
+                    items = untold(tx, store.project.config, name, t)
+                return terminal_line(t) if items else f"{name}: told already"
         problem = herdr.problem()
         if problem:
             with store.read() as tx:
@@ -355,6 +493,13 @@ def close(store: Store, name: str, why: str, force: bool = False) -> str:
         s = open_record(tx, name)
     if s is None:
         return f"{name}: not open"
+    if s.get("terminal"):
+        if terminal_alive(s) and not force:
+            return f"{name}: left open (it runs in a terminal); quit it there, or rl session close {name} --force"
+        with store.write() as tx:
+            tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
+            tx.event("session.closed", name, why)
+        return f"{name}: closed ({why})"
     try:
         pane, info = launch.bound(store, s)
         if info is None:  # its pane id may have gone stale while its agent lives on in its tab
@@ -412,6 +557,9 @@ def close_for_task(store: Store, tid: str) -> list[str]:
 def ensure_coordinator(store: Store) -> str:
     """The coordinator's pane: its live session, bound again when its record went stale, else a new one. When herdr
     cannot answer, nothing is closed, bound or started, and the line says so (rl resume again looks again)."""
+    t = terminal_coordinator(store)
+    if t:
+        return terminal_line(t)
     try:
         s, pane, _ = live(store, "coordinator")
     except RLError as exc:
@@ -431,7 +579,6 @@ def print_command(store: Store, name: str) -> str:
         return f"# no usable model entry for the {actor.role} (models.{actor.role})"
     with store.read() as tx:
         cwd = folder(store, tx, name)
-    import uuid
     args = launch.launch_args(store, entry, actor.role, name, str(uuid.uuid4()) if entry.entry != "codex" else None)
     env = {"SMOOTH_RESEARCH_PROJECT": str(store.project.root), "SMOOTH_RESEARCH_SESSION": name,
            **({"SMOOTH_RESEARCH_CHECKOUT": cwd} if cwd != str(store.project.root) else {})}
@@ -449,7 +596,9 @@ def rows(store: Store) -> list[str]:
         for s in opened:
             done = " · its work ended (rl session close " + s["name"] + ")" if finished(tx, s["name"]) else ""
             ask = f" · at a dialog: {s['needs_decision'][:120]}" if s.get("needs_decision") else ""
-            lines.append(f"{s['name']} {s['entry']} pane {s.get('herdr_pane') or '-'} since "
+            where = (f"terminal pid {(s.get('terminal') or {}).get('pid')}" if s.get("terminal") else
+                     f"pane {s.get('herdr_pane') or '-'}")
+            lines.append(f"{s['name']} {s['entry']} {where} since "
                          f"{(s.get('created_at') or '')[:16]}{ask}{done}")
         names = {s["name"] for s in opened}
         idle = sorted({i.to for i in items if i.to not in names and i.to != "user"})

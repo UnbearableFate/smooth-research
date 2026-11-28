@@ -18,6 +18,7 @@ opens its session. A notice is only a pointer; the facts are in the records, so 
 
 {{cli_note}}
 - In a project it runs on the project's `.venv` (made by `init`); elsewhere on its own (`{{rl}} setup` rebuilds).
+- `{{rl}} setup --link` (once) puts `rl` on PATH for terminals: `~/.local/bin/rl` runs the installed plugin's rl.
 - Commands print a short summary; `--json` the full records; `{{rl}} <command> --help` every flag.
 - After a plugin update the records are upgraded on first use (a copy of the old database is kept); `{{rl}}
   upgrade` lists what to adjust. Projects made before the 2026-11 redesign (record format below 5) are not
@@ -30,22 +31,32 @@ it prints: your role card, your task or round, what waits on you, the material. 
 pack replaces it, also after your conversation is compressed. When nothing waits on you, end your turn: the
 command that hands you work tells you.
 
-## Starting a project (the user, or the coordinator's first turn)
+## Starting a project (the user, in a terminal)
 
-Needs herdr (`HERDR_ENV=1` in the pane) and uv.
+Needs uv, and herdr (`HERDR_ENV=1` in the pane) for the team of sessions.
 
-1. In the project directory: `{{rl}} init --plan <plan.md>`. It makes the directory a uv project, creates the
-   records and seals the plan as `docs/plan.md`. Commit everything (`git init` first if needed): task branches
-   start from the mainline.
-2. Fill `docs/constraints.md` with what only the user may change: goal and claims in scope, data and
-   environments, resource ceiling, actions that need their decision. `smooth-research.yaml` holds the model
-   lists per role, the observer's times and the compute resources ([references/workflow.md](references/workflow.md)).
-3. `{{rl}} resume`: opens the coordinator's pane and every session that has work but none open, starts the
-   observer, then prints the status. The user talks to the coordinator in its pane.
+The user starts a project with two commands in a terminal; no agent session takes part, so none is left beside the
+coordinator:
 
-The coordinator's first step is the hypothesis tree: a subagent drafts it from the plan (`{{rl}} tree prompt`),
-the user reads the draft on the research page, asks for changes until it is right, and approves it; then
-`{{rl}} tree record` records it and the coordinator releases the first hypothesis task.
+1. `rl init` in the project directory: makes it a uv project with rl's dependencies and writes the default
+   `smooth-research.yaml` (model lists per role, `models.tree` for the tree subagent, compute, the observer's
+   times: [references/workflow.md](references/workflow.md)). It prints the models to look over.
+2. `rl start --plan <plan.md>` once the configuration is right: creates the records, seals the plan (one Markdown
+   file) as `docs/plan.md`, commits the whole working tree (task branches start from the mainline), then opens the
+   coordinator and the observer. In herdr the coordinator opens in its own tab, brought to the front; outside
+   herdr it runs in that terminal.
+
+Asked in a session to set up a project here: make sure `rl` works in a terminal (run `{{rl}} setup --link` once:
+it writes `~/.local/bin/rl`, which runs the installed plugin's rl), run `{{rl}} init`, show the user the models
+and compute it printed, and ask them to run `rl start --plan <their plan.md>` in a terminal (a herdr pane) when
+the configuration is right. Leave `rl start` to the user: run from your session it opens the coordinator beside
+you (in herdr) or only prints its command (outside herdr), and you are not the coordinator.
+
+The coordinator's first step is the hypothesis tree: a subagent drafts it and the constraints
+(`docs/constraints.md`: goal, data and compute, resource ceiling, what needs the user's decision) from the plan
+(`{{rl}} tree prompt`). The user reads both drafts on the research page, asks for changes until they are right,
+and approves them together; `{{rl}} tree record` records them and the coordinator releases the first hypothesis
+task.
 
 `{{rl}} resume` does its work once and can be run again whenever something seems stuck. `{{rl}} status` shows the
 state without starting anything: what waits on the user, what was not done by the process (flags), sessions with

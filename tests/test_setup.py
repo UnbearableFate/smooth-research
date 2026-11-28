@@ -1,6 +1,6 @@
-"""bin/rl runs rl on the research project's own Python environment. rl init makes it first (uv init --python
-<version> --no-workspace, then uv add of rl's dependencies, which creates .venv) and only then creates the records
-on it; later commands run there too. These tests drive the real launcher with uv."""
+"""bin/rl runs rl on the research project's own Python environment. rl init makes it (uv init --python <version>
+--no-workspace, then uv add of rl's dependencies, which creates .venv) and writes the default configuration; rl
+start then creates the records on it; later commands run there too. These tests drive the real launcher with uv."""
 
 import os
 import shutil
@@ -25,8 +25,9 @@ def plain_env(monkeypatch):
         monkeypatch.setenv(key, value)
 
 
-def rl(cwd, *args):
-    return subprocess.run([str(LAUNCHER), *map(str, args)], cwd=cwd, capture_output=True, text=True, timeout=600)
+def rl(cwd, *args, env=None):
+    return subprocess.run([str(LAUNCHER), *map(str, args)], cwd=cwd, capture_output=True, text=True, timeout=600,
+                          stdin=subprocess.DEVNULL, env=env)
 
 
 def git(cwd, *args):
@@ -34,19 +35,39 @@ def git(cwd, *args):
 
 
 def init(root, *extra):
+    """rl init, then rl start (outside herdr and not at a terminal: it prints the coordinator's command)."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "plan.md").write_text("# Plan\nA question.\n", encoding="utf-8")
-    return rl(root, "init", "--plan", "plan.md", *extra)
+    made = rl(root, "init", *extra)
+    if made.returncode != 0:
+        return made
+    started = rl(root, "start", "--plan", "plan.md")
+    return subprocess.CompletedProcess(made.args, started.returncode, made.stdout + started.stdout,
+                                       made.stderr + started.stderr)
 
 
 def dependencies(root):
     return tomllib.loads((root / "pyproject.toml").read_text())["project"]["dependencies"]
 
 
-def test_init_makes_the_project_environment_before_the_records(tmp_path):
+def test_init_makes_the_environment_and_the_configuration_and_start_the_records(tmp_path):
     root = tmp_path / "noise-study"
-    done = init(root)
+    root.mkdir()
+    (root / "plan.md").write_text("# Plan\nA question.\n", encoding="utf-8")
+    made = rl(root, "init")
+    assert made.returncode == 0, made.stderr
+    assert (root / "smooth-research.yaml").is_file() and not (root / "research").exists()
+    assert "coordinator: claude:" in made.stdout and "tree: claude:" in made.stdout
+    assert "rl start --plan <plan.md>" in made.stdout
+    early = rl(root, "status")
+    assert early.returncode == 1 and "rl start --plan" in early.stderr
+    nothing = rl(root, "start")
+    assert nothing.returncode == 1 and "a new project starts from its plan" in nothing.stderr
+    done = rl(root, "start", "--plan", "plan.md")
     assert done.returncode == 0, done.stderr
+    assert "committed the working tree" in done.stdout and git(root, "status", "--porcelain") == ""
+    assert "SMOOTH_RESEARCH_SESSION=coordinator" in done.stdout  # not at a terminal: the command, not an exec
+    done = subprocess.CompletedProcess(done.args, 0, made.stdout + done.stdout, made.stderr + done.stderr)
     meta = tomllib.loads((root / "pyproject.toml").read_text())["project"]
     assert meta["name"] == "noise-study" and meta["requires-python"] == ">=3.13"
     assert set(DEPS) <= set(dependencies(root)) and (root / "uv.lock").is_file()
@@ -56,14 +77,15 @@ def test_init_makes_the_project_environment_before_the_records(tmp_path):
     assert (root / ".git").is_dir() and ".venv" in (root / ".gitignore").read_text().split()
     assert "made " in done.stderr and "commit pyproject.toml and uv.lock" in done.stderr
     assert "environment: Python 3.13" in done.stdout and "on the project's .venv" in done.stdout
-    assert "commit the new project" in done.stdout
 
     for cwd in (root, root / "src"):  # later commands, also from below the root, run on the same environment
         later = rl(cwd, "upgrade")
         assert later.returncode == 0 and "on the project's .venv" in later.stdout, later.stderr
         assert later.stderr == ""  # nothing to build
-    again = rl(root, "init", "--plan", "plan.md")
-    assert again.returncode == 0 and "already initialized" in again.stdout and again.stderr == ""
+    again = rl(root, "init")
+    assert again.returncode == 0 and "configuration kept" in again.stdout and again.stderr == ""
+    again = rl(root, "start", "--plan", "plan.md")
+    assert again.returncode == 0 and "already started" in again.stdout, again.stderr
 
     # a role writes records on the same environment
     made = rl(root, "--as", "coordinator", "hypothesis", "add", "--title", "Noise hurts", "--statement",
@@ -120,9 +142,7 @@ def test_new_dependencies_after_a_plugin_update_are_added_on_first_use(tmp_path)
 
 def test_a_researcher_worktree_runs_on_the_main_checkouts_environment(tmp_path):
     root = tmp_path / "p"
-    assert init(root).returncode == 0
-    git(root, "add", ".")
-    git(root, "commit", "-q", "-m", "start")
+    assert init(root).returncode == 0  # rl start committed the working tree
     wt = tmp_path / "p-worktrees" / "researcher-1"
     git(root, "worktree", "add", "-q", "-b", "sr/researcher-1/T-0001", str(wt))
     done = rl(wt / "src", "upgrade")
@@ -142,9 +162,37 @@ def test_a_project_made_before_its_own_environment_runs_on_the_plugins_until_rl_
     assert "not the project's own: rl init in the project root makes one" in done.stdout
     assert Path(os.environ["SMOOTH_RESEARCH_HOME"], "env-dev", ".ready").exists()  # the plugin's, built once
     done = rl(root, "init")
-    assert done.returncode == 0 and "already initialized" in done.stdout, done.stderr
+    assert done.returncode == 0 and "configuration kept" in done.stdout, done.stderr
     assert (root / ".venv/bin/python").exists() and set(DEPS) <= set(dependencies(root))
     assert "on the project's .venv" in rl(root, "upgrade").stdout
+
+
+def test_setup_link_writes_an_rl_that_finds_the_installed_plugin(tmp_path):
+    bin_dir, claude = tmp_path / "bin", tmp_path / "claude"
+    plugin = tmp_path / "cache" / "smooth-research" / "smooth-research" / "9.9.9"
+    (plugin / "bin").mkdir(parents=True)
+    (plugin / "bin" / "rl").write_text("#!/bin/sh\necho installed \"$@\"\n", encoding="utf-8")
+    (plugin / "bin" / "rl").chmod(0o755)
+    (claude / "plugins").mkdir(parents=True)
+    (claude / "plugins" / "installed_plugins.json").write_text(
+        '{\n  "plugins": {\n    "smooth-research@smooth-research": [\n      {\n        "installPath": "%s"\n      }\n'
+        '    ]\n  }\n}\n' % plugin, encoding="utf-8")
+    env = {**os.environ, "SMOOTH_RESEARCH_BIN": str(bin_dir), "CLAUDE_CONFIG_DIR": str(claude),
+           "CODEX_HOME": str(tmp_path / "no-codex")}
+    done = rl(tmp_path, "setup", "--link", env=env)
+    assert done.returncode == 0 and "wrote " in done.stdout, done.stderr
+    ran = subprocess.run([str(bin_dir / "rl"), "status"], capture_output=True, text=True, env=env)
+    assert ran.stdout.strip() == "installed status", ran.stderr
+    # without an installed plugin, the rl that wrote the link
+    env["CLAUDE_CONFIG_DIR"] = str(tmp_path / "no-claude")
+    ran = subprocess.run([str(bin_dir / "rl"), "--help"], capture_output=True, text=True, env=env)
+    assert ran.returncode == 0 and "usage: rl" in ran.stdout, ran.stderr
+    again = rl(tmp_path, "setup", "--link", env=env)  # its own link is rewritten
+    assert again.returncode == 0
+    (bin_dir / "rl").write_text("#!/bin/sh\necho mine\n", encoding="utf-8")  # someone else's is left alone
+    refused = rl(tmp_path, "setup", "--link", env=env)
+    assert refused.returncode == 1 and "left as it is" in refused.stderr
+    assert (bin_dir / "rl").read_text() == "#!/bin/sh\necho mine\n"
 
 
 def test_init_help_makes_nothing(tmp_path):

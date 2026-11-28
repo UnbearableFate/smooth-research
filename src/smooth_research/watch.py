@@ -152,7 +152,7 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     longer ago than its deadline and not reminded (typed once)."""
     config = store.project.config
     name = s["name"]
-    if sessions.starting(s):
+    if sessions.starting(s) or s.get("terminal"):  # a terminal session gets its items from its hooks
         return None
     pane, info = launch.bound(store, s)
     if info is None:

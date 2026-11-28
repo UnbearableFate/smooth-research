@@ -142,7 +142,7 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        host=F(required=True), entry=F(), model=F(), effort=F(), status=F(required=True, enum="session_status"),
        herdr_pane=F(), herdr_tab=F(), host_session_id=F(), cwd=F(), ended_at=F(), last_prompt_at=F(),
        last_seq=F("int"), last_user_at=F(), last_active_at=F(), conversations=F("int"), needs_decision=F(),
-       context_tokens=F("int"), told=F("json"), reminded=F("json")),
+       context_tokens=F("int"), told=F("json"), reminded=F("json"), terminal=F("json")),
     _e("Message", "MSG", kind=F(required=True, enum="message_kind"), subject=F(required=True),
        from_role=F(required=True), to_role=F(required=True), text=F(required=True), refs=F("json"),
        in_reply_to=F(), finding=F(), closed_at=F()),

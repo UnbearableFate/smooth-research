@@ -375,7 +375,8 @@ class Store:
     @contextmanager
     def _open(self, write: bool) -> Iterator[Database]:
         if not self.path.exists():
-            raise RLError("NO_PROJECT", f"no research database at {self.path}; run `rl init`")
+            raise RLError("NO_PROJECT", f"no research database at {self.path}: the project has not started; "
+                                        "run `rl start --plan <plan.md>` in a terminal")
         deadline = time.monotonic() + OPEN_RETRY_S
         while True:
             db = Database(self.path, read_only=not write)
@@ -404,7 +405,7 @@ class Store:
             raise RLError("UNSUPPORTED", f"this project was made before the 2026-11 redesign (record format {version}; "
                                          f"this plugin opens format {MIN_SCHEMA_VERSION} and later). Continue it "
                                          "with the plugin version that made it, or start a new project from its "
-                                         "plan (rl init --plan <plan>); its records are not carried over")
+                                         "plan (rl init, then rl start --plan <plan>); its records are not carried over")
         if version < SCHEMA_VERSION:
             if self.read_only:
                 raise RLError("READ_ONLY", f"the records are in format {version} and this CLI reads format "

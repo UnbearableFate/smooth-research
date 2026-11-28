@@ -416,6 +416,7 @@ def test_a_draft_with_crlf_line_ends_is_recorded_as_written(project, rl):
     path.parent.mkdir(parents=True, exist_ok=True)
     data = flow.DRAFT.replace("\n", "\r\n").encode()
     path.write_bytes(data)
+    tree_draft.constraints_draft(project.project).write_text(flow.CONSTRAINTS, encoding="utf-8")
     ok(rl("tree", "check", who=C))
     ok(rl("tree", "record", "--approval", "approve", who=C))
     with project.read() as tx:

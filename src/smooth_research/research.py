@@ -19,24 +19,13 @@ from pathlib import Path
 
 from . import documents, gitops, labels
 from .flags import Flags
-from .project import CONFIG_NAME, RESEARCH_DIRS, Project, load_config, write_default_config
+from .project import (CONFIG_NAME, MODEL_LISTS, RESEARCH_DIRS, Project, load_config, model_entries,
+                      write_default_config)
 from .roles import Actor, need
 from .schema import LINKABLE, RELATIONS
 from .store import Store, Tx, _sort_key, label_of
 from .upgrade import environment
 from .util import RLError, digest_file, now_utc
-
-CONSTRAINTS_TEMPLATE = """# Constraints
-
-What only the user may change. The coordinator fills this from the plan once, with the user; every role follows
-it, and what it does not allow goes to the user as a decision request.
-
-- Goal and claims in scope:
-- Allowed data, and which compute resources may be used for what (the resources themselves are in
-  smooth-research.yaml, compute):
-- Resource ceiling (total; units such as GPU·h, MIG·h, node·h):
-- Actions that need the user's decision first:
-"""
 
 DEFAULT_PYTHON = "3.13"  # of the project's environment; bin/rl makes it before init (rl init --python)
 VERDICTS = ("supported", "challenged", "inconclusive")
@@ -66,27 +55,54 @@ def ensure_layout(project: Project, skip: list[Path] = ()) -> list[str]:
     write(project.research_root / ".gitignore", GITIGNORE)
     write(project.docs_root / ".gitignore", "# drawn by rl view (and the optional observer, rl watch), not tracked\nresearch.html\n")
     write(project.code_root / ".gitignore", "__pycache__/\n*.py[cod]\n")
-    write(project.constraints_path, CONSTRAINTS_TEMPLATE)
     return made
 
 
-def init_project(root: Path, plan: str | None = None, title: str | None = None) -> dict:
-    """Create the project (or check an existing one) and import the plan."""
+def init_config(root: Path) -> dict:
+    """rl init (design 2026-11-28, 3.1): the default configuration, for the user to look over before rl start. bin/rl
+    has already made the directory a uv project with rl's dependencies. Nothing else is made: no records yet."""
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
+    existed = (root / CONFIG_NAME).is_file()
     write_default_config(root)
     project = Project(root, load_config(root))
+    env_line, _ = environment(project)
+    started = project.db_path.exists()
+    models = [f"  {role}: {', '.join(model_entries(project.config, role))}" for role in MODEL_LISTS]
+    compute = project.config.get("compute") or {}
+    lines = [f"{'configuration kept' if existed else 'wrote the default configuration'}: {root / CONFIG_NAME}",
+             env_line, "models (the first usable entry of each list is used; tree: the coordinator's tree subagent):",
+             *models, f"compute: {', '.join(f'{k}={v}' for k, v in compute.items() if not isinstance(v, (dict, list)))}"
+             if isinstance(compute, dict) else "compute: (not a mapping)"]
+    nxt = (["rl resume: the project has started already"] if started else
+           [f"look over {CONFIG_NAME} (models per role, compute), then: rl start --plan <plan.md>",
+            "rl start commits the whole working tree: keep large data out of it or in .gitignore first"])
+    return {"project": str(root), "config": str(root / CONFIG_NAME), "started": started,
+            "warnings": project.warnings, "summary": "\n".join(lines), "next": nxt}
+
+
+def start_project(project: Project, plan: str | None = None, title: str | None = None) -> dict:
+    """rl start (design 2026-11-28, 3.2): the fixed directories, the records, and the plan sealed as docs/plan.md.
+    A new project starts from its plan; a started one keeps the plan it holds (a different one is refused)."""
+    root = project.root
     ensure_layout(project)
     created = not project.db_path.exists()
-    if created:
-        Store.create(project, title)
-    env_line, _ = environment(project)
-    store = Store(project, "coordinator")
+    if created and not plan:
+        raise RLError("INVALID", "a new project starts from its plan: rl start --plan <plan.md>")
     prep = None
     if plan:
         source = Path(plan).expanduser().resolve()
         if not source.is_file():
             raise RLError("NOT_FOUND", f"plan not found: {plan}")
+        try:
+            source.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise RLError("INVALID", f"the plan {plan} is not UTF-8 text: {exc}") from exc
+    if created:
+        Store.create(project, title)
+    env_line, _ = environment(project)
+    store = Store(project, "coordinator")
+    if plan:
         snapshot = project.plan_path
         with store.read() as tx:
             sealed = tx.meta().get("plan_ref")
@@ -104,14 +120,19 @@ def init_project(root: Path, plan: str | None = None, title: str | None = None) 
         if prep:
             tx.set_meta(plan_ref=plan_ref, plan_source=str(Path(plan).expanduser().resolve()))
         tx.event("project.init" if created else "project.reinit", None, f"plan {plan_ref}; {env_line}")
-    return {"project": str(root), "created": created, "plan_ref": plan_ref, "config": str(root / CONFIG_NAME),
-            "warnings": project.warnings,
-            "summary": (f"{'initialized' if created else 'already initialized'} {root}"
+    warn = [] if not plan or str(plan).lower().endswith((".md", ".markdown")) else \
+        [f"{plan} is not a Markdown file: it was sealed as it is"]
+    return {"project": str(root), "created": created, "plan_ref": plan_ref, "warnings": project.warnings + warn,
+            "summary": (f"{'started' if created else 'already started'} {root}"
                         + (f"; plan {plan_ref} ({project.rel(project.plan_path)})" if plan_ref else "; no plan yet")
-                        + f"\n{env_line}"),
-            "next": (["commit the new project (git init; git add -A; git commit): task branches start from the "
-                      "mainline"] if created else [])
-                    + ["rl resume: opens the coordinator's pane in herdr (and the optional observer)"]}
+                        + f"\n{env_line}")}
+
+
+def init_project(root: Path, plan: str | None = None, title: str | None = None) -> dict:
+    """The configuration and the records in one step, without opening any session (tests, and projects made by an
+    older plugin)."""
+    init_config(root)
+    return start_project(Project(root.resolve(), load_config(root.resolve())), plan, title)
 
 
 def _flags(actor: Actor | None, *roles: str, what: str) -> Flags:

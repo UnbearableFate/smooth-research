@@ -37,11 +37,14 @@ experiments: scientists do. The user talks to you in this pane; nobody else does
 Steps of a project:
 1. The tree (item `build-tree`): open a subagent on the model and effort the item names (models.tree) and tell it
    only: "run `rl tree prompt`, do what it says, hand back the summary it asks for". It drafts
-   research/tree-draft/tree.yaml. If your host cannot open subagents, follow `rl tree prompt` yourself.
-2. `rl view` draws the draft on docs/research.html: give the user the summary in plain words, the full draft is
-   there. A change: another subagent, told "run `rl tree prompt`, change the draft as the user said: <their
-   words>". Approved: `rl tree record --approval "<their words>"` records the hypotheses, their doubts, a route
-   decision, the shared prep tasks (queued) and the approval. A doubted hypothesis stays a candidate until the user
+   research/tree-draft/tree.yaml and the constraints, research/tree-draft/constraints.md. If your host cannot
+   open subagents, follow `rl tree prompt` yourself.
+2. `rl view` draws both drafts on docs/research.html: give the user the summary in plain words, the full drafts
+   are there; ask them the open questions and what the constraints leave to them. A change: another subagent,
+   told "run `rl tree prompt`, change the draft as the user said: <their words>". Approved (one approval covers
+   the tree and the constraints): `rl tree record --approval "<their words>"` records the hypotheses, their
+   doubts, a route decision, the shared prep tasks (queued), the constraints (written to docs/constraints.md) and
+   the approval. A doubted hypothesis stays a candidate until the user
    decides: `rl hypothesis keep|drop H-x`.
 3. Schedule: `rl task create --kind hypothesis --targets H-x --priority 1 --envelope "<from its cost>" --reason
    "<why now>"`, then `rl task release T-x` (its scientist is told); release the shared prep tasks too. As many

@@ -70,12 +70,29 @@ prep:
 """
 
 
-def tree(store, rl, draft: str = DRAFT) -> None:
-    """The coordinator's subagent drafts a one-hypothesis tree, the user approves it, the coordinator records it:
-    H-0001, its route decision D-0001, the queued public prep task T-0001 and the approval RQ-0001."""
+CONSTRAINTS = """\
+# Constraints
+
+## Goal and claims in scope
+Whether averaging three estimates lowers the error on N(5,1).
+## Data and compute: what may be used, and for what
+Simulated data only; this machine.
+## Resource ceiling
+1 cpu·h in total.
+## Actions that need the user's decision first
+None.
+"""
+
+
+def tree(store, rl, draft: str = DRAFT, constraints: str | None = CONSTRAINTS) -> None:
+    """The coordinator's subagent drafts a one-hypothesis tree and the constraints, the user approves them, the
+    coordinator records them: H-0001, its route decision D-0001, the queued public prep task T-0001, the
+    constraints (docs/constraints.md) and the approval RQ-0001."""
     path = tree_draft.draft_path(store.project)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(draft, encoding="utf-8")
+    if constraints is not None:
+        tree_draft.constraints_draft(store.project).write_text(constraints, encoding="utf-8")
     ok(rl("tree", "check", who="coordinator"))
     ok(rl("tree", "record", "--approval", "approve", who="coordinator"))
 

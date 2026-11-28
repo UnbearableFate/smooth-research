@@ -147,7 +147,19 @@ def draft_panel(store: Store) -> str:
     return (head + problems + f"<h3>为什么是这几个假设</h3><p>{esc(d.why or '（没写）')}</p>"
             f"<h3>假设（{len(d.hypotheses)}）</h3>{''.join(hyps) or '<p>没有。</p>'}"
             f"<h3>共用的准备工作</h3><ul>{prep or '<li>没有。</li>'}</ul>"
-            f"<h3>要问你的事</h3><ul>{questions or '<li>没有。</li>'}</ul></section>")
+            f"<h3>要问你的事</h3><ul>{questions or '<li>没有。</li>'}</ul>{constraints_panel(store)}</section>")
+
+
+def constraints_panel(store: Store) -> str:
+    """The constraints draft, approved with the tree (design 2026-11-28, 4): its full text."""
+    path = tree.constraints_draft(store.project)
+    if not path.is_file():
+        return ("<h3>约束草稿</h3><p class=\"muted\">没有草稿" + ("，沿用现在的 docs/constraints.md。"
+                if store.project.constraints_path.is_file() else "，项目也还没有 docs/constraints.md。") + "</p>")
+    text = path.read_bytes().decode("utf-8", errors="replace")
+    return (f"<h3>约束草稿 <span class=\"mono\">{esc(tree.DRAFT_DIR)}/{esc(tree.CONSTRAINTS_FILE)}</span></h3>"
+            "<p class=\"muted\">和假设树一起批准；记下以后写进 docs/constraints.md。</p>"
+            f"<pre class=\"gl\">{esc(text)}</pre>")
 
 
 def render(store: Store) -> str:

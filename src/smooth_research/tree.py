@@ -46,6 +46,7 @@ from .util import LABEL_RE, RLError, digest_bytes, now_utc, short
 
 DRAFT_DIR = "research/tree-draft"
 DRAFT_FILE = "tree.yaml"
+CONSTRAINTS_FILE = "constraints.md"  # the draft of docs/constraints.md, approved with the tree (design 2026-11-28, 4)
 SECTION = "§"  # source: "<document path> § <section>"
 KINDS = ("main", "competing")
 LACKS = ("novelty", "feasibility")
@@ -63,6 +64,10 @@ def draft_dir(project: Project) -> Path:
 def draft_path(project: Project) -> Path:
     """research/tree-draft/tree.yaml: the draft the subagent writes (not a record)."""
     return draft_dir(project) / DRAFT_FILE
+
+
+def constraints_draft(project: Project) -> Path:
+    return draft_dir(project) / CONSTRAINTS_FILE
 
 
 def has_draft(project: Project) -> bool:
@@ -295,13 +300,23 @@ def check(store: Store) -> dict:
     if d.parsed:
         with store.read() as tx:
             resolve(tx, d)
+    cons = constraints_draft(store.project)
+    if not cons.is_file() and not store.project.constraints_path.is_file():
+        d.problems.append(f"no {DRAFT_DIR}/{CONSTRAINTS_FILE}, and the project has no docs/constraints.md yet: draft "
+                          "the constraints as rl tree prompt says")
+    elif cons.is_file():
+        try:
+            cons.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            d.problems.append(f"{DRAFT_DIR}/{CONSTRAINTS_FILE} is not UTF-8 ({exc})")
     if d.problems:
         raise RLError("INVALID", d.problem_text(rel) + ("\nwarnings:\n" + "\n".join(f"- {w}" for w in d.warnings)
                                                         if d.warnings else ""))
     doubts = sum(1 for h in d.hypotheses if h.get("doubt"))
     return {"draft": rel, "warnings": d.warnings,
             "summary": f"{rel}: no problems. {len(d.hypotheses)} hypotheses ({doubts} with a doubt), "
-                       f"{len(d.prep)} shared preparation tasks, {len(d.questions)} questions for the user",
+                       f"{len(d.prep)} shared preparation tasks, {len(d.questions)} questions for the user"
+                       + (f"; constraints draft {DRAFT_DIR}/{CONSTRAINTS_FILE}" if cons.is_file() else ""),
             "next": ["hand back the summary rl tree prompt asks for"]}
 
 
@@ -338,6 +353,15 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
     if sealed.digest != digest:
         raise RLError("CONFLICT", f"{rel} changed while it was read: nothing was recorded; run rl tree record again")
     sealed = replace(sealed, source_path=f"{rel}@{short(digest, 16)}")  # one document per draft text
+    cons_path, cons_sealed, cons_data = constraints_draft(project), None, None
+    if cons_path.is_file():  # approved with the tree: sealed with its route decision, then docs/constraints.md
+        cons_data = cons_path.read_bytes()
+        try:
+            cons_data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RLError("INVALID", f"{DRAFT_DIR}/{CONSTRAINTS_FILE} is not UTF-8 ({exc}): nothing was recorded")
+        cons_sealed = documents.prepare(project, cons_path, "constraints")
+        cons_sealed = replace(cons_sealed, source_path=f"{DRAFT_DIR}/{CONSTRAINTS_FILE}@{short(cons_sealed.digest, 16)}")
     words = (approval or "").strip()
     hfl = Flags(actor.name)
     if not words:
@@ -362,6 +386,7 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         tx.create("Decision", {"id": dec, "kind": "route", "state": "final", "rationale": d.why, "task_id": None,
                                "author": actor.name, "final_at": now})
         tx.update(dec, {"rationale_ref": documents.register(tx, sealed, dec)})  # the exact draft, questions too
+        cons_ref = documents.register(tx, cons_sealed, dec) if cons_sealed else None
         ids: dict[str, str] = {}
         for h in _ordered(d, parents):
             p = parents.get(h["key"])
@@ -408,8 +433,18 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         fl.write(tx, dec)
         tx.event("decision", dec, f"route {', '.join(ids.values())}: {d.why}")
         tx.event("tree.recorded", dec, f"{len(made)} hypotheses, {len(preps)} prep tasks"
+                                       + (f", constraints {cons_ref}" if cons_ref else "")
                                        + (f", approved ({rq})" if rq else ", not approved"))
     warnings = list(d.warnings)
+    if cons_data is not None:
+        try:
+            project.constraints_path.parent.mkdir(parents=True, exist_ok=True)
+            project.constraints_path.write_bytes(cons_data)
+        except OSError as exc:
+            warnings.append(f"docs/constraints.md could not be written ({exc}): copy it from {cons_ref}")
+    elif not project.constraints_path.is_file():
+        warnings.append("no constraints draft was recorded and the project has no docs/constraints.md: draft one "
+                        "with a subagent (rl tree prompt) and show it to the user")
     _cleanup(project, digest, warnings)
     lines = [f"recorded the tree: route decision {dec}" + (f", the user's approval {rq}" if rq else "")]
     for label, hid, h in made:
@@ -418,6 +453,8 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
                      f"{', ' + h['doubt']['lack'] + ' doubt' if h.get('doubt') else ''}] {h['title']}"
                      + (f" · {h['cost']}" if h.get("cost") else ""))
     lines += [f"  prep {tid} queued: {title}" for tid, title in preps]
+    if cons_ref:
+        lines.append(f"  constraints {cons_ref}, approved with the tree: written to docs/constraints.md")
     if d.questions:
         lines.append(f"  questions for the user, kept in the draft sealed with {dec}: " + " | ".join(d.questions))
     lines.append(f"{DRAFT_DIR}/ is deleted: what it held is in the records (the draft itself is {dec}'s document)")
@@ -545,6 +582,27 @@ questions:                       # what only the user can settle
 Run `rl tree check` after writing; fix what it reports until it reports no problems (its warnings are advice).
 """
 
+CONSTRAINTS = """\
+## The constraints
+
+Also write {draft} (Markdown): what only the user may change, which every role follows and the user approves
+together with the tree. {start}Four sections:
+
+```markdown
+# Constraints
+
+## Goal and claims in scope
+## Data and compute: what may be used, and for what
+(the compute resources themselves are in smooth-research.yaml, compute)
+## Resource ceiling
+(the total, in units such as GPU·h, MIG·h or node·h; the hypotheses' `cost` uses the same units)
+## Actions that need the user's decision first
+```
+
+Take each from the documents. What they do not settle, write as "to be decided by the user" in its section and
+put the question in `questions` of the tree draft.
+"""
+
 HAND_BACK = """\
 ## Hand back
 
@@ -553,6 +611,7 @@ only this, so leave the documents' text out:
 - one line per hypothesis: key, kind, title, cost, and its parent if it has one;
 - the doubts, one line each: the hypothesis, novelty or feasibility, the options;
 - the shared preparation work, one line each;
+- the constraints draft: one line per section, "to be decided" where it is open;
 - the questions for the user.
 """
 
@@ -604,12 +663,15 @@ def prompt(store: Store, docs: list[str] = ()) -> dict:
         "",
         *[f"- {s} (read it whole)" for s in shown],
         f"- {constraints}: the budget and other limits, for cost and feasibility"
-        + ("" if project.constraints_path.is_file() else " (it does not exist yet)"),
+        + ("" if project.constraints_path.is_file() else " (it does not exist yet: you draft it, below)"),
         "",
         "## The tree as recorded",
         "",
         *recorded,
         "",
-        RULES, FORMAT.format(draft=draft), HAND_BACK]
+        RULES, FORMAT.format(draft=draft),
+        CONSTRAINTS.format(draft=f"{DRAFT_DIR}/{CONSTRAINTS_FILE}", start=(
+            f"Start from {constraints} as it is: change only what the documents require or the user asked for, and "
+            "keep the rest word for word. " if project.constraints_path.is_file() else "")), HAND_BACK]
     return {"draft": draft, "draft_exists": exists, "documents": shown, "warnings": warnings,
             "summary": "\n".join(parts).rstrip()}

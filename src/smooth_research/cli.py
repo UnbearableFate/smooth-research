@@ -80,7 +80,77 @@ def L(value) -> list[str]:
 
 
 def cmd_init(args):
-    return research.init_project(Path(args.dir or "."), args.plan, args.title)
+    return research.init_config(Path(args.dir or "."))
+
+
+def _commit_all(root: Path) -> str:
+    """rl start commits the whole working tree of the project directory (design 2026-11-28, 3.2; the user's choice):
+    task branches start from the mainline. A failure is reported and the start goes on."""
+    import subprocess
+
+    def git(*a):
+        return subprocess.run(["git", *a], cwd=root, capture_output=True, text=True)
+    if git("rev-parse", "--show-toplevel").returncode != 0:
+        made = git("init", "-q")
+        if made.returncode != 0:
+            return f"not committed: git init failed ({(made.stderr or made.stdout).strip()[:200]})"
+    added = git("add", "-A", "--", ".")
+    if added.returncode != 0:
+        return f"not committed: git add failed ({(added.stderr or added.stdout).strip()[:200]}); commit by hand"
+    if git("diff", "--cached", "--quiet").returncode == 0 and git("rev-parse", "-q", "--verify", "HEAD").returncode == 0:
+        return "nothing new to commit"
+    done = git("commit", "-q", "-m", "Start the research project")
+    if done.returncode != 0:
+        return (f"not committed: {(done.stderr or done.stdout).strip()[:300]}; commit by hand (git add -A; git "
+                "commit): task branches start from the mainline")
+    return f"committed the working tree ({git('rev-parse', '--short', 'HEAD').stdout.strip()})"
+
+
+def _run_on(store: Store, focus: bool = False) -> list[str]:
+    """What rl resume and rl start share (3.3): finish interrupted acceptances, open the coordinator, tell every
+    session with work what it was not told (opening the ones not open), start the observer."""
+    from . import sessions
+    done = [x for x in [watch.retire_older(store)] if x]
+    done += [f"acceptance: {x}" for x in tasks.reconcile_merges(store)]
+    terminal = sessions.terminal_coordinator(store)
+    problem = herdr.problem()
+    if problem and not terminal:
+        done.append(f"no session was opened: {problem}. rl session open NAME --print prints the command that "
+                    "opens one by hand")
+    else:
+        done.append(sessions.ensure_coordinator(store))
+        if focus and not terminal:
+            done += [x for x in [sessions.focus(store, "coordinator")] if x]
+        if not problem:
+            with store.read() as tx:
+                items = inbox.all_items(tx, store.project.config)
+            done += [w for w in sessions.wake_all(store, sorted({i.to for i in items if i.to != "user"}))
+                     if not w.endswith(": told already")]
+    done.append(watch.start(store))
+    return done
+
+
+def cmd_start(args):
+    """rl start (design 2026-11-28, 3.2): the records and the sealed plan, a commit of the working tree, then the
+    coordinator and the observer. Outside herdr, at a terminal, the coordinator runs in this terminal (exec)."""
+    from . import sessions
+    project = find_project(args.project)
+    made = research.start_project(project, args.plan, args.title)  # its warnings include the configuration's
+    store = Store(project, "user")
+    done = [made["summary"], _commit_all(project.root)]
+    if herdr.problem() and not sessions.terminal_coordinator(store):
+        if not args.no_exec and sys.stdin.isatty() and sys.stdout.isatty():
+            done.append("the observer was not started: herdr is not here (rl watch run in another terminal redraws "
+                        "the research page)")
+            print("\n".join(done + [f"warning: {w}" for w in made["warnings"]]
+                            + ["", "starting the coordinator in this terminal ..."]), flush=True)
+            sessions.exec_coordinator(store)  # does not return when the coordinator starts
+            return {"summary": "the coordinator did not start"}
+        done.append("herdr is not here and this is not a terminal: start the coordinator in a terminal with\n  "
+                    + sessions.print_command(store, "coordinator"))
+        return {"summary": "\n".join(done + [""] + status_lines(store)), "warnings": made["warnings"]}
+    done += _run_on(store, focus=True)
+    return {"summary": "\n".join(done + [""] + status_lines(store)), "warnings": made["warnings"]}
 
 
 def cmd_pack(args):
@@ -184,22 +254,8 @@ def cmd_status(args):
 def cmd_resume(args):
     """Run the project on, once (3.3): finish interrupted acceptances, open the coordinator, tell every session with
     work what it was not told (opening the ones not open), start the observer; then the status. Safe to run again."""
-    from . import sessions
     store = _store(args)
-    done = [x for x in [watch.retire_older(store)] if x]
-    done += [f"acceptance: {x}" for x in tasks.reconcile_merges(store)]
-    problem = herdr.problem()
-    if problem:
-        done.append(f"no session was opened: {problem}. rl session open NAME --print prints the command that "
-                    "opens one by hand")
-    else:
-        done.append(sessions.ensure_coordinator(store))
-        with store.read() as tx:
-            items = inbox.all_items(tx, store.project.config)
-        done += [w for w in sessions.wake_all(store, sorted({i.to for i in items if i.to != "user"}))
-                 if not w.endswith(": told already")]
-    done.append(watch.start(store))
-    return {"summary": "\n".join(done + [""] + status_lines(store))}
+    return {"summary": "\n".join(_run_on(store) + [""] + status_lines(store))}
 
 
 def cmd_session(args):
@@ -609,11 +665,16 @@ def build_parser() -> argparse.ArgumentParser:
     def subs(sp):
         return sp.add_subparsers(dest="action", required=True)
 
-    sp = add("init", cmd_init, "create a research project here from a plan")
-    sp.add_argument("--plan", help="the research plan (copied to docs/plan.md and sealed)")
-    sp.add_argument("--title")
+    sp = add("init", cmd_init, "make this directory a research project: its uv environment (bin/rl) and the default "
+                               "configuration, to look over before rl start")
     sp.add_argument("--dir")
     sp.add_argument("--python", default=research.DEFAULT_PYTHON, help="Python of the project's environment (bin/rl)")
+    sp = add("start", cmd_start, "start the project from its plan: the records, the sealed plan, a commit of the "
+                                 "working tree, the coordinator and the observer (run it in a terminal)")
+    sp.add_argument("--plan", help="the research plan, one Markdown file (copied to docs/plan.md and sealed)")
+    sp.add_argument("--title")
+    sp.add_argument("--no-exec", action="store_true",
+                    help="outside herdr: print the command that starts the coordinator instead of running it here")
     sp = add("pack", cmd_pack, "the pack of the calling session: role card, its card, inbox, material")
     sp.add_argument("--for", dest="for_", help="another session's pack (for people and tests)")
     sp = add("inbox", cmd_inbox, "what waits on the calling session now (computed from the records)")

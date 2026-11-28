@@ -44,17 +44,47 @@ def session_start(host: str, raw: str) -> dict:
         if exc.code != "NO_PROJECT":
             return _out("SessionStart", f"Smooth Research project found, but `{rl} status` fails: {exc.message}")
         return _out("SessionStart", f"Smooth Research is available (CLI: {rl}); use its skill to start or resume an "
-                                    "ML research project.")
+                                    "ML research project." + _link_hint(rl))
     name = os.environ.get(ENV_SESSION)
     if name:
+        _note_host_session(project, name, event)
         return _out("SessionStart", f"Smooth Research project at {project.root} (CLI: {rl}). You are the session "
                                     f"{name}. Run `{rl} pack` first and work from what it prints; `{rl} inbox` lists "
                                     "what waits on you. When nothing waits on you, end your turn: the command that "
                                     "hands you work tells you.")
     return _out("SessionStart", f"Smooth Research project at {project.root} (CLI: {rl}). Use the smooth-research "
                                 f"skill: `{rl} status` shows the project; `{rl} resume` runs it (the coordinator's "
-                                "pane, the sessions with work, the observer)."
+                                "pane, the sessions with work, the observer)." + _link_hint(rl)
                 + "".join(f"\n- configuration: {w}" for w in project.warnings))
+
+
+def _link_hint(rl: str) -> str:
+    """While `rl` is not on PATH: how to put it there (rl setup --link writes ~/.local/bin/rl), for the user to start
+    projects in a terminal (rl init, rl start). The hook writes nothing itself."""
+    bin_dir = Path(os.environ.get("SMOOTH_RESEARCH_BIN") or Path.home() / ".local" / "bin")
+    if (bin_dir / "rl").exists() or rl == "rl":  # (Claude Code puts the plugin's bin/ on its own PATH only)
+        return ""
+    return (f" `rl` is not on PATH yet: run `{rl} setup --link` once (it writes ~/.local/bin/rl, which runs the "
+            "installed plugin's rl), so the user can run `rl init` and `rl start` in a terminal.")
+
+
+def _note_host_session(project, name: str, event: dict) -> None:
+    """A session started without a host session id rl chose (Codex, or a coordinator rl start ran in a terminal):
+    its id from the host's event, so a later opening goes on with that conversation."""
+    sid = event.get("session_id")
+    if not sid:
+        return
+    try:
+        from . import sessions
+        from .store import Store
+        store = Store(project, name)
+        with store.read() as tx:
+            s = sessions.open_record(tx, name)
+        if s and not s.get("host_session_id"):
+            with store.write() as tx:
+                tx.update(s["id"], {"host_session_id": str(sid)})
+    except Exception:  # a hook never fails
+        return
 
 
 def _out(event: str, text: str) -> dict:

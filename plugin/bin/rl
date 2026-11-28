@@ -4,7 +4,8 @@
 # rl runs on the research project's own Python environment, <project>/.venv. `rl init [--python 3.13]` first
 # makes the project directory a uv project (uv init --no-workspace; an existing pyproject.toml is kept), then adds
 # rl's dependencies to it (uv add: the records library and YAML, pinned in the project's uv.lock; this creates
-# .venv), and only then runs init on that environment, which creates the records. Every later command in the
+# .venv), and only then runs init on that environment, which writes the default configuration; `rl start --plan`
+# creates the records once the user has looked the configuration over. Every later command in the
 # project runs there too, so the records are always read and written by the library versions the project pins.
 # rl's own code comes from this plugin (src/) and is never installed into the project. When a plugin update
 # changes rl's dependencies, the first command updates the project's (uv add; commit pyproject.toml and uv.lock).
@@ -13,6 +14,7 @@
 # had an environment of their own (`rl init` there gives it one), rl runs on the plugin's environment: built
 # with uv from the plugin's pinned package, one per plugin build, by the first command that needs it (the
 # session-start hook starts that in the background; `rl setup` rebuilds it). Builds run one at a time.
+# `rl setup --link` writes ~/.local/bin/rl, which runs the installed plugin's rl, so `rl` works in any terminal.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(dirname -- "$here")
@@ -186,6 +188,54 @@ from smooth_research.cli import main
 sys.exit(main())' "$package/src" "$@"
 }
 
+# -- rl on PATH (rl setup --link) ---------------------------------------------------------------------------------
+
+link_mark='# smooth-research: rl on PATH (written by rl setup --link)'
+
+link_rl() {  # write $bin_dir/rl: a small script that runs the installed plugin's rl, found again on every call
+  bin_dir=${SMOOTH_RESEARCH_BIN:-$HOME/.local/bin}
+  link="$bin_dir/rl"
+  if [ -e "$link" ] && ! grep -qxF "$link_mark" "$link" 2>/dev/null; then
+    say "$link exists and was not written by rl setup --link: left as it is (remove it, then run this again)"
+    exit 1
+  fi
+  mkdir -p -- "$bin_dir"
+  cat > "$link.tmp.$$" <<LINK
+#!/bin/sh
+$link_mark
+# It runs the rl of the installed smooth-research plugin, looked up on every call, so a plugin update needs no new
+# link: Claude Code's (installed_plugins.json), else the newest Codex one, else the rl that wrote this file.
+set -eu
+claude="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/plugins/installed_plugins.json"
+if [ -f "\$claude" ]; then
+  found=\$(sed -n 's/.*"installPath": *"\([^"]*\/smooth-research\/[^"]*\)".*/\1/p' "\$claude" | while IFS= read -r p; do
+    if [ -x "\$p/bin/rl" ]; then printf '%s\n' "\$p/bin/rl"; break; fi
+  done)
+  [ -n "\$found" ] && exec "\$found" "\$@"
+fi
+codex="\${CODEX_HOME:-\$HOME/.codex}/plugins/cache/smooth-research/smooth-research"
+if [ -d "\$codex" ]; then
+  found=\$(ls -1 "\$codex" 2>/dev/null | sort -V | while IFS= read -r v; do
+    [ -x "\$codex/\$v/bin/rl" ] && printf '%s\n' "\$codex/\$v/bin/rl"
+  done | tail -n 1)
+  [ -n "\$found" ] && exec "\$found" "\$@"
+fi
+if [ -x '$here/rl' ]; then exec '$here/rl' "\$@"; fi
+printf 'smooth-research: no installed plugin found; install it, then run its bin/rl setup --link\n' >&2
+exit 2
+LINK
+  chmod +x "$link.tmp.$$"
+  mv -f "$link.tmp.$$" "$link"
+  echo "wrote $link: rl now runs the installed plugin's rl (also after plugin updates)"
+  case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *) echo "note: $bin_dir is not on PATH: add it (export PATH=\"$bin_dir:\$PATH\" in your shell profile)" ;;
+  esac
+  case $here in
+    *\'*) say "the plugin path $here holds a quote: the link's last fallback will not work" ;;
+  esac
+}
+
 # -- commands ---------------------------------------------------------------------------------------------------
 
 # rl --read-only changes nothing: it neither makes nor updates an environment in the project (uv init, uv add)
@@ -221,6 +271,7 @@ case ${1-} in
     run_project "$@"
     ;;
   setup)
+    if flag --link "$@"; then link_rl; exit 0; fi
     plugin_env force
     target=$(find_project "$@") || target=
     if own_env; then

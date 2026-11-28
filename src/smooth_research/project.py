@@ -649,7 +649,7 @@ def find_project(explicit: str | None = None, start: Path | None = None, read_on
                 return Project(root, load_config(root, not read_only), candidate)
             if candidate == top:
                 break
-    raise RLError("NO_PROJECT", f"no {CONFIG_NAME} in {here} or its parents; run `rl init --plan <plan.md>` "
+    raise RLError("NO_PROJECT", f"no {CONFIG_NAME} in {here} or its parents; run `rl init` "
                                 "in the research project directory")
 
 
