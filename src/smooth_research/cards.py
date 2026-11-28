@@ -96,7 +96,8 @@ The pack gives the hypothesis, its source and the document's path; read what you
    route --targets H-x --rationale ..`. Pieces of the test are tasks, not new hypotheses.
 2. Open a task when its work is at hand (now or next); later steps stay in your plan until then. Dispatch it to a
    researcher: that is the norm. Do a task yourself only when explaining it costs more than doing it, or your next
-   design waits on its result; it is tested, delivered and accepted all the same. Engineering pieces that use each
+   design waits on its result; it is tested, delivered and accepted all the same. An experiment's evidence runs
+   always go through `rl task dispatch` (it seals the design); a quick check of your own is a trial run. Engineering pieces that use each
    other's output are one task for one researcher, or ordered with `--depends-on T-y`, not dispatched side by
    side. A task dispatched while T-y is not accepted goes to its researcher when `rl task accept T-y` merges it
    (the branch is made then); to start it earlier, `rl session open researcher-T-x`.

@@ -302,9 +302,9 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
     warnings: list[str] = []
     with store.write() as tx:
         if kind == "design":
-            task_id, entry, owner = _design_target(store, tx, target, warnings)
+            task_id, entry = _design_target(store, tx, target, warnings)
         else:
-            task_id, entry, owner = _conclusion_target(tx, target, warnings)
+            task_id, entry = _conclusion_target(tx, target, warnings)
         entry.update(requested_by=actor.name, requested_at=now_utc(), question=question)
         current = _recheck_round(tx, recheck_of, kind, task_id, target) if recheck_of else None
         if current is not None and round_ended(tx, current):
@@ -336,7 +336,7 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
                         f"D-y --recheck-of {rv} moves the review to it")]}
 
 
-def _design_target(store: Store, tx: Tx, target: str, warnings: list[str]) -> tuple[str, dict, tuple]:
+def _design_target(store: Store, tx: Tx, target: str, warnings: list[str]) -> tuple[str, dict]:
     task = tx.require(target, "Task")
     if task["kind"] not in ("execute", "prep"):
         raise RLError("INVALID", f"code is reviewed on an execute or preparation task; {target} is a {task['kind']} "
@@ -354,10 +354,10 @@ def _design_target(store: Store, tx: Tx, target: str, warnings: list[str]) -> tu
     entry = {"commit": commit, "target": target}
     if exp:
         entry.update(design=design_key(exp), design_snapshot=sealed_copy(exp))
-    return target, entry, (task.get("holder"), f"{target} is held by {task.get('holder') or 'nobody'}")
+    return target, entry
 
 
-def _conclusion_target(tx: Tx, target: str, warnings: list[str]) -> tuple[str | None, dict, tuple | None]:
+def _conclusion_target(tx: Tx, target: str, warnings: list[str]) -> tuple[str | None, dict]:
     d = tx.require(target, "Decision")
     if d["kind"] not in ("verdict", "stop"):
         raise RLError("INVALID", f"{target} is a {d['kind']} decision: a conclusion review is of a verdict or stop")
@@ -368,8 +368,7 @@ def _conclusion_target(tx: Tx, target: str, warnings: list[str]) -> tuple[str | 
     if d["state"] == "final":
         warnings.append(f"{target} is final already: what the review finds changes nothing in it (a change is a new "
                         "decision)")
-    owner = (d["author"], f"{target} is {d['author']}'s draft") if d.get("author") else None
-    return d.get("task_id"), {"commit": None, "target": target}, owner
+    return d.get("task_id"), {"commit": None, "target": target}
 
 
 def _same_work(t: dict, kind: str, task_id: str | None, target: str) -> bool:

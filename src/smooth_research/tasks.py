@@ -82,7 +82,7 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
                                  "and rl tree record records it once the user approved it")
     fl = _check(actor, *(("coordinator",) if kind in ("hypothesis", "phase") else ("scientist",) if kind == "execute"
                          else ("coordinator", "scientist")), what=f"making a {kind} task")
-    coordinators = kind in ("hypothesis", "phase") or (kind == "prep" and actor.role != "scientist")
+    coordinators = kind in ("hypothesis", "phase") or (kind == "prep" and actor.role == "coordinator")
     if kind == "hypothesis" and (not targets or priority is None or not envelope or not reason):
         raise RLError("INVALID", "a hypothesis task card has four items: --targets H-x, --priority N, --envelope "
                                  "\"about 4 MIG·h\", --reason \"<why here>\"")
@@ -96,8 +96,10 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
     prep = documents.prepare(store.project, mandate, "mandate") if mandate else None
     with store.write() as tx:
         parent = None
-        if not coordinators:
+        if not coordinators:  # the hypothesis task of the caller's work: its own, or the one its task is part of
             found = task_of(tx, actor)
+            if found and found["kind"] != "hypothesis":
+                found = next((tx.get(e["id"], "Task") for e in tx.out(found["id"], "part_of")), None)
             if found and found["kind"] == "hypothesis":
                 parent = found
         if not title:
@@ -271,9 +273,17 @@ def cancel(store: Store, actor: Actor, tid: str, reason: str) -> dict:
         tx.event("task.cancelled", tid, reason)
         if task["state"] == "merging":  # the acceptance it abandons
             sync_candidates(tx, store)
+        # the tasks that waited on it and now wait on nothing: their holder goes on without it, or their creator
+        # dispatches, claims or cancels one not started (nothing is handed on here: the choice is theirs)
+        freed = [d for d in (tx.require(e["id"]) for e in tx.inc(tid, "depends_on"))
+                 if d["state"] in ("open", "active", "blocked") and not waits_on(tx, d["id"])]
     holder = task.get("holder")
+    told = [holder] if holder else []
+    told += [d["holder"] if d.get("worktree") and d.get("holder") else d["creator"] for d in freed]
     return _result(tid, f"{tid} cancelled: {reason} (running jobs are not cancelled by this)", fl, close=[tid],
-                   wake=[holder] if holder else None)
+                   wake=list(dict.fromkeys(told)) or None,
+                   next=[f"{d['id']} waited on {tid} and waits on nothing now: its holder or creator decides how it "
+                         "goes on" for d in freed])
 
 
 # -- tests ----------------------------------------------------------------------------------------------------
@@ -477,11 +487,13 @@ def _after_accept(store: Store, tid: str) -> dict:
             try:
                 with store.write() as tx:
                     fresh = tx.require(d["id"], "Task")
-                    if fresh["state"] == "open" and not fresh.get("holder"):
+                    moved = fresh["state"] == "open" and not fresh.get("holder") and not waits_on(tx, d["id"])
+                    if moved:
                         tx.update(d["id"], _claim_changes(tx, store, fresh, claimant(fresh)))
                         tx.event("task.claimed", d["id"], f"{claimant(fresh)}, its prerequisites accepted")
-                wake.append(claimant(d))
-                notes.append(f"{d['id']} goes to {claimant(d)}")
+                if moved:
+                    wake.append(claimant(d))
+                    notes.append(f"{d['id']} goes to {claimant(d)}")
             except RLError as exc:
                 notes.append(f"{d['id']} not handed on ({exc.message[:200]}): {claimant(d)} claims it")
                 wake.append(claimant(d))
@@ -492,13 +504,17 @@ def _after_accept(store: Store, tid: str) -> dict:
             try:
                 with store.write() as tx:
                     fresh = tx.require(d["id"], "Task")
-                    if fresh["state"] == "open" and fresh.get("holder") and not fresh.get("worktree"):
+                    moved = (fresh["state"] == "open" and fresh.get("holder") and not fresh.get("worktree")
+                             and not waits_on(tx, d["id"]))
+                    if moved:
                         tx.update(d["id"], _claim_changes(tx, store, fresh, fresh["holder"]))
                         tx.event("task.claimed", d["id"], f"{fresh['holder']}, its prerequisites accepted")
-                notes.append(f"{d['id']} goes to {d['holder']}")
-            except RLError as exc:
-                notes.append(f"{d['id']} not handed on ({exc.message[:200]}): {d['holder']} claims it")
-            wake.append(d["holder"])
+                if moved:
+                    notes.append(f"{d['id']} goes to {d['holder']}")
+                    wake.append(d["holder"])
+            except RLError as exc:  # its creator's to-do now: dispatch it again (inbox.task_results)
+                notes.append(f"{d['id']} not handed on ({exc.message[:200]}): {d['creator']} dispatches it again")
+                wake.append(d["creator"])
         elif d.get("holder"):
             nxt.append(f"{d['id']} ({d['holder']}) was started before {tid} was accepted: merge the mainline into "
                        f"{gitops.branch_name(d['id'])}")
@@ -520,6 +536,18 @@ def _after_accept(store: Store, tid: str) -> dict:
 # -- dispatch -------------------------------------------------------------------------------------------------
 
 
+def _dispatchable(task: dict) -> None:
+    tid = task["id"]
+    if task["kind"] not in ("execute", "prep"):
+        raise RLError("INVALID", f"{task['kind']} tasks are not dispatched")
+    if task["state"] not in ("open", "active", "blocked") or (task["state"] == "open" and task.get("holder")
+                                                              and task.get("worktree")):
+        raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is dispatched while it is worked on")
+    if not task.get("worktree") and task["kind"] == "execute":
+        raise RLError("INVALID", f"{tid} has no worktree, so no committed design to seal: rl task claim {tid}, "
+                                 "commit the design, then dispatch")
+
+
 def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> dict:
     """Hand a task to its researcher (3.2): an execute task's design commit (its committed head) is sealed now
     (4.6), with a manifest that parses. Usually its tests pass and a review covers the commit; when not, it is
@@ -531,23 +559,32 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
     _note(note, fl)
     with store.read() as tx:
         task = tx.require(tid, "Task")
-    if task["kind"] not in ("execute", "prep"):
-        raise RLError("INVALID", f"{task['kind']} tasks are not dispatched")
-    if task["state"] not in ("open", "active", "blocked") or (task["state"] == "open" and task.get("holder")
-                                                              and task.get("worktree")):
-        raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is dispatched while it is worked on")
-    if not task.get("worktree") and task["kind"] == "execute":
-        raise RLError("INVALID", f"{tid} has no worktree, so no committed design to seal: rl task claim {tid}, "
-                                 "commit the design, then dispatch")
+    _dispatchable(task)
     warnings = []
     commit = None
+    if task.get("worktree"):  # a branch made before a prerequisite was accepted, handed on: the researcher merges
+        with store.read() as tx:
+            accepted = [d for d in (tx.require(e["id"]) for e in tx.out(tid, "depends_on"))
+                        if d["state"] == "accepted" and d.get("merge_commit")]
+        tip = gitops.head(store.project, tid)
+        behind = [d["id"] for d in accepted if not gitops.is_ancestor(store.project, d["merge_commit"], tip)]
+        if behind:
+            warnings.append(f"{', '.join(behind)} is accepted but not in {gitops.branch_name(tid)}: the researcher "
+                            "is told to merge the mainline first")
+            note = f"merge the mainline first ({', '.join(behind)} is not in the branch)" + (f" · {note}" if note
+                                                                                           else "")
     if task["kind"] == "execute":
         if gitops.dirty(store.project, tid):
             warnings.append(f"{tid}'s worktree has uncommitted changes: what is dispatched is its committed head")
         commit = gitops.head(store.project, tid)
     researcher = session_name("researcher", tid)
+    seen = task["revision"]
     with store.write() as tx:
         task = tx.require(tid, "Task")
+        if task["revision"] != seen:  # changed since it was read (cancelled, claimed, blocked): read it again
+            raise RLError("STALE_REVISION", f"{tid} changed while it was dispatched (now {task['state']}): rl show "
+                                            f"{tid}, then dispatch again if it still should be")
+        _dispatchable(task)
         waiting = waits_on(tx, tid)
         if waiting and not task.get("worktree"):  # its branch is made when its prerequisites are in the mainline
             changes = {**_hold(tx, task, researcher), "dispatch_note": note, "revision": task["revision"] + 1}
@@ -775,7 +812,8 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
         tx.update(tid, {"state": "delivered", "conclusion": conclusion, "delivered_commit": head,
                         "delivered_at": now_utc(), "state_note": note, "return_note": None,
                         "revision": task["revision"] + 1})
-        if task["kind"] == "phase":
+        reported = {a.get("decision_id") for a in tx.all("Ask", kind="report")}
+        if task["kind"] == "phase" and not any(d["id"] in reported for d in ds):  # older records: no report yet
             for old in tx.all("Ask", kind="report"):
                 if old["state"] == "open":
                     tx.update(old["id"], {"state": "closed"})

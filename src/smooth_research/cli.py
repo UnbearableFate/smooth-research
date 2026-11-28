@@ -48,7 +48,11 @@ def _store(args) -> Store:
     read_only = getattr(args, "read_only", False)
     project = find_project(args.project, read_only=read_only)
     args.config_warnings = project.warnings
-    args.store = Store(project, getattr(args, "as_", None) or "user", read_only=read_only)
+    try:  # every event names the session that ran the command: --as, else its pane's environment
+        who = current(getattr(args, "as_", None))
+    except RLError:
+        who = None  # a malformed name: the command that needs a session says so
+    args.store = Store(project, who.name if who else "user", read_only=read_only)
     _resolve_labels(args, args.store)
     return args.store
 
@@ -218,7 +222,7 @@ def status_lines(store: Store) -> list[str]:
         mine = [i for i in items if i.to == "user"]
         lines.append(f"waiting on you ({len(mine)}):")
         lines += [f"  {i.type} {i.subject}: {i.ask}" + (f" — {i.note}" if i.note else "") for i in mine]
-        flagged = flagmod.flagged(tx)
+        flagged = [(rec, f) for rec, f in flagmod.flagged(tx) if f["code"] in flagmod.CODES]  # older codes: rl show
         lines.append(f"not done by the process ({len(flagged)}):")
         lines += [f"  {rec['id']} {flagmod.line(f)}" for rec, f in flagged[-20:]]
         if len(flagged) > 20:

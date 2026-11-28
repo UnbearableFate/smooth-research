@@ -127,12 +127,17 @@ def launch_args(store: Store, entry: adapters.Entry, kind: str, name: str, host_
 def herdr_name(store: Store, name: str) -> str:
     """The herdr agent name (and tab label) of a session: herdr takes [a-z][a-z0-9_-]{0,31}, unique on its server,
     so the session name is lowercased behind a tag of the project (four letters of its folder and eight hex digits
-    of a digest of its path), and two projects with the same record ids keep apart."""
+    of a digest of its path), and two projects with the same record ids keep apart. Other characters become "_"
+    (scientist-H1.1, the scientist of a sub-hypothesis: herdr refuses the dot); a name too long to fit ends in a
+    digest of the whole name, so two long siblings do not meet at the cut."""
     root = str(store.project.root.resolve())
     slug = re.sub(r"[^a-z0-9]", "", store.project.root.name.lower())[:4]
     slug = slug if slug[:1].isalpha() else "p" + slug[:3]
     tag = hashlib.blake2b(root.encode(), digest_size=4).hexdigest()
-    return f"{slug}{tag}-{name.lower()}"[:32]
+    full = f"{slug}{tag}-{re.sub(r'[^a-z0-9_-]', '_', name.lower())}"
+    if len(full) <= 32:
+        return full
+    return full[:26] + hashlib.blake2b(name.encode(), digest_size=3).hexdigest()
 
 
 def bound(store: Store, s: dict) -> tuple[str | None, dict | None]:

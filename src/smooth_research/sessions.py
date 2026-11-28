@@ -545,7 +545,8 @@ def ending_task(tx: Tx, tid: str) -> list[str]:
     names = [f"researcher-{tid}"] + [f"reviewer-{r['id']}" for r in tx.all("Ticket", task_id=tid)
                                      if r["kind"] == "review"]
     if task["kind"] in ("hypothesis", "phase", "tree"):
-        names.append(scientist_of(task))
+        if finished(tx, scientist_of(task)):  # a scientist on another task of its hypothesis keeps working
+            names.append(scientist_of(task))
         for e in tx.inc(tid, "part_of"):
             names += ending_task(tx, e["id"])
         names += [f"advisor-{a['id']}" for a in tx.all("Ticket", task_id=tid) if a["kind"] == "advice"]

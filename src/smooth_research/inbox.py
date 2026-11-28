@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 
 from .project import limit
 from .reviews import ENDED, ended, open_findings, pass_key, target_text
-from .roles import scientist_of, session_name
+from .roles import scientist_of, session_name, task_of
 from .schema import TASK_DONE
 from .store import Tx
 from .util import RLError, now_utc, parse_time
@@ -50,7 +50,8 @@ class Item:
             return f"{base}#{self.extra['pass']}"
         base = f"{base}@{self.extra['rev']}" if self.extra.get("rev") is not None else base
         came = self.extra.get("prerequisites")  # the prerequisites that came in while it was held: news once
-        return base + ("" if not came else "+prerequisites" if came == "in" else f"+prerequisites:{came}")
+        base += "" if not came else "+prerequisites" if came == "in" else f"+prerequisites:{came}"
+        return base + (f"+gone:{self.extra['gone']}" if self.extra.get("gone") else "")  # one cancelled: news too
 
 
 TEST_PURPOSES = ("merge-test", "design-test", "review-test")  # runs that are not the task's evidence
@@ -141,12 +142,16 @@ class Rules:
 
     def scientist_waits(self, task: dict) -> str | None:
         """Why a scientist's task waits on someone else or on something external (None: it waits on the scientist)."""
+        waiting = self.unfinished_deps(task)
+        if waiting:
+            return f"its prerequisites: {', '.join(d['id'] for d in waiting)}"
         kids = self.children(task["id"])
         holder = task.get("holder")
         mine = [task["id"]] + [k["id"] for k in kids]
+        own = [k for k in kids if k["state"] == "active" and k.get("holder") == holder and not self.unfinished_deps(k)]
         with_researchers = [k["id"] for k in kids if k["state"] in ("active",) and k.get("holder", "").startswith(
             "researcher-")]
-        if with_researchers:
+        if with_researchers and not own:  # a task it does itself is work for it now
             return f"tasks with researchers: {', '.join(with_researchers)}"
         rounds = self.waiting_rounds(mine) + [t for t in self.tickets if t["kind"] == "review"
                                               and t["status"] == "waiting" and t.get("review_kind") == "conclusion"
@@ -262,7 +267,9 @@ class Rules:
                 self.add(type="prep-task", to=who, subject=t["id"], ask=f"claim {t['id']}, write the code, run it "
                          "until the done check passes, deliver", cmd=f"rl task claim {t['id']}",
                          since=t["released_at"], frm="coordinator", note=t.get("requirement"))
-            if t["state"] == "active" and t.get("holder") == who and not self.researcher_waits(t):
+            holder = t.get("holder") or ""
+            if t["state"] == "active" and holder.startswith("researcher-") and not self.researcher_waits(t):
+                who = holder
                 kind = "returned" if t.get("return_note") else "merge-conflict" if t.get("merge_state") == "conflict" \
                     else "task-card"
                 note = t.get("return_note") or t.get("merge_note") or t.get("answer_note") or t.get("dispatch_note")
@@ -276,6 +283,7 @@ class Rules:
                 if gone:
                     note = (f"{', '.join(gone)}, which it depended on, was cancelled: go on without it, or block"
                             + (f" · {note}" if note else ""))
+                    extra = {**extra, "gone": ",".join(gone)}
                 self.add(type=kind, to=who, subject=t["id"], extra=extra,
                          ask="fix engineering findings, run, deliver"
                          if t["kind"] == "execute" else "write the code, pass the done check, deliver",
@@ -726,6 +734,9 @@ class Rules:
             for role, who in (("researcher", session_name("researcher", t["id"])), ("scientist", scientist)):
                 if not who or who not in open_names:
                     continue
+                now_on = task_of(self.tx, who) if role == "scientist" and t["kind"] == "hypothesis" else None
+                if now_on and now_on["id"] != t["id"] and now_on["state"] not in TASK_DONE:
+                    continue  # the scientist of the hypothesis works on another task of it
                 if t["state"] == "cancelled":
                     self.add(type="task-cancelled", to=who, subject=t["id"], ask=f"stop working on {t['id']}: it was "
                              "cancelled; end your turn", cmd=f"rl show {t['id']}", since=self.since([t["id"]]),

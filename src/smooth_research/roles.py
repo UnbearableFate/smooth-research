@@ -80,8 +80,9 @@ def scientist_of(task: dict) -> str:
 
 def task_of(tx, who: Actor | str | None) -> dict | None:
     """The task a session is on: T-x of researcher-T-x (and of scientist-T-x in older records); for a scientist
-    named after its hypothesis, the hypothesis task that tests it: the unfinished one, else the newest. None for
-    the coordinator, a reviewer or an advisor, and for a name that leads to no task."""
+    named after its hypothesis, the hypothesis task that tests it: the unfinished one it holds, else an unfinished
+    released one, else a queued one (a retest queued meanwhile does not take the session from its current task),
+    else the newest. None for the coordinator, a reviewer or an advisor, and for a name that leads to no task."""
     actor = parse(who) if isinstance(who, str) else who
     if actor is None or not actor.subject or actor.role not in ("scientist", "researcher"):
         return None
@@ -100,4 +101,6 @@ def task_of(tx, who: Actor | str | None) -> dict | None:
                     if t and t["kind"] == "hypothesis"), key=lambda t: t["id"])
     mine = [t for t in tasks if scientist_of(t) == actor.name] or tasks
     unfinished = [t for t in mine if t["state"] not in TASK_DONE]
-    return (unfinished or mine or [None])[-1]
+    held = [t for t in unfinished if t.get("holder") == actor.name]
+    released = [t for t in unfinished if t["state"] != "queued"]
+    return (held or released or unfinished or mine or [None])[-1]

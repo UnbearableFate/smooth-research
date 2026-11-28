@@ -154,6 +154,18 @@ def test_releasing_one_hypothesis_task_opens_one_scientist_named_after_it(projec
         assert sessions.folder(project, tx, S) == str(gitops.checkout_in(project.project, "T-0001"))
 
 
+def test_the_scientist_of_a_sub_hypothesis_opens_too(project, rl, fake):
+    """better_muon's pilot was H1.1: its scientist is scientist-H1.1, and herdr names take no dot."""
+    flow.tree(project, rl)
+    ok(rl("hypothesis", "add", "--title", "Pilot", "--statement", "s", "--purpose", "p", "--parent", "H1", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H1.1", "--priority", "1", "--envelope",
+          "about 50 node·h", "--reason", "cheap first", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    assert task(project, "T-0001")["holder"] == "scientist-H1.1"
+    assert set(opened(project)) == {"scientist-H1.1"}
+    assert "Hypothesis task card" in ok(rl("pack", who="scientist-H1.1"))
+
+
 def test_four_ordered_prep_tasks_open_sessions_only_when_their_prerequisites_are_in(project, rl, fake):
     """1.1 and 2 (the chain env -> package -> scaffold, env -> baseline): all four were dispatched at once; two
     researchers blocked within a minute. Now a dispatched task whose prerequisites are not accepted opens nothing,
@@ -269,3 +281,153 @@ def test_two_related_tasks_never_wait_on_each_other(project, rl, fake):
     ok(rl("task", "accept", "T-0002", who=S))
     assert flow.types(project, "researcher-T-0003") == ["task-card"]
     assert all_flags(project) == []
+
+
+# -- the first review of d9cbf7c (reports/DOING/code_review/gpt-6.2-astra_d9cbf7c_261128-0612.md) -------------------
+
+
+def test_a_command_in_a_pane_is_recorded_as_its_session(project, rl, monkeypatch):
+    """Finding 1: with only the pane's environment set, the event named the user, so who did a step was false."""
+    released(project, rl)
+    monkeypatch.setenv("SMOOTH_RESEARCH_SESSION", S)
+    prep(rl, "env")
+    with project.read() as tx:
+        [ev] = [e for e in tx.all("Event", entity_id="T-0002") if e["type"] == "task.created"]
+    assert ev["actor"] == S and task(project, "T-0002")["creator"] == S
+
+
+def test_long_session_names_stay_apart_in_herdr(project):
+    """Finding 2: the herdr name is cut at 32 characters; two deep siblings must not meet at the cut."""
+    from smooth_research import launch
+    a, b = (launch.herdr_name(project, f"scientist-H12.13.14.15.{n}") for n in (1, 2))
+    assert a != b and len(a) <= 32 and len(b) <= 32 and "." not in a
+    assert launch.herdr_name(project, "researcher-T-0042").endswith("-researcher-t-0042")  # unchanged when it fits
+
+
+def test_a_queued_retest_does_not_take_the_scientist_from_its_task(project, rl, fake):
+    """Finding 3: queuing another task of H1 moved scientist-H1's records to it, and cancelling it closed the
+    scientist still working on T-0001."""
+    released(project, rl)
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "2", "--envelope", "1 h",
+          "--reason", "a retest later", who=C))  # T-0002, queued
+    from smooth_research import roles
+    with project.read() as tx:
+        assert roles.task_of(tx, S)["id"] == "T-0001"
+    prep(rl, "env")  # T-0003
+    with project.read() as tx:
+        assert [e["id"] for e in tx.out("T-0003", "part_of")] == ["T-0001"]
+    ok(rl("task", "cancel", "T-0002", "--reason", "not needed", who=C))
+    assert S in opened(project)
+    assert "task-cancelled" not in flow.types(project, S)
+
+
+def test_a_scientist_doing_a_task_itself_keeps_an_item(project, rl, fake):
+    """Finding 4: with one child at a researcher, the scientist's own task gave it no item at all."""
+    released(project, rl)
+    prep(rl, "env")  # T-0002, kept by the scientist
+    prep(rl, "pkg")  # T-0003, dispatched
+    ok(rl("task", "dispatch", "T-0003", who=S))
+    ok(rl("link", "T-0003", "depends_on", "T-0002", who="researcher-T-0003"))
+    assert flow.types(project, S) == ["hypothesis-task"]
+    assert "waits on nobody" not in ok(rl("doctor"))
+
+
+def test_an_active_hypothesis_task_waiting_on_another_gives_its_scientist_nothing(project, rl, fake):
+    """Finding 4: an active hypothesis task waiting on another hypothesis task still reopened its scientist."""
+    released(project, rl)
+    ok(rl("hypothesis", "add", "--title", "B", "--statement", "s", "--purpose", "p", who=C))  # H2
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H2", "--priority", "2", "--envelope", "1 h",
+          "--reason", "after H1", who=C))  # T-0002
+    ok(rl("task", "claim", "T-0002", who="scientist-H2"))
+    ok(rl("link", "T-0002", "depends_on", "T-0001", who=C))
+    assert flow.types(project, "scientist-H2") == []
+    ok(rl("resume"))
+    assert "scientist-H2" not in opened(project)
+
+
+def test_a_dispatch_that_meets_a_cancellation_is_refused_not_applied(project, rl, fake, monkeypatch):
+    """Finding 5: dispatch checked the task before its write and revived a task cancelled in between."""
+    released(project, rl)
+    prep(rl, "env")  # T-0002, held by the scientist with its worktree
+    real = gitops.head
+
+    def cancel_meanwhile(project_, tid):
+        monkeypatch.setattr(gitops, "head", real)
+        ok(rl("task", "cancel", "T-0002", "--reason", "dropped", who=C))
+        return real(project_, tid)
+    monkeypatch.setattr(gitops, "head", cancel_meanwhile)
+    code, _, err = rl("task", "dispatch", "T-0002", who=S)
+    assert code == 3 and "changed while it was dispatched" in err
+    assert task(project, "T-0002")["state"] == "cancelled"
+
+
+def test_cancelling_the_last_prerequisite_tells_whoever_goes_on(project, rl, fake):
+    """Finding 6: cancelling a prerequisite told nobody, and the card's key did not change."""
+    released(project, rl)
+    prep(rl, "env")                       # T-0002
+    prep(rl, "pkg")                       # T-0003, started, then found it needs T-0002
+    prep(rl, "scaffold", depends=("T-0002",))  # T-0004, dispatched while it waited
+    for tid in ("T-0002", "T-0003", "T-0004"):
+        ok(rl("task", "dispatch", tid, who=S))
+    ok(rl("link", "T-0003", "depends_on", "T-0002", who="researcher-T-0003"))
+    code, out, _ = rl("--json", "task", "cancel", "T-0002", "--reason", "another way", who=S)
+    result = json.loads(out)
+    assert code == 0 and {"researcher-T-0003", S} <= set(result["wake"])
+    [card] = flow.items(project, "researcher-T-0003")
+    assert "T-0002, which it depended on, was cancelled" in card.note and "+gone:T-0002" in card.key()
+    assert "dispatch T-0004 again" in [i.ask for i in flow.items(project, S) if i.subject == "T-0004"][0]
+
+
+def test_handing_on_an_early_branch_says_to_merge_the_prerequisite(project, rl, fake):
+    """Finding 7: a branch made before its prerequisite was accepted, dispatched after, said nothing."""
+    released(project, rl)
+    prep(rl, "env")                            # T-0002
+    prep(rl, "pkg", depends=("T-0002",))       # T-0003
+    ok(rl("task", "claim", "T-0003", who=S))   # its branch now, before T-0002 is in
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    build_and_deliver(project, rl, "T-0002", "env")
+    ok(rl("task", "accept", "T-0002", who=S))
+    out = ok(rl("task", "dispatch", "T-0003", who=S))
+    assert "T-0002 is accepted but not in sr/T-0003" in out
+    [card] = flow.items(project, "researcher-T-0003")
+    assert "merge the mainline first (T-0002" in card.note
+
+
+def test_a_researchers_follow_up_task_sits_under_the_hypothesis(project, rl, fake):
+    """Finding 9: a prep task a researcher made was queued with no hypothesis and reached nobody."""
+    released(project, rl)
+    prep(rl, "env")
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    ok(rl("task", "create", "--kind", "prep", "--title", "fix", "--requirement", "r", "--done-check", "true",
+          who="researcher-T-0002"))
+    t = task(project, "T-0003")
+    with project.read() as tx:
+        assert [e["id"] for e in tx.out("T-0003", "part_of")] == ["T-0001"]
+    assert t["state"] == "active" and t["holder"] == "researcher-T-0002"
+    assert "T-0003" in [i.subject for i in flow.items(project, "researcher-T-0002")]
+
+
+def test_status_lists_only_the_flags_in_use(project, rl):
+    """Finding 11: retired who-did-it flags of older records showed as steps not done by the process."""
+    released(project, rl)
+    with project.write() as tx:
+        tx.update("T-0001", {"flags": [{"code": "role", "text": "old", "at": "2026-11-27T00:00:00+00:00",
+                                        "by": "x"}]})
+    out = ok(rl("status"))
+    assert "not done by the process (0)" in out
+    assert "'code': 'role'" in ok(rl("show", "T-0001"))  # kept on the record
+
+
+def test_an_older_phase_task_delivered_after_its_report_does_not_ask_again(project, rl, fake):
+    """Finding 10: the phase decision opened the report; delivering the older phase task opened a second one."""
+    flow.concluded(project, rl)
+    ok(rl("task", "accept", "T-0001", who=C))
+    ok(rl("task", "create", "--kind", "phase", "--phase", "PH-0001", "--title", "Phase 1 conclusion", who=C))
+    ok(rl("task", "release", "T-0003", who=C))
+    ok(rl("decide", "--kind", "phase", "--targets", "PH-0001", "--rationale", "done", who="scientist-T-0003"))
+    [report] = flow.items(project, "user")
+    ok(rl("request", "answer", report.subject, "--by", "user", "--text", "read it", who=C))
+    ok(rl("task", "deliver", "T-0003", "--conclusion", "phase done", who="scientist-T-0003"))
+    assert flow.types(project, "user") == []
+    with project.read() as tx:
+        assert len(tx.all("Ask", kind="report")) == 1
