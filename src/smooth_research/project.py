@@ -352,11 +352,14 @@ _HOURS = re.compile(r"(?:·|_|-|\b)h(?:ours?)?$|^h(?:ours?)?$", re.IGNORECASE)
 def _ceiling(text: str) -> str | None:
     """A tier row's ceiling as an envelope reads it ("up to 1,000 node·h" -> "1000 node·h"; "4 MIG·h, 0.5 node·h"
     keeps both): every quantity with a unit of hours (node·h, GPU·h, MIG·h, cpu·h, nodeh, node_hours), table cells
-    joined; None without one, so a row of prose names no ceiling."""
+    joined; None without one, so a row of prose names no ceiling, and None when one unit comes twice (ambiguous)."""
     from .usage_view import UNIT_NAMES, unit_key
-    found = [f"{m.group(1).replace(',', '')} {m.group(2)}" for m in _QUANTITY.finditer(text.replace("|", " "))
+    found = [(m.group(1).replace(",", ""), m.group(2)) for m in _QUANTITY.finditer(text.replace("|", " "))
              if _HOURS.search(m.group(2)) or unit_key(m.group(2)) in UNIT_NAMES]
-    return ", ".join(found) or None
+    units = [unit_key(unit) for _, unit in found]
+    if len(set(units)) != len(units):  # "10 node·h (previously 100 node·h)": which one is meant is not clear
+        return None
+    return ", ".join(f"{q} {unit}" for q, unit in found) or None
 
 
 def constraint_tiers(project: Project) -> dict[str, str]:

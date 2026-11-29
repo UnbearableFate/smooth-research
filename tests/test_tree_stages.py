@@ -10,6 +10,7 @@ from smooth_research import tree
 from smooth_research.project import tier_table
 from smooth_research.store import Store
 from smooth_research.usage_view import envelope
+from smooth_research.util import atomic_write as tree_atomic_write
 
 C = "coordinator"
 
@@ -163,7 +164,7 @@ def test_record_keeps_tiers_and_decisions_and_leaves_out_a_dropped_entry(project
     assert "tier undecided: H-0003" in out
     with project.read() as tx:
         [ev] = [e for e in tx.all("Event") if e["type"] == "tree.recorded"]
-    assert "left out by the user's decision: luck" in ev["summary"]
+    assert "1 left out by the user's decision" in ev["summary"] and 'luck "drop it"' in ev["summary"]
 
 
 def test_the_envelope_comes_from_the_tier_and_an_undecided_tier_is_asked_for(project, rl):
@@ -223,27 +224,33 @@ hypotheses:
     assert "build-tree" not in flow.types(project, C)
     with project.read() as tx:
         [ev] = [e for e in tx.all("Event") if e["type"] == "tree.recorded"]
-    assert 'decision: only (their words: only "drop it"' in ev["summary"]
+    assert '1 left out by the user\'s decision' in ev["summary"] and 'only "drop it"' in ev["summary"]
 
 
-def test_a_retried_record_finishes_writing_the_approved_constraints(project, rl, monkeypatch):
+def test_the_constraints_are_written_with_the_record_and_a_failed_write_records_nothing(project, rl, monkeypatch):
     write(project)
     cons = project.project.constraints_path
     cons.write_text("# Constraints\n## Resource ceiling\n- mid: 5 node·h\n", encoding="utf-8")
-    publish, cleanup = tree._publish, tree._cleanup
-    monkeypatch.setattr(tree, "_publish", lambda *a: None)  # a crash after the transaction
-    monkeypatch.setattr(tree, "_cleanup", lambda *a: None)
+
+    def fail(*a):
+        raise OSError("disk full")
+    monkeypatch.setattr(tree, "atomic_write", fail)
+    code, _, err = rl("tree", "record", "--approval", "approved", who=C)
+    assert code == 3 and "nothing was recorded" in err
+    assert hyps(project) == {} and "5 node·h" in cons.read_text("utf-8") and tree.has_draft(project.project)
+    assert "tree-recorded" not in flow.types(project, C)
+    monkeypatch.setattr(tree, "atomic_write", tree_atomic_write)
     ok(rl("tree", "record", "--approval", "approved", who=C))
-    assert "5 node·h" in cons.read_text(encoding="utf-8")
-    monkeypatch.setattr(tree, "_publish", publish)
-    monkeypatch.setattr(tree, "_cleanup", cleanup)
-    # the retry overwrites nothing: it says what differs and keeps the drafts (recheck of 09f8da9)
+    assert cons.read_text("utf-8") == CONSTRAINTS and not tree.draft_dir(project.project).exists()
+
+
+def test_a_retry_with_another_constraints_draft_keeps_it(project, rl):
+    write(project)
+    ok(rl("tree", "record", "--approval", "approved", who=C))
+    write(project, constraints=CONSTRAINTS + "- high: 9 cpu·h\n")  # the same tree, edited constraints
     out = ok(rl("tree", "record", "--approval", "approved", who=C))
-    assert "recorded already" in out and "copy the draft there" in out and "5 node·h" in cons.read_text("utf-8")
-    assert tree.constraints_draft(project.project).read_text("utf-8") == CONSTRAINTS
-    cons.write_text(CONSTRAINTS, encoding="utf-8")  # the agent copies it, as told
-    ok(rl("tree", "record", "--approval", "approved", who=C))
-    assert not tree.draft_dir(project.project).exists()
+    assert "recorded already" in out and "the draft was not recorded" in out
+    assert project.project.constraints_path.read_text("utf-8") == CONSTRAINTS and tree.has_draft(project.project)
 
 
 def test_a_constraints_draft_changed_during_the_record_is_kept(project, rl, monkeypatch):
@@ -251,8 +258,8 @@ def test_a_constraints_draft_changed_during_the_record_is_kept(project, rl, monk
     publish = tree._publish
 
     def edit_then_publish(*a):
+        publish(*a)
         tree.constraints_draft(project.project).write_text(CONSTRAINTS + "- high: 9 cpu·h\n", encoding="utf-8")
-        return publish(*a)
     monkeypatch.setattr(tree, "_publish", edit_then_publish)
     out = ok(rl("tree", "record", "--approval", "approved", who=C))
     assert "is not the one recorded" in out and "high: 9 cpu·h" in tree.constraints_draft(project.project).read_text(
@@ -262,6 +269,7 @@ def test_a_constraints_draft_changed_during_the_record_is_kept(project, rl, monk
 def test_a_ceiling_keeps_every_unit_and_a_phase_route_leaves_build_tree(project, rl):
     assert envelope(tier_table("## Resource ceiling\n- low: 4 MIG·h, 0.5 node·h\n- mid: 10 nodeh\n")["low"]) == {
         "mig_instance_hours": 4.0, "node_hours": 0.5}
+    assert tier_table("## Resource ceiling\n- mid: up to 10 node·h (previously 100 node·h)\n") == {}  # ambiguous
     assert "build-tree" in flow.types(project, C)
     ok(rl("phase", "create", "--title", "planning", who=C))
     ok(rl("decide", "--kind", "route", "--targets", "PH-0001", "--rationale", "plan first", who=C))

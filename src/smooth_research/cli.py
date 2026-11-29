@@ -202,10 +202,11 @@ def compute_lines(tx, store_project=None) -> list[str]:
                    + (f" · budget {ph['budget']}" if ph.get("budget") else ""))
     outside: dict[str, float] = {}
     shared = False
-    for t in tx.all("Task"):  # work outside any phase: hypothesis tasks and tasks of no hypothesis task
-        if t["kind"] in ("hypothesis", "prep", "execute") and not tx.out(t["id"], "in_phase") and (
-                t["kind"] == "hypothesis" or not tx.out(t["id"], "part_of")):
-            u = task_usage(tx, t)
+    for t in tx.all("Task"):  # each task's own runs, counted under no phase: neither it nor its hypothesis task
+        parent = next((e["id"] for e in tx.out(t["id"], "part_of")), None)  # is in one (the phase lines count those)
+        if t["kind"] in ("hypothesis", "prep", "execute") and not tx.out(t["id"], "in_phase") and not (
+                parent and tx.out(parent, "in_phase")):
+            u = task_usage(tx, {**t, "kind": "own"})  # not rolled up: its children are counted on their own
             shared = shared or bool(u["shared"])
             for unit, q in u["used"].items():
                 outside[unit] = outside.get(unit, 0.0) + q
