@@ -10,8 +10,8 @@ yet, so a notice is only a pointer and a missed one loses nothing. By the state 
    (the user's, for the coordinator's own dialog);
 4. no live session: it is opened (going on with its earlier host conversation when there is one), and its first
    prompt tells it to read its pack;
-5. the coordinator while the user talked to it within agents.user_quiet_minutes: nothing is typed; its
-   UserPromptSubmit hook adds the items when the user speaks next, its Stop hook when it ends its turn;
+5. the coordinator or the tree builder while the user talked to it within agents.user_quiet_minutes: nothing is
+   typed; its UserPromptSubmit hook adds the items when the user speaks next, its Stop hook when it ends its turn;
 6. anything that fails (no herdr, a timeout): the command still succeeds and says who was not told and how to
    open the session by hand.
 
@@ -34,7 +34,7 @@ from pathlib import Path
 
 from . import adapters, gitops, herdr, inbox, launch, usage
 from .project import agents_value, usable_entries
-from .roles import parse, scientist_of, task_of
+from .roles import TALKS_WITH_USER, TREE_BUILDER, parse, scientist_of, task_of
 from .schema import TASK_DONE
 from .store import Store, Tx
 from .util import RLError, now_utc, parse_time
@@ -60,10 +60,14 @@ def subject_of(tx: Tx, name: str) -> dict | None:
 
 
 def finished(tx: Tx, name: str) -> bool:
-    """A session's work is over: its task accepted or cancelled, its ticket passed or closed."""
+    """A session's work is over: its task accepted or cancelled, its ticket passed or closed; the tree builder's
+    when no tree request is asked or open."""
     actor = parse(name)
     if actor.role == "coordinator":
         return False
+    if name == TREE_BUILDER:
+        from .tree import pending_request
+        return pending_request(tx) is None
     rec = subject_of(tx, name)
     if rec is None:
         return True
@@ -345,7 +349,7 @@ def _status(store: Store, s: dict, pane: str, info: dict) -> tuple[str, dict]:
     changes: dict = {}
     if seq is not None and seq != s.get("last_seq"):
         changes.update(last_seq=seq, last_active_at=now_utc())
-        if s["role"] == "coordinator" and _minutes(s.get("last_prompt_at")) * 60 > 2 * agents_value(
+        if s["name"] in TALKS_WITH_USER and _minutes(s.get("last_prompt_at")) * 60 > 2 * agents_value(
                 store.project.config, "beat_seconds"):
             changes["last_user_at"] = now_utc()  # it moved without a prompt of ours: the user talks to it
     screen = herdr.read(pane) if status in ("idle", "done") and s["host"] in launch.UNSEEN else ""
@@ -422,10 +426,10 @@ def wake(store: Store, name: str, open_it: bool = True) -> str:
             return f"{name}: told already"
         if status in ("working", "unknown"):
             return f"{name} is working: its Stop hook hands it {len(items)} new item(s) when it ends its turn"
-        if name == "coordinator" and _minutes(s.get("last_user_at")) < agents_value(store.project.config,
-                                                                                    "user_quiet_minutes"):
-            return ("the user is talking to the coordinator: it gets the news when the user speaks next or when it "
-                    "ends its turn")
+        if name in TALKS_WITH_USER and _minutes(s.get("last_user_at")) < agents_value(store.project.config,
+                                                                                      "user_quiet_minutes"):
+            who = "the coordinator" if name == "coordinator" else "the tree builder"
+            return f"the user is talking to {who}: it gets the news when the user speaks next or when it ends its turn"
         why = type_items(store, s, pane, items)
         return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in items[:SHOWN]) if why is None else \
             f"could not notify {name}: {why}; it sees the items in rl inbox"
@@ -613,7 +617,7 @@ def rows(store: Store) -> list[str]:
         lines = []
         for s in opened:
             done = " · its work ended (rl session close " + s["name"] + ")" if finished(tx, s["name"]) else ""
-            rec = subject_of(tx, s["name"]) if s["name"] != "coordinator" else None
+            rec = subject_of(tx, s["name"]) if s["name"] not in TALKS_WITH_USER else None
             mine = [i for i in items if i.to == s["name"]]
             on = f" · on {rec['id']} ({rec.get('state') or rec.get('status')})" if rec else ""
             todo = f" · {len(mine)} to do: {mine[0].type} {mine[0].subject}" if mine else " · nothing to do now"

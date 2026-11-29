@@ -71,11 +71,12 @@ def init_config(root: Path) -> dict:
     models = [f"  {role}: {', '.join(model_entries(project.config, role))}" for role in MODEL_LISTS]
     compute = project.config.get("compute") or {}
     lines = [f"{'configuration kept' if existed else 'wrote the default configuration'}: {root / CONFIG_NAME}",
-             env_line, "models (the first usable entry of each list is used; tree: the coordinator's tree subagent):",
+             env_line, "models (the first usable entry of each list is used; tree: the tree builder):",
              *models, f"compute: {', '.join(f'{k}={v}' for k, v in compute.items() if not isinstance(v, (dict, list)))}"
              if isinstance(compute, dict) else "compute: (not a mapping)"]
     nxt = (["rl resume: the project has started already"] if started else
-           [f"look over {CONFIG_NAME} (models per role, compute), then: rl start --plan <plan.md>",
+           [f"look over {CONFIG_NAME} (models per role, compute), then: rl start --plan <plan.md> [--prompt "
+            "\"<your request for the tree builder>\"]",
             "rl start commits the whole working tree: keep large data out of it or in .gitignore first"])
     return {"project": str(root), "config": str(root / CONFIG_NAME), "started": started,
             "warnings": project.warnings, "summary": "\n".join(lines), "next": nxt}

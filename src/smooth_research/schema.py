@@ -21,7 +21,7 @@ MIN_SCHEMA_VERSION = 5
 ENUMS: dict[str, tuple[str, ...]] = {
     "evidence_status": ("untested", "supported", "challenged", "inconclusive"),
     "disposition": ("candidate", "active", "paused", "retired"),
-    # tree: read in older records only (the tree is drafted by the coordinator's subagent now, 11-27 design 7.2)
+    # tree: read in older records only (the tree builder drafts the tree now, 11-27 design 7.2, 11-29 design)
     "task_kind": ("tree", "hypothesis", "phase", "prep", "execute"),
     # queued: made by the coordinator, not released; open: released or made, nobody holds it; active: held;
     # blocked: its researcher waits on the scientist; delivered: waits for acceptance (or a merge conflict);

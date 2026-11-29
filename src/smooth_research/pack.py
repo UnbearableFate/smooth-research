@@ -21,7 +21,8 @@ from .usage_view import task_usage_short, usage_line
 from .util import RLError, now_utc
 from .verify import hypothesis_lines, task_lines
 
-BUDGETS = {"coordinator": 6000, "scientist": 12000, "researcher": 7000, "reviewer": 6000, "advisor": 6000}
+BUDGETS = {"coordinator": 6000, "scientist": 12000, "researcher": 7000, "reviewer": 6000, "advisor": 6000,
+           "tree": 12000}
 
 
 def _section(title: str, lines: list[str]) -> str:
@@ -80,6 +81,8 @@ def build(store: Store, actor: Actor) -> dict:
             body = _reviewer(store, tx, actor)
         elif role == "advisor":
             body = _advisor(store, tx, actor)
+        elif role == "tree":
+            body = _tree(store, tx)
         else:
             raise RLError("INVALID", f"no pack for {actor.name}")
         blocks = body + [("Your inbox", _inbox(tx, store, actor.name), False)]
@@ -109,8 +112,12 @@ def _coordinator(store: Store, tx: Tx) -> list[tuple[str, list[str], bool]]:
         done = len([t for t in ts if t["state"] in TASK_DONE])
         phases.append(f"{ph['id']} {ph['title']} · {done}/{len(ts)} done"
                       + (f" · budget (shown only) {ph['budget']}" if ph.get("budget") else ""))
-    from .tree import has_draft
-    other = ["tree draft: research/tree-draft/tree.yaml (not recorded yet; rl view draws it)"] \
+    from .tree import current_request, has_draft
+    req = current_request(tx)
+    other = [f"tree request {req['n']}: {req['state']}" + (f" ({req['recorded']})" if req.get("recorded") else
+                                                           " (the tree builder works on it with the user)"
+                                                           if req["state"] == "open" else "")] if req else []
+    other += ["tree draft: research/tree-draft/tree.yaml (not recorded yet; rl view draws it)"] \
         if has_draft(store.project) else []
     other += [f"{t['id']} tree/{t['state']} (an older tree task)" for t in tx.all("Task", kind="tree")
               if t["state"] not in TASK_DONE]
@@ -132,6 +139,24 @@ def _coordinator(store: Store, tx: Tx) -> list[tuple[str, list[str], bool]]:
             ("Fetch by id", ["rl show T-x|H-x|D-x|RQ-x · rl tree · rl inbox --item N · rl status",
                              "Not in this pack: the plan's full text (read it once at the start), code, logs, diffs. "
                              "To explain details to the user, have a read-only subagent read them."], False)]
+
+
+# -- tree builder ---------------------------------------------------------------------------------------------
+
+
+def _tree(store: Store, tx: Tx) -> list[tuple[str, list[str], bool]]:
+    """The tree builder (design 2026-11-29): its request, where the drafts are, the tree as recorded."""
+    from .tree import CONSTRAINTS_FILE, DRAFT_DIR, DRAFT_FILE, constraints_draft, has_draft, request_lines
+    drafts = [f"{DRAFT_DIR}/{DRAFT_FILE}: " + ("written, not recorded (rl view draws it)" if has_draft(store.project)
+                                              else "not written yet"),
+              f"{DRAFT_DIR}/{CONSTRAINTS_FILE}: " + ("written" if constraints_draft(store.project).is_file()
+                                                    else "not written yet"),
+              f"docs/constraints.md: {'exists' if store.project.constraints_path.is_file() else 'not yet'}"]
+    return [("The tree request: what to draft from", request_lines(tx), False),
+            ("The drafts", drafts, False),
+            ("Hypothesis tree as recorded", tree_lines(tx) or ["(no hypotheses yet)"], True),
+            ("Fetch", ["rl tree prompt: your instructions, the documents and the user's words in full · rl tree check "
+                       "· rl view · rl show H-x|D-x"], False)]
 
 
 # -- scientist ------------------------------------------------------------------------------------------------
@@ -186,10 +211,10 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
                                    "coordinator makes and releases one: rl task create --kind hypothesis ..)")
     fetch = ("Fetch by id", ["rl show EV-x|RV-x|AD-x|D-x · rl task check T-x · rl paper search ..",
                              f"Your documents go in {work_dir(t['id'])}/ in your worktree; commit them."], False)
-    if t["kind"] == "tree":  # older records: the tree is drafted by the coordinator's subagent now (7.2)
+    if t["kind"] == "tree":  # older records: the tree builder drafts the tree now (7.2, design 2026-11-29)
         return [("Tree task card (an older task)", _task_card(store, tx, t) + [
-                    "Tree tasks are no longer worked on: the coordinator cancels this one and has the tree drafted "
-                    "by a subagent (rl tree prompt). Deliver what you have, or end your turn."], False),
+                    "Tree tasks are no longer worked on: the coordinator cancels this one and opens the tree "
+                    "builder (rl tree open). Deliver what you have, or end your turn."], False),
                 ("Current tree", tree_lines(tx) or ["(no hypotheses yet)"], True), fetch]
     if t["kind"] == "phase":
         ph = next((tx.require(e["id"]) for e in tx.out(t["id"], "targets") if e["label"] == "Phase"), None)

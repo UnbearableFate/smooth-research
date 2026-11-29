@@ -2,7 +2,8 @@
 
 A session is one role on one thing, named `<role>-<subject>`: `coordinator`, `scientist-H1` (a scientist is
 named after its hypothesis's label and stays with it from its release to its verdict), `researcher-T-0003`,
-`reviewer-RV-0004`, `advisor-AD-0001`. Each runs in its own herdr tab of the project's workspace with
+`reviewer-RV-0004`, `advisor-AD-0001`, and `tree-builder` (the hypothesis tree's draft, opened by the coordinator
+with `{{rl}} tree open`). Each runs in its own herdr tab of the project's workspace with
 `SMOOTH_RESEARCH_SESSION` set; a scientist works in its hypothesis task's worktree, a researcher in its task's. herdr's
 agent name for it is the session name in lower case behind a short tag of the project, so two projects keep apart.
 Commands outside a pane name the session with `--as <name>`.
@@ -32,7 +33,7 @@ How a session is told depends on its state: idle, one `[smooth-research]` line p
 working, its Stop hook hands it the new items when it ends its turn (once each); at a dialog, nothing is typed and
 the coordinator gets the dialog; no open session, it is opened (going on with its earlier host conversation) and
 its first prompt tells it to run `{{rl}} pack`. Opening waits for the agent to start, up to about 90 seconds. The
-coordinator's pane is the user's too: while the user typed there in the last `agents.user_quiet_minutes`, nothing
+coordinator's and the tree builder's panes are the user's too: while the user typed there in the last `agents.user_quiet_minutes`, nothing
 is typed; the UserPromptSubmit hook adds the items to the user's next message, the Stop hook hands them over.
 
 When telling fails (no herdr, a timeout) the command still succeeds and prints `could not notify X: ...; remedy:
@@ -92,5 +93,6 @@ Any session may start its host's own subagents for parts of its work, on a lower
 Fable → Opus or below, Opus → Sonnet or Haiku, Sonnet → Haiku; OpenAI: a smaller model or a lower effort).
 Subagents do not claim tasks, write records or talk to other sessions. The coordinator answers the user's
 questions about code, logs and outputs through a read-only subagent, so the material stays out of its context.
-One exception: the coordinator's tree subagent runs on the best model of its family at effort xhigh
-(`models.tree`), reads the documents and writes the tree draft (`{{rl}} tree prompt` tells it how).
+The hypothesis tree is drafted by a session, not a subagent: the tree builder (`tree-builder`, role `tree`, on
+`models.tree`: the best model of each family at effort xhigh), which the coordinator opens with `{{rl}} tree open`
+and the user talks to in its tab until they approve the draft (`{{rl}} tree prompt` tells it how).

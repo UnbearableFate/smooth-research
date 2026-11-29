@@ -77,13 +77,15 @@ def records(store: Store, label: str) -> list[dict]:
 # -- prompt ---------------------------------------------------------------------------------------------------
 
 
-def test_the_prompt_gives_the_rules_the_documents_the_tree_and_what_to_hand_back(project, rl):
+def test_the_prompt_gives_the_rules_the_documents_the_tree_and_how_to_go_through_it_with_the_user(project, rl):
     out = ok(rl("tree", "prompt", who=C))
-    for text in ("What is a hypothesis", "is work under it", "docs/plan.md (read it whole)", "docs/constraints.md",
-                 "No hypotheses are recorded yet", "research/tree-draft/tree.yaml", "rl tree check", "## Hand back",
+    for text in ("You are the tree builder (tree-builder)", "What is a hypothesis", "is work under it",
+                 "docs/plan.md (read it whole)", "docs/constraints.md", "No hypotheses are recorded yet",
+                 "research/tree-draft/tree.yaml", "rl tree check", "## Go through it with the user",
+                 "rl tree record --approval",
                  "doubt", "questions:", "A cheap first test", "when the test needs them"):
         assert text in out, text
-    assert "A draft already exists" not in out and "prep:" not in out
+    assert "A draft already exists" not in out and "prep:" not in out and "## The user's request" not in out
 
 
 def test_the_prompt_reads_other_documents_and_says_which_are_missing(project, rl):

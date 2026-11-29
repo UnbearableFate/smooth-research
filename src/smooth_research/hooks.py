@@ -5,8 +5,9 @@
 - Stop: in a session rl opened, the to-do items it was not told of yet are handed to it as it ends its turn
   (decision: block, with them as the reason), and noted as told, so the same item never stops it twice and nothing
   loops. While it goes on because of this (stop_hook_active), only items that came meanwhile stop it again.
-- UserPromptSubmit (the coordinator): when the user speaks, the items not told yet are added to the prompt, and the
-  time is noted, so that commands do not type into the pane while the user talks to it (3.2, case 5).
+- UserPromptSubmit (the coordinator and the tree builder, whom the user talks to): when the user speaks, the items
+  not told yet are added to the prompt, and the time is noted, so that commands do not type into the pane while the
+  user talks to it (3.2, case 5).
 
 A hook never refuses the agent anything and never fails: whatever goes wrong, it lets the turn end as it would.
 """
@@ -19,7 +20,7 @@ from pathlib import Path
 
 from .launch import rl_command
 from .project import find_project
-from .roles import ENV_SESSION
+from .roles import ENV_SESSION, TALKS_WITH_USER
 from .util import RLError, now_utc
 
 NOTICE = "[smooth-research]"
@@ -136,9 +137,10 @@ def stop(host: str, raw: str) -> dict:
 
 
 def user_prompt(host: str, raw: str) -> dict:
-    """UserPromptSubmit (the coordinator): note that the user speaks, and add what is new (3.2, case 5)."""
+    """UserPromptSubmit (the coordinator, the tree builder): note that the user speaks, and add what is new (3.2,
+    case 5)."""
     event = _event(raw)
-    if os.environ.get(ENV_SESSION) != "coordinator":
+    if os.environ.get(ENV_SESSION) not in TALKS_WITH_USER:
         return {}
     try:
         prompt = str(event.get("prompt") or "")

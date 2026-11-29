@@ -286,8 +286,8 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
     the waiting review moved to the current commit or draft when the reviewer has not answered yet (not another
     review), or a new round (flagged round-ended) when it has ended. The reviewer session is told (result wake)."""
     if kind == "tree":
-        raise RLError("INVALID", "tree reviews are gone: a tree is drafted by the coordinator's subagent and recorded "
-                                 "once the user approves it (rl tree record); older tree rounds stay readable")
+        raise RLError("INVALID", "tree reviews are gone: a tree is drafted by the tree builder and recorded once "
+                                 "the user approves it (rl tree record); older tree rounds stay readable")
     label = label_of(target)
     inferred = KINDS.get(label)
     if inferred is None:

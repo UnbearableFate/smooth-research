@@ -17,12 +17,13 @@ as a read-only snapshot, run it and fetch the results, and the agent runs those 
 
 ## How a project runs
 
-A project runs as five roles, each an interactive Claude Code, Codex or pi session in its own tab of a
+A project runs as six roles, each an interactive Claude Code, Codex or pi session in its own tab of a
 herdr workspace (herdr is a terminal multiplexer for coding agents). A session is one role on one thing, named `<role>-<subject>`:
 
 | Session | Works on |
 | --- | --- |
 | `coordinator` | the project; the user talks to it in its pane |
+| `tree-builder` | the hypothesis tree's draft, until the user approves it; the user talks to it in its pane |
 | `scientist-H1` | one hypothesis, its whole test from its release to its verdict (named after the hypothesis's label) |
 | `researcher-T-0003` | an execute task (run a sealed experiment design, record results and evidence) or a preparation task |
 | `reviewer-RV-0004` | a review round |
@@ -44,8 +45,8 @@ of an item waiting past `agents.deadlines`, and records sessions at a dialog for
 
 The hypothesis tree holds research claims only: what it takes to test one (data, baselines, calibration, checks)
 is tasks under its hypothesis task, and one scientist owns the whole test. The coordinator has the tree drafted
-from the plan by a subagent (`rl tree prompt`), the user approves the draft on the research page, and
-`rl tree record` records it. New hypotheses come when a verdict raises a new question.
+from the plan by the tree builder, a session the coordinator opens in its own tab (`rl tree open`); the user
+talks to it there, approves the draft on the research page, and it records the tree (`rl tree record`). New hypotheses come when a verdict raises a new question.
 
 A task gets its holder, a branch `sr/T-x` and a worktree beside the project (`<project>-worktrees/T-x`) when it is
 released or made; one that depends on tasks not yet accepted waits until they are. The mainline moves only when
@@ -115,16 +116,19 @@ continue them with the plugin version that made them, or start a new project fro
 ```bash
 rl init                       # uv init, uv add, the default smooth-research.yaml (it prints the models)
 $EDITOR smooth-research.yaml  # models per role, models.tree, compute
-rl start --plan plan.md       # the records, the plan sealed as docs/plan.md, a commit of the whole working tree,
-                              # then the coordinator (its own herdr tab, in front; outside herdr: this terminal)
-                              # and the observer
+rl start --plan plan.md --prompt "<what you want from the tree>"
+                              # the records, the plan sealed as docs/plan.md, your request for the tree builder
+                              # (optional), a commit of the whole working tree, then the coordinator (its own herdr
+                              # tab, in front; outside herdr: this terminal) and the observer
 ```
 
-Run both in a terminal, not through an agent session: the coordinator is the one agent the user talks to.
-`rl start` commits everything in the project directory that `.gitignore` does not exclude, so keep large data
-out of it first. The coordinator's first step is the hypothesis tree: its subagent drafts it and
-`docs/constraints.md` from the plan, the user reads both drafts on the research page and approves them together,
-and `rl tree record` records them (it makes no task). The coordinator then releases a hypothesis task; its
+Run both in a terminal, not through an agent session: the coordinator is the agent the user talks to (and the
+tree builder, about the tree). `rl start` commits everything in the project directory that `.gitignore` does not
+exclude, so keep large data out of it first. The coordinator's first step is the hypothesis tree: it opens the tree
+builder in its own tab (`rl tree open`), which drafts the tree and `docs/constraints.md` from the plan and your
+`--prompt`; you talk to it there and read both drafts on the research page until they are right, approve them
+together, and it records them (`rl tree record`; no task is made) and tells the coordinator. The coordinator then
+releases a hypothesis task; its
 scientist tests the hypothesis step by step, cheapest test first, opening preparation and execute tasks when their
 work is at hand and dispatching them to researchers (cheaper models).
 `rl status` shows the state without starting anything: what waits on the user, what was not done by the process
@@ -135,7 +139,7 @@ whenever something seems stuck. `rl export` and `rl restore` back up and rebuild
 ## A research project
 
 ```
-smooth-research.yaml     configuration: model lists per role and for the tree subagent, launch arguments, the
+smooth-research.yaml     configuration: model lists per role and for the tree builder, launch arguments, the
                          observer's times, envelope lines, the usage threshold, compute resources
 src/                     experiment code
 docs/                    what people read: plan.md (sealed), constraints.md, research.html (drawn by rl view
@@ -172,7 +176,7 @@ Modules of `src/smooth_research/`:
 | `schema.py` | Record types, enumerations and relations (record format 6) |
 | `upgrade.py` | Record-format migrations with a backup, `rl upgrade` and `rl upgrade --move` |
 | `research.py` | `rl init`, hypotheses, experiments, evidence, decisions, links, the tree view |
-| `tree.py` | `rl tree prompt`, `check`, `record`: the tree draft written by the coordinator's subagent |
+| `tree.py` | `rl tree open`, `prompt`, `check`, `record`: the tree request and the draft the tree builder writes with the user |
 | `labels.py` | Hierarchical labels (H2.1, EH2.1/3) for hypotheses and experiments |
 | `tasks.py` | Tasks (hypothesis, phase, prep, execute), phases, decision and approval requests, release, dispatch, delivery and acceptance |
 | `flags.py` | Flags: what was done outside the process, written on the record instead of refusing it |

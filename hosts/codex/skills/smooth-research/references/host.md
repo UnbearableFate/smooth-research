@@ -12,6 +12,6 @@
 - Codex asks whether to trust the folder: rl answers that question for the folder it opened the session in. Other
   dialogs (hooks to review, an approval) are recorded for the coordinator (`rl agent dialog`, `rl agent answer`);
   trusting hooks is the user's decision.
-- Subagents run on a smaller model, or the same model at a lower effort. The coordinator's tree subagent is the
-  exception: the `models.tree` entry for codex (default `gpt-6.2-astra@xhigh`). If the coordinator cannot open a
-  subagent, it follows `rl tree prompt` itself.
+- Subagents run on a smaller model, or the same model at a lower effort. The tree is drafted by a session of its
+  own (the tree builder, `models.tree`, default `codex:gpt-6.2-astra@xhigh`, started with web search), not by a
+  subagent.

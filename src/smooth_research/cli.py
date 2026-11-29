@@ -138,13 +138,20 @@ def _run_on(store: Store, focus: bool = False) -> list[str]:
 
 
 def cmd_start(args):
-    """rl start (design 2026-11-28, 3.2): the records and the sealed plan, a commit of the working tree, then the
-    coordinator and the observer. Outside herdr, at a terminal, the coordinator runs in this terminal (exec)."""
+    """rl start (design 2026-11-28, 3.2): the records and the sealed plan, the user's request for the tree builder
+    (--prompt, design 2026-11-29), a commit of the working tree, then the coordinator and the observer. Outside herdr,
+    at a terminal, the coordinator runs in this terminal (exec)."""
     from . import sessions
     project = find_project(args.project)
+    if args.prompt is not None and not args.prompt.strip():
+        raise RLError("INVALID", "--prompt takes your request for the tree builder: --prompt \"<your words>\"")
     made = research.start_project(project, args.plan, args.title)  # its warnings include the configuration's
     store = Store(project, "user")
-    done = [made["summary"], _commit_all(project.root)]
+    done = [made["summary"]]
+    if args.prompt is not None:
+        from . import tree
+        done.append(tree.ask(store, args.prompt, "user"))
+    done.append(_commit_all(project.root))
     if herdr.problem() and not sessions.terminal_coordinator(store):
         if not args.no_exec and sys.stdin.isatty() and sys.stdout.isatty():
             done.append("the observer was not started: herdr is not here (rl watch run in another terminal redraws "
@@ -319,9 +326,12 @@ def cmd_history(args):
 
 
 def cmd_tree(args):
-    """rl tree prints the recorded tree; prompt, check and record handle the subagent's draft (design 7.2)."""
+    """rl tree prints the recorded tree; open opens the tree builder on a tree request; prompt, check and record
+    handle its draft (design 7.2; the tree builder: design 2026-11-29)."""
     from . import tree
     store, a = _store(args), getattr(args, "action", None)
+    if a == "open":
+        return tree.open_request(store, _actor(args), args.from_ or [], args.note)
     if a == "prompt":
         return tree.prompt(store, args.from_ or [])
     if a == "check":
@@ -679,6 +689,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("start", cmd_start, "start the project from its plan: the records, the sealed plan, a commit of the "
                                  "working tree, the coordinator and the observer (run it in a terminal)")
     sp.add_argument("--plan", help="the research plan, one Markdown file (copied to docs/plan.md and sealed)")
+    sp.add_argument("--prompt", help="your request for the tree builder, in your words; you talk to it in its tab "
+                                     "afterwards until you approve the draft")
     sp.add_argument("--title")
     sp.add_argument("--no-exec", action="store_true",
                     help="outside herdr: print the command that starts the coordinator instead of running it here")
@@ -704,15 +716,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("history", cmd_history, "the event log")
     sp.add_argument("id", nargs="?")
     sp.add_argument("--limit", type=int, default=30)
-    sp = add("tree", cmd_tree, "the hypothesis tree, one line each; prompt, check, record: its draft, written by "
-                               "the coordinator's subagent and recorded once the user approves")
-    ss = sp.add_subparsers(dest="action", metavar="{prompt,check,record}")
-    s = ss.add_parser("prompt", help="print the instructions for the tree subagent (records nothing)")
+    sp = add("tree", cmd_tree, "the hypothesis tree, one line each; open: the tree builder, in its own tab; "
+                               "prompt, check, record: its draft, which it goes through with the user and records "
+                               "once they approve")
+    ss = sp.add_subparsers(dest="action", metavar="{open,prompt,check,record}")
+    s = ss.add_parser("open", help="open the tree builder (tree-builder) on a tree request: the documents to read "
+                                   "and the user's words; it is told, and opened in its own tab when not open")
+    s.add_argument("--from", dest="from_", nargs="+", action="extend", metavar="DOC",
+                   help="documents to draft from, added to the request's (none: docs/plan.md)")
+    s.add_argument("--note", help="what the user said, in their words, for the tree builder")
+    s = ss.add_parser("prompt", help="print the tree builder's instructions (records nothing)")
     s.add_argument("--from", dest="from_", nargs="+", action="extend", metavar="DOC",
                    help="the documents to draft it from (default: docs/plan.md)")
     ss.add_parser("check", help="check the format of research/tree-draft/tree.yaml (records nothing)")
-    s = ss.add_parser("record", help="record the approved draft: hypotheses, the route decision, the shared prep "
-                                     "tasks, the user's approval; then delete the draft")
+    s = ss.add_parser("record", help="record the approved draft: hypotheses, the route decision, the constraints, "
+                                     "the user's approval; tell the coordinator; then delete the draft")
     s.add_argument("--approval", help="the user's words approving it (without: recorded all the same, flagged "
                                       "unapproved)")
     sp = add("refs", cmd_refs, "check locators and print their expansion")
@@ -1133,4 +1151,9 @@ def handoff(store: Store, args, result: dict) -> list[str]:
         lines += sessions.wake_all(store, names)
     except Exception as exc:  # the records are written; the notice is only a pointer
         lines.append(f"could not notify {', '.join(names)}: {exc}; remedy: rl resume")
+    if result.get("focus") and result["focus"] != me:  # the session the user talks to next: its tab in front
+        try:
+            lines += [x for x in [sessions.focus(store, result["focus"])] if x]
+        except Exception as exc:
+            lines.append(f"could not bring {result['focus']}'s tab to the front: {exc}")
     return lines

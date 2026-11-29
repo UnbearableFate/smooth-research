@@ -78,8 +78,8 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
     unaccepted tasks (DEPENDS_ON): those wait without a worktree until rl task accept says their prerequisites
     are in (3.3). A hypothesis task names its scientist: the session of its first hypothesis (scientist-H1)."""
     if kind == "tree":
-        raise RLError("INVALID", "the tree is no task any more: the coordinator's subagent drafts it (rl tree prompt) "
-                                 "and rl tree record records it once the user approved it")
+        raise RLError("INVALID", "the tree is no task any more: the tree builder drafts it (rl tree open) and "
+                                 "rl tree record records it once the user approved it")
     fl = _check(actor, *(("coordinator",) if kind in ("hypothesis", "phase") else ("scientist",) if kind == "execute"
                          else ("coordinator", "scientist")), what=f"making a {kind} task")
     coordinators = kind in ("hypothesis", "phase") or (kind == "prep" and actor.role == "coordinator")

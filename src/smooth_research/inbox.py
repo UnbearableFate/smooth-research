@@ -561,11 +561,11 @@ class Rules:
                          t.get("state_note") or t.get("conclusion") or "") + (
                          f" · the user reads its report ({report}); record what they say: rl request answer "
                          f"{report} --by user --text .." if report else "")))
-        for t in self.tasks:  # an older tree task still open: the tree is drafted by a subagent now (7.2)
+        for t in self.tasks:  # an older tree task still open: the tree builder drafts the tree now (7.2)
             if t["kind"] == "tree" and t["state"] in ("queued", "open"):
                 self.add(type="old-tree-task", to="coordinator", subject=t["id"], ask=f"cancel {t['id']}: the tree "
-                         "is drafted by your subagent now (rl tree prompt)", cmd=f"rl task cancel {t['id']} --reason "
-                         "\"the tree is drafted by a subagent\"", since=t.get("created_at") or now_utc(), frm="cli")
+                         "is drafted by the tree builder now (rl tree open)", cmd=f"rl task cancel {t['id']} --reason "
+                         "\"the tree builder drafts the tree\"", since=t.get("created_at") or now_utc(), frm="cli")
         self.tree_item()
         for a in self.asks:
             if a["state"] == "open" and a["kind"] == "decision":
@@ -726,28 +726,50 @@ class Rules:
         return [d for d in (self.by_id.get(e["id"]) for e in self.tx.out(task["id"], "depends_on")) if d]
 
     def tree_item(self) -> None:
-        """No hypotheses yet: build the tree with a subagent (7.2), or, with a draft written, have the user look at
-        it (so a restarted coordinator does not open a second subagent)."""
-        if any(True for _ in self.tx.all("Hypothesis")):
-            return
+        """The tree (7.2; design 2026-11-29): with no hypotheses yet, or a request the user asked (rl start --prompt),
+        the coordinator opens the tree builder (rl tree open); while a request is open, the tree builder drafts it,
+        then goes through the draft with the user and records it; once a tree is recorded and no hypothesis task
+        exists yet, the coordinator schedules."""
         from . import tree
-        from .project import tree_entry
+        from .roles import TREE_BUILDER
+        req = tree.current_request(self.tx)
+        state = (req or {}).get("state")
         draft = tree.has_draft(self.project) if self.project else False
-        coordinator = next((s for s in reversed(self.sessions) if s["name"] == "coordinator"), None)
-        host = (coordinator or {}).get("host") or "claude"
-        entry = tree_entry(self.config, host)
-        model = f"{entry.model}" + (f" at effort {entry.effort}" if entry and entry.effort else "") if entry else \
-            "the best model of your family at effort xhigh"
-        if draft:
-            self.add(type="tree-draft", to="coordinator", subject="tree", ask="have the user read the tree draft on "
-                     "the research page (rl view draws it); change it with a subagent as they say, record it once "
-                     "they approve", cmd="rl tree record --approval \"<the user's words>\"",
-                     since=now_utc(), frm="cli", note="a draft is in research/tree-draft/tree.yaml")
-        else:
-            self.add(type="build-tree", to="coordinator", subject="tree", ask=f"open a subagent ({model}) and tell "
-                     "it: run `rl tree prompt`, do what it says, hand back the summary it asks for",
-                     cmd="rl tree prompt [--from <document>...]", since=now_utc(), frm="cli",
-                     note="it drafts the hypothesis tree in research/tree-draft/; you show the user the draft")
+        words = (req or {}).get("words") or []
+        said = f"{words[-1]['by']}: {' '.join(words[-1]['text'].split())[:200]}" if words else None
+        if state == "open":
+            rev = {"rev": f"{req['n']}.{len(words)}.{len(req.get('documents') or [])}"}  # new words are news
+            since = req.get("opened_at") or now_utc()
+            if draft:
+                self.add(type="tree-draft", to=TREE_BUILDER, subject="tree", extra=rev, since=since, frm="cli",
+                         ask="go through the draft with the user in your pane (rl view draws it); change it as they "
+                             "say; record it once they approve",
+                         cmd="rl tree record --approval \"<the user's words>\"",
+                         note=f"the user's newest words, {said}" if said else None)
+            else:
+                self.add(type="tree-build", to=TREE_BUILDER, subject="tree", extra=rev, since=since, frm="cli",
+                         ask="draft the hypothesis tree and the constraints: run rl tree prompt and do what it says",
+                         cmd="rl tree prompt", note=f"the user's request, {said}" if said else None)
+            return
+        hypotheses = self.tx.all("Hypothesis")
+        if state == "asked" or not hypotheses:
+            note = (f"the user asked (rl start --prompt): {said}" if state == "asked" and said else
+                    "a draft is waiting in research/tree-draft/: the tree builder goes through it with the user"
+                    if draft else "it drafts the tree from docs/plan.md; the user talks to it in its tab")
+            self.add(type="build-tree", to="coordinator", subject="tree", since=(req or {}).get("at") or now_utc(),
+                     frm="cli", ask="open the tree builder in its own tab: it drafts the tree with the user and "
+                                    "records it once they approve",
+                     cmd="rl tree open [--from <document>...] [--note \"<the user's words>\"]", note=note)
+            return
+        if not any(t["kind"] == "hypothesis" for t in self.tasks) and any(
+                h["disposition"] == "active" and h["evidence_status"] == "untested" for h in hypotheses):
+            self.add(type="tree-recorded", to="coordinator", subject=(req or {}).get("recorded") or "tree",
+                     since=(req or {}).get("recorded_at") or now_utc(), frm=TREE_BUILDER if req else "cli",
+                     ask="the tree is recorded (rl tree): make and release a hypothesis task, usually one",
+                     cmd="rl task create --kind hypothesis --targets H-x --priority 1 --envelope \"<from its cost>\" "
+                         "--reason .. ; rl task release T-x",
+                     note="close the tree builder once the user is done with it: rl session close tree-builder"
+                     if req else None)
 
     def stopped(self) -> None:
         """A session still open on a task cancelled, or taken from it (3.2): told once to stop working on it; the

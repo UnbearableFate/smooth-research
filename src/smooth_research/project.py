@@ -33,8 +33,8 @@ UNREAD = "_unread"  # in a loaded configuration: why the file could not be read
 # Model entries are "<entry>:<model>[@effort]"; entry is claude, codex, pi or manual (a person does the work).
 # A session takes the first available entry of its role's list when it is opened, a host whose subscription runs
 # low (usage.switch_left_percent) put last; an open session keeps its model (design 2026-11-27, 3.3). models.tree
-# names, per host family, the model and effort of the coordinator's subagent that drafts the hypothesis tree (7.2):
-# the entry of the coordinator's own host is used. agents.args are extra launch arguments per host for the sessions
+# is the list of the tree builder (tree-builder, role tree), the session that drafts the hypothesis tree with the user
+# (7.2; design 2026-11-29). agents.args are extra launch arguments per host for the sessions
 # rl opens in herdr panes. agents.* times: user_quiet_minutes, nothing is typed into the coordinator's pane while
 # the user typed there within it; beat_seconds, heartbeat_minutes, page_minutes and deadlines are the optional
 # observer's (rl watch): its beat, when its heartbeat counts as stopped, how often it redraws the research page,
@@ -56,7 +56,7 @@ DEFAULT_CONFIG: dict = {
         "researcher": ["claude:claude-sonnet-5-5@medium", "codex:gpt-6-astra@medium"],
         "reviewer": ["codex:gpt-6-astra@medium", "claude:claude-opus-5-5@medium"],
         "advisor": ["codex:gpt-6-astra@high", "claude:claude-fable-5-2@high"],
-        # the tree subagent: the best model of each family at xhigh (7.2); change it when a better one comes out
+        # the tree builder: the best model of each family at xhigh (7.2); change it when a better one comes out
         "tree": ["claude:claude-fable-5-2@xhigh", "codex:gpt-6.2-astra@xhigh"],
     },
     "agents": {"args": {"claude": ["--permission-mode", "auto"], "codex": [], "pi": []}, "beat_seconds": 30,
@@ -67,7 +67,7 @@ DEFAULT_CONFIG: dict = {
                 "resources": {"local": {"kind": "local"}}},
 }
 MODEL_ROLES = ("coordinator", "scientist", "researcher", "reviewer", "advisor")
-MODEL_LISTS = MODEL_ROLES + ("tree",)  # models.tree is no role: the coordinator's tree subagent
+MODEL_LISTS = MODEL_ROLES + ("tree",)  # models.tree: the tree builder (session tree-builder, role tree)
 # Mappings the file replaces as a whole instead of merging into the defaults: compute.resources names the user's
 # own resources (a project without the default local one leaves it out), and their keys are not the defaults';
 # deadlines are keyed by item type.
@@ -320,18 +320,6 @@ def limit(config: dict, key: str):
     default = DEFAULT_CONFIG["limits"][key]
     ok = isinstance(value, list) and value and all(_minutes(v) and v > 0 for v in value)
     return sorted(float(v) for v in value) if ok else list(default)
-
-
-def tree_entry(config: dict, host: str | None) -> Entry | None:
-    """The tree subagent's model for a coordinator on this host (models.tree: the entry of the same host, else the
-    first one); None when the list holds none that parses."""
-    entries = []
-    for text in model_entries(config, "tree"):
-        try:
-            entries.append(Entry.parse(text))
-        except RLError:
-            continue
-    return next((e for e in entries if e.entry == host), entries[0] if entries else None)
 
 
 def tests_mode(config: dict) -> str:
@@ -660,7 +648,7 @@ def write_default_config(root: Path) -> Path:
                 "# layout is fixed: experiment code in src/, documents for people in docs/, records in research/.\n"
                 "# models: <entry>:<model>[@effort] per role (coordinator, scientist, researcher, reviewer,\n"
                 "# advisor); entry is claude, codex, pi or manual; the first available one is used when a\n"
-                "# session opens. models.tree: the coordinator's tree subagent, one entry per host family.\n"
+                "# session opens. models.tree: the tree builder (tree-builder), which drafts the tree with you.\n"
                 "# agents: launch arguments per host, and the times of the optional observer (rl watch)\n"
                 "# (docs/configuration.md). limits: envelope_lines (shares of an envelope that are flagged).\n"
                 "# compute: where experiments run; rl connects to none of them (rl compute steps prints how to\n"

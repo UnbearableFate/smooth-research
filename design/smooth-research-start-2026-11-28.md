@@ -2,7 +2,7 @@
 
 2026-11-28 · 已实现（`487e2ab` 及之后，插件 0.4.x）；实现时定下的和试跑结果见第 9 章
 
-本文改写 `design/smooth-research-redesign-2026-11-27.md`（下称“11-27 设计”）里项目怎样开始的部分：3.3 的 `rl resume`、7.2 的建树，以及 8.4 中 skill 的 “Starting a project”。其余沿用 11-27 设计。按 AGENTS.md 第 4 条，本文是事前的参考，实现时按实际情况调整，再回写本文。
+本文改写 `design/smooth-research-redesign-2026-11-27.md`（下称“11-27 设计”）里项目怎样开始的部分：3.3 的 `rl resume`、7.2 的建树，以及 8.4 中 skill 的 “Starting a project”。其余沿用 11-27 设计。`rl start --prompt` 和建树者会话见 `design/smooth-research-tree-builder-2026-11-29.md`。按 AGENTS.md 第 4 条，本文是事前的参考，实现时按实际情况调整，再回写本文。
 
 ## 1. 为什么改
 

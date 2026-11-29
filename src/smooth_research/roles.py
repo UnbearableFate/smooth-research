@@ -2,9 +2,11 @@
 
 A session is one role on one thing: the coordinator on the project, a scientist on a hypothesis (the whole test of
 it, from its release to its verdict), a researcher on a task, a reviewer on a review round, an advisor on an advice
-ticket. Its name is <role>-<subject> (scientist-H1, researcher-T-0042, reviewer-RV-0036); the coordinator's is
-"coordinator". A scientist is named after its hypothesis by the label (design 2026-11-28 ownership, 3.3); in older
-records it is named after its task (scientist-T-0040), and both are read. Commands outside a session (a person at a
+ticket, the tree builder on the hypothesis tree's draft. Its name is <role>-<subject> (scientist-H1,
+researcher-T-0042, reviewer-RV-0036); the coordinator's is "coordinator" and the tree builder's "tree-builder"
+(role tree: its model list is models.tree; design 2026-11-29 tree builder). A scientist is named after its
+hypothesis by the label (design 2026-11-28 ownership, 3.3); in older records it is named after its task
+(scientist-T-0040), and both are read. Commands outside a session (a person at a
 shell, tests) name the session with --as.
 
 Who runs a command is recorded with every event (Event.actor) and is never refused or flagged: any session may run
@@ -21,6 +23,8 @@ from .util import RLError
 
 ENV_SESSION = "SMOOTH_RESEARCH_SESSION"  # the session name
 ENV_PROJECT_HINT = "SMOOTH_RESEARCH_PROJECT"
+TREE_BUILDER = "tree-builder"  # the session that drafts the tree with the user (role tree)
+TALKS_WITH_USER = ("coordinator", TREE_BUILDER)  # the sessions the user talks to in their pane
 
 
 @dataclass(frozen=True)
@@ -34,6 +38,8 @@ class Actor:
 
 
 def session_name(role: str, subject: str | None) -> str:
+    if role == "tree":
+        return TREE_BUILDER
     return "coordinator" if role == "coordinator" else f"{role}-{subject}"
 
 
@@ -41,11 +47,13 @@ def parse(name: str) -> Actor:
     name = name.strip()
     if name in ("coordinator", "user"):
         return Actor(name, name, None)
+    if name == TREE_BUILDER:
+        return Actor(name, "tree", None)
     role, _, subject = name.partition("-")
     if role not in ROLES or not subject:
         raise RLError("INVALID", f"{name!r} is not a session name: <role>-<subject> with role one of "
                                  f"{', '.join(ROLES)} (scientist-H1, researcher-T-0042, reviewer-RV-0036), or "
-                                 "coordinator")
+                                 f"coordinator, or {TREE_BUILDER}")
     return Actor(name, role, subject)
 
 

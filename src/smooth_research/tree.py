@@ -1,16 +1,23 @@
-"""The hypothesis tree from documents: drafted by the coordinator's subagent, approved by the user, recorded at once
-(design 2026-11-27, 7.2).
+"""The hypothesis tree from documents: drafted by the tree builder with the user, recorded once they approve (design
+2026-11-27, 7.2; the tree builder: design 2026-11-29).
 
-Building the tree is no task and takes no role. `rl tree prompt` prints the instructions for the subagent: what is
-a hypothesis and what is a task under it (7.1), the documents to read, the tree as recorded, the draft's format and
-the summary to hand back. The subagent writes research/tree-draft/tree.yaml, which is no record: `rl tree check`
-checks its format and records nothing, `rl view` draws it on the research page for the user, and it changes as often
-as the user asks. Once the user approves, `rl tree record --approval "<their words>"` records in one transaction the
+Building the tree is no task. The coordinator opens the tree builder (`rl tree open`): a session of its own,
+tree-builder, in its own herdr tab, on models.tree. What it is to draft from is a tree request, kept in Meta
+(tree_requests, oldest first): the documents to read (the plan when it names none) and the user's words, which
+`rl start --prompt` and `rl tree open --note` add. A request is asked (the user's words are in, the coordinator has
+not opened the tree builder yet), open (the tree builder works on it) or recorded (rl tree record closed it).
+
+`rl tree prompt` prints the tree builder's instructions: what is a hypothesis and what is a task under it (7.1), the
+documents to read, the user's request, the tree as recorded, the draft's format and how to go through it with the
+user. The tree builder writes research/tree-draft/tree.yaml, which is no record: `rl tree check` checks its format
+and records nothing, `rl view` draws it on the research page, and it changes as often as the user asks in the tree
+builder's pane. Once the user approves, `rl tree record --approval "<their words>"` records in one transaction the
 hypotheses (their doubts as the hypothesis's `flag`), one final route decision on why these hypotheses, and the
-user's approval as an answered Ask on that decision; then the draft is deleted, its content being in the records.
-Without --approval it is recorded all the same, flagged unapproved. It makes no task: the work under a hypothesis is
-opened by its scientist when it is at hand (ownership design 2026-11-28, 3.2); a `prep` list in an older draft is
-kept in the sealed draft as a reference and makes no task.
+user's approval as an answered Ask on that decision, closes the request and tells the coordinator, who schedules
+the hypotheses; then the draft is deleted, its content being in the records. Without --approval it is recorded all
+the same, flagged unapproved. It makes no task: the work under a hypothesis is opened by its scientist when it is at
+hand (ownership design 2026-11-28, 3.2); a `prep` list in an older draft is kept in the sealed draft as a reference
+and makes no task.
 
 tree.yaml:
 
@@ -28,6 +35,7 @@ tree.yaml:
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 from dataclasses import dataclass, field, replace
@@ -39,7 +47,7 @@ from . import documents, labels
 from .flags import Flags
 from .project import PLAN_PATH, Project
 from .research import tree_lines
-from .roles import Actor, need
+from .roles import TREE_BUILDER, Actor, need
 from .store import Store, Tx
 from .util import LABEL_RE, RLError, digest_bytes, now_utc, short
 
@@ -53,6 +61,8 @@ TOP_KEYS = ("why", "hypotheses", "prep", "questions")  # prep: older drafts, rea
 HYP_KEYS = ("key", "kind", "title", "statement", "scope", "purpose", "source", "parent", "cost", "doubt")
 DOUBT_KEYS = ("lack", "basis", "options")
 _ID = re.compile(r"^H-\d+$")
+REQUESTS = "tree_requests"  # Meta: the tree requests, oldest first, as JSON (design 2026-11-29)
+WORDS_SHOWN = 6000  # characters of the user's words a pack shows; rl tree prompt prints them whole
 
 
 def draft_dir(project: Project) -> Path:
@@ -60,7 +70,7 @@ def draft_dir(project: Project) -> Path:
 
 
 def draft_path(project: Project) -> Path:
-    """research/tree-draft/tree.yaml: the draft the subagent writes (not a record)."""
+    """research/tree-draft/tree.yaml: the draft the tree builder writes (not a record)."""
     return draft_dir(project) / DRAFT_FILE
 
 
@@ -69,9 +79,112 @@ def constraints_draft(project: Project) -> Path:
 
 
 def has_draft(project: Project) -> bool:
-    """Whether an unrecorded draft is waiting for the user (the coordinator's to-do says so instead of 'build the
-    tree', so a restarted coordinator does not open a second subagent)."""
+    """Whether an unrecorded draft is waiting for the user (the tree builder's to-do is then to go through it with
+    them, not to draft it again)."""
     return draft_path(project).is_file()
+
+
+# -- the tree request -------------------------------------------------------------------------------------------
+
+
+def requests(tx: Tx) -> list[dict]:
+    """Every tree request, oldest first; none in a project made before the tree builder."""
+    raw = tx.meta().get(REQUESTS)
+    try:
+        out = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        return []
+    return [r for r in out if isinstance(r, dict)] if isinstance(out, list) else []
+
+
+def current_request(tx: Tx) -> dict | None:
+    """The newest tree request, whatever its state."""
+    rs = requests(tx)
+    return rs[-1] if rs else None
+
+
+def pending_request(tx: Tx) -> dict | None:
+    """The newest tree request while it is asked or open, else None."""
+    r = current_request(tx)
+    return r if r and r.get("state") in ("asked", "open") else None
+
+
+def _pending_or_new(rs: list[dict], state: str) -> dict:
+    if rs and rs[-1].get("state") in ("asked", "open"):
+        return rs[-1]
+    rs.append({"n": len(rs) + 1, "state": state, "documents": [], "words": [], "at": now_utc()})
+    return rs[-1]
+
+
+def _save(tx: Tx, rs: list[dict]) -> None:
+    tx.set_meta(**{REQUESTS: json.dumps(rs, ensure_ascii=False)})
+
+
+def ask(store: Store, text: str, by: str) -> str:
+    """rl start --prompt: the user's words for the tree builder. A request asked or open takes them; otherwise a new
+    one is asked, and the coordinator opens the tree builder on it (rl tree open). One line for rl start."""
+    words = (text or "").strip()
+    if not words:
+        raise RLError("INVALID", "--prompt takes the user's request for the tree builder: --prompt \"<your words>\"")
+    with store.write() as tx:
+        rs = requests(tx)
+        r = _pending_or_new(rs, "asked")
+        r["words"].append({"text": words, "by": by, "at": now_utc()})
+        _save(tx, rs)
+        tx.event("tree.asked", TREE_BUILDER, f"request {r['n']} ({r['state']}): {words[:300]}")
+    if r["state"] == "open":
+        return f"your request is added to tree request {r['n']}, which the tree builder works on"
+    return (f"your request is kept as tree request {r['n']}: the coordinator opens the tree builder with it "
+            "(rl tree open), and you talk to the tree builder in its tab until you approve the draft")
+
+
+def open_request(store: Store, actor: Actor | None, docs: list[str] = (), note: str | None = None) -> dict:
+    """rl tree open: the tree request the tree builder works on, opened now (a request the user asked with rl start
+    --prompt, else a new one), with the documents to read (added to the request's; none: the plan) and the
+    coordinator's note of what the user said. The tree builder is told, and opened when it is not open."""
+    fl = Flags(actor.name if actor else "?")
+    need(actor, "coordinator", what="opening the tree builder", flags=fl)
+    project = store.project
+    shown = []
+    for given in docs:
+        path = project.src(given)
+        if not path.is_file():
+            raise RLError("NOT_FOUND", f"document not found: {given}")
+        shown.append(project.rel(path))
+    words = (note or "").strip()
+    with store.write() as tx:
+        rs = requests(tx)
+        r = _pending_or_new(rs, "open")
+        r["documents"] = list(dict.fromkeys([*r.get("documents", []), *shown]))
+        if words:
+            r["words"].append({"text": words, "by": actor.name, "at": now_utc()})
+        again = r["state"] == "open" and "opened_at" in r
+        r.update(state="open", opened_by=actor.name, opened_at=r.get("opened_at") or now_utc())
+        _save(tx, rs)
+        tx.event("tree.opened", TREE_BUILDER, f"request {r['n']}: documents "
+                 f"{', '.join(r['documents']) or project.rel(project.plan_path)}"
+                 + (f"; note: {words[:300]}" if words else ""))
+    said = len(r["words"])
+    return {"id": f"tree request {r['n']}", "flags": fl.items, "wake": [TREE_BUILDER], "focus": TREE_BUILDER,
+            "summary": (f"tree request {r['n']} {'changed' if again else 'opened'}: the tree builder ({TREE_BUILDER}) "
+                        f"drafts from {', '.join(r['documents']) or project.rel(project.plan_path)}"
+                        + (f" and the user's words ({said})" if said else "")),
+            "next": [f"tell the user to talk to the tree builder in its tab ({TREE_BUILDER}): it goes through the "
+                     "draft with them and records the tree once they approve; you are told then"]}
+
+
+def request_lines(tx: Tx, limit: int | None = WORDS_SHOWN) -> list[str]:
+    """The tree request for the tree builder's pack and prompt: its state, documents and the user's words."""
+    r = current_request(tx)
+    if r is None:
+        return ["no tree request: the tree builder drafts from docs/plan.md"]
+    out = [f"tree request {r['n']}: {r['state']}" + (f" ({r['recorded']})" if r.get("recorded") else "")
+           + f" · documents: {', '.join(r.get('documents') or []) or 'docs/plan.md'}"]
+    for w in r.get("words") or []:
+        text = w["text"] if limit is None or len(w["text"]) <= limit else w["text"][:limit] + " … (rl tree prompt " \
+            "prints it whole)"
+        out.append(f"- {w['by']} at {w['at'][:16]}: {text}")
+    return out
 
 
 def source_parts(project: Project, source: str | None) -> tuple[str | None, str | None]:
@@ -320,15 +433,16 @@ def _cleanup(project: Project, digest: str, warnings: list[str]) -> None:
 
 
 def record(store: Store, actor: Actor | None, approval: str | None = None) -> dict:
-    """Record the approved draft in one transaction (7.2 step 4), then delete it. The exact draft, its questions for
-    the user too, is sealed as the route decision's document; its digest names it, so the same draft is recorded
-    once, however often (or by how many at once) rl tree record runs on it."""
+    """Record the approved draft in one transaction (7.2 step 4), close the tree request and tell the coordinator,
+    then delete the draft. The exact draft, its questions for the user too, is sealed as the route decision's
+    document; its digest names it, so the same draft is recorded once, however often (or by how many at once) rl tree
+    record runs on it."""
     fl = Flags(actor.name if actor else "?")
-    need(actor, "coordinator", what="recording the hypothesis tree", flags=fl)
+    need(actor, "tree", "coordinator", what="recording the hypothesis tree", flags=fl)
     project = store.project
     rel = f"{DRAFT_DIR}/{DRAFT_FILE}"
     if not has_draft(project):
-        raise RLError("NOT_FOUND", f"no draft at {rel}: the coordinator's subagent writes it (rl tree prompt)")
+        raise RLError("NOT_FOUND", f"no draft at {rel}: the tree builder writes it (rl tree prompt)")
     d = read(project)
     if d.problems:
         raise RLError("INVALID", d.problem_text(rel))
@@ -405,6 +519,10 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
                               "answered_by": "user", "answered_at": now, "forwarded_at": now, "choice": "approve"})
             tx.event("ask.answered", rq, f"by user: {words[:200]}")
         fl.write(tx, dec)
+        rs = requests(tx)
+        if rs and rs[-1].get("state") in ("asked", "open"):  # the request is answered by this tree
+            rs[-1].update(state="recorded", recorded=dec, recorded_at=now)
+            _save(tx, rs)
         tx.event("decision", dec, f"route {', '.join(ids.values())}: {d.why}")
         tx.event("tree.recorded", dec, f"{len(made)} hypotheses"
                                        + (f", constraints {cons_ref}" if cons_ref else "")
@@ -418,7 +536,8 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
             warnings.append(f"docs/constraints.md could not be written ({exc}): copy it from {cons_ref}")
     elif not project.constraints_path.is_file():
         warnings.append("no constraints draft was recorded and the project has no docs/constraints.md: draft one "
-                        "with a subagent (rl tree prompt) and show it to the user")
+                        "as rl tree prompt says, show it to the user and write it to docs/constraints.md once they "
+                        "approve")
     _cleanup(project, digest, warnings)
     lines = [f"recorded the tree: route decision {dec}" + (f", the user's approval {rq}" if rq else "")]
     for label, hid, h in made:
@@ -444,7 +563,12 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
                    "the main hypothesis calls for them")
     if not words:
         nxt.append("the user has not approved it (flagged unapproved): show them the tree (rl view) before releasing")
-    return {"id": dec, "approval": rq, "hypotheses": [hid for _, hid, _ in made],
+    if actor.role == "tree":  # the coordinator schedules: it is told (its item tree-recorded)
+        nxt = ["tell the user the tree is recorded and the coordinator schedules its hypotheses now; your work is "
+               "done: end your turn (the coordinator closes this session once the user is done with it)"]
+        if not words:
+            nxt.insert(0, "the user has not approved it (flagged unapproved): show them the tree (rl view)")
+    return {"id": dec, "approval": rq, "hypotheses": [hid for _, hid, _ in made], "wake": ["coordinator"],
             "summary": "\n".join(lines), "warnings": warnings, "next": nxt, "flags": fl.items}
 
 
@@ -571,15 +695,19 @@ Take each from the documents. What they do not settle, write as "to be decided b
 put the question in `questions` of the tree draft.
 """
 
-HAND_BACK = """\
-## Hand back
+TALK = """\
+## Go through it with the user
 
-When `rl tree check` reports no problems, end with this summary and nothing else; the coordinator's context gets
-only this, so leave the documents' text out:
+The user talks to you in your pane. When `rl tree check` reports no problems, run `rl view` (it draws both drafts
+in full on docs/research.html) and tell the user there, briefly and in plain words:
 - one line per hypothesis: key, kind, title, cost, and its parent if it has one;
 - the doubts, one line each: the hypothesis, novelty or feasibility, the options;
-- the constraints draft: one line per section, "to be decided" where it is open;
-- the questions for the user.
+- the constraints: one line per section, "to be decided" where it is open;
+- the questions only they can settle.
+Change the drafts as they say, as often as they like, and check again after each change. When they approve (one
+approval covers the tree and the constraints): `rl tree record --approval "<their words>"`. It records the tree and
+the constraints and tells the coordinator, who schedules the hypotheses; tell the user so and end your turn.
+Questions about what comes after the tree (scheduling, tasks, budgets in use) are the coordinator's: say so.
 """
 
 
@@ -596,35 +724,37 @@ def _recorded(tx: Tx) -> list[str]:
 
 
 def prompt(store: Store, docs: list[str] = ()) -> dict:
-    """The instructions for the coordinator's tree subagent (7.2): only the subagent reads them."""
+    """The tree builder's instructions (7.2; design 2026-11-29): the documents of --from, else those of the tree
+    request, else the plan; the user's words of a request asked or open."""
     project = store.project
     warnings = []
-    shown = []
-    for given in docs or [PLAN_PATH]:
-        path = project.src(given) if docs else project.plan_path
-        if not path.is_file():
-            warnings.append(f"{given} does not exist" + ("" if docs else
-                                                         ": name the documents with rl tree prompt --from <doc> .."))
-        shown.append(project.rel(path))
     with store.read() as tx:
         recorded = _recorded(tx)
+        pending = pending_request(tx)
+        words = request_lines(tx, limit=None)[1:] if pending else []
+    named = list(docs) or list((pending or {}).get("documents") or [])
+    shown = []
+    for given in named or [PLAN_PATH]:
+        path = project.src(given) if named else project.plan_path
+        if not path.is_file():
+            warnings.append(f"{given} does not exist" + ("" if named else
+                                                         ": name the documents with rl tree prompt --from <doc> .."))
+        shown.append(project.rel(path))
     draft = f"{DRAFT_DIR}/{DRAFT_FILE}"
     exists = has_draft(project)
-    task = (f"A draft already exists: {draft}. Change it as the user's words in the message that started you say, "
-            "and leave everything they did not mention exactly as it is. Then check it and hand back the summary of "
-            "the whole draft, starting with one line on what you changed." if exists else
-            f"Read the documents below, write the draft {draft}, check it with `rl tree check`, and hand back a "
-            "short summary.")
+    task = (f"A draft already exists: {draft}. Change it as the user says in your pane, and leave everything they "
+            "did not mention exactly as it is; check it again and go through the change with them." if exists else
+            f"Read the documents below, write the draft {draft} and the constraints draft, check them with "
+            "`rl tree check`, then go through them with the user.")
     constraints = project.rel(project.constraints_path)
     parts = [
         "# Draft the hypothesis tree", "",
-        f"You work for the coordinator of the research project at {project.root}. {task}",
+        f"You are the tree builder ({TREE_BUILDER}) of the research project at {project.root}. {task}",
         "",
         "The draft is not a record: the user reads it whole on the research page, may ask for changes as often as "
-        "they like, and the coordinator records it (`rl tree record`) once they approve. Write only the draft: do not "
-        "run commands that write records (`rl hypothesis`, `rl decide`, `rl task`, `rl paper add`, `rl tree "
-        "record`), write no code and run no experiments. Searching the literature to judge novelty is part of the "
-        "work.",
+        "they like, and you record it (`rl tree record --approval \"<their words>\"`) once they approve. Until then "
+        "write only the drafts, and at no time other records: no `rl hypothesis`, `rl decide`, `rl task` or `rl paper "
+        "add`; write no code and run no experiments. Searching the literature to judge novelty is part of the work.",
         "",
         "## Documents to read",
         "",
@@ -632,6 +762,10 @@ def prompt(store: Store, docs: list[str] = ()) -> dict:
         f"- {constraints}: the budget and other limits, for cost and feasibility"
         + ("" if project.constraints_path.is_file() else " (it does not exist yet: you draft it, below)"),
         "",
+        *(["## The user's request", "",
+           "What the user asked for, in their words (`rl start --prompt`, or passed on by the coordinator). Follow "
+           "it where the documents leave room; where it conflicts with them, ask the user.", "", *words, ""]
+          if words else []),
         "## The tree as recorded",
         "",
         *recorded,
@@ -639,6 +773,6 @@ def prompt(store: Store, docs: list[str] = ()) -> dict:
         RULES, FORMAT.format(draft=draft),
         CONSTRAINTS.format(draft=f"{DRAFT_DIR}/{CONSTRAINTS_FILE}", start=(
             f"Start from {constraints} as it is: change only what the documents require or the user asked for, and "
-            "keep the rest word for word. " if project.constraints_path.is_file() else "")), HAND_BACK]
+            "keep the rest word for word. " if project.constraints_path.is_file() else "")), TALK]
     return {"draft": draft, "draft_exists": exists, "documents": shown, "warnings": warnings,
             "summary": "\n".join(parts).rstrip()}

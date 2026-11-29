@@ -39,24 +39,27 @@ The user starts a project with two commands in a terminal; no agent session take
 coordinator:
 
 1. `rl init` in the project directory: makes it a uv project with rl's dependencies and writes the default
-   `smooth-research.yaml` (model lists per role, `models.tree` for the tree subagent, compute, the observer's
+   `smooth-research.yaml` (model lists per role, `models.tree` for the tree builder, compute, the observer's
    times: [references/workflow.md](references/workflow.md)). It prints the models to look over.
-2. `rl start --plan <plan.md>` once the configuration is right: creates the records, seals the plan (one Markdown
-   file) as `docs/plan.md`, commits the whole working tree (task branches start from the mainline), then opens the
-   coordinator and the observer. In herdr the coordinator opens in its own tab, brought to the front; outside
+2. `rl start --plan <plan.md> [--prompt "<request>"]` once the configuration is right: creates the records, seals
+   the plan (one Markdown file) as `docs/plan.md`, keeps the user's request for the tree builder (`--prompt`),
+   commits the whole working tree (task branches start from the mainline), then opens the coordinator and the
+   observer. In herdr the coordinator opens in its own tab, brought to the front; outside
    herdr it runs in that terminal.
 
 Asked in a session to set up a project here: make sure `rl` works in a terminal (run `{{rl}} setup --link` once:
 it writes `~/.local/bin/rl`, which runs the installed plugin's rl), run `{{rl}} init`, show the user the models
-and compute it printed, and ask them to run `rl start --plan <their plan.md>` in a terminal (a herdr pane) when
+and compute it printed, and ask them to run `rl start --plan <their plan.md> [--prompt "<what they want from the
+tree>"]` in a terminal (a herdr pane) when
 the configuration is right. Leave `rl start` to the user: run from your session it opens the coordinator beside
 you (in herdr) or only prints its command (outside herdr), and you are not the coordinator.
 
-The coordinator's first step is the hypothesis tree: a subagent drafts it and the constraints
-(`docs/constraints.md`: goal, data and compute, resource ceiling, what needs the user's decision) from the plan
-(`{{rl}} tree prompt`). The user reads both drafts on the research page, asks for changes until they are right,
-and approves them together; `{{rl}} tree record` records them and the coordinator releases the first hypothesis
-task.
+The coordinator's first step is the hypothesis tree: `{{rl}} tree open` opens the tree builder (`tree-builder`,
+on `models.tree`) in its own herdr tab. It drafts the tree and the constraints (`docs/constraints.md`: goal, data
+and compute, resource ceiling, what needs the user's decision) from the plan and the user's request
+(`{{rl}} tree prompt`). The user reads both drafts on the research page and talks to the tree builder in its tab
+until they are right, and approves them together; the tree builder records them (`{{rl}} tree record`), the
+coordinator is told and releases the first hypothesis task.
 
 `{{rl}} resume` does its work once and can be run again whenever something seems stuck. `{{rl}} status` shows the
 state without starting anything: what waits on the user, what was not done by the process (flags), sessions with

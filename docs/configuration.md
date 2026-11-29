@@ -65,10 +65,10 @@ compute:
 |---|---|
 | `src/` | 实验代码。`rl init` 先把项目目录建成 uv 项目（见第 4 节），代码包在 `src/<包名>/`。init 在 `src/` 放一个忽略 `__pycache__/` 和 `*.py[cod]` 的 `.gitignore` |
 | `docs/` | 只放给人读的文档：`plan.md`（`rl start --plan` 导入的计划，封存）、`constraints.md`（约束文档，见第 2 节）、`research.html`（研究页，`docs/.gitignore` 让它不进 git）、`explanations/`（用户要求的解释）、`glossary.md`（术语表，研究页里也显示）。`explanations/*.md` 和 `glossary.md` 由协调者用 `rl docs <路径> --message ..` 提交到主线 |
-| `research/` | 记录和工作目录：`state/`（数据库 `research.lattice`、写锁 `write.lock`、观察者的心跳 `observer.json`（schema 6 以前的 watcher 写 `watch.json`）和锁 `watch.lock`、`config.last-read.json`、升级时的备份 `backups/`）、`documents/objects/`（封存的文档）、`snapshots/`（`rl export` 的默认输出位置）、`literature/`（文献检索的记录）、`artifacts/<attempt>/`（本机 run 的输出）、`work/T-x/`（任务的工作文档，在任务的 worktree 里写、随分支合并）、`tree-draft/`（协调者的子代理写的建树草稿 `tree.yaml`，不是记录；`rl tree record` 记下后删掉）。`research/.gitignore` 让 `state/` 和 `artifacts/` 不进 git |
+| `research/` | 记录和工作目录：`state/`（数据库 `research.lattice`、写锁 `write.lock`、观察者的心跳 `observer.json`（schema 6 以前的 watcher 写 `watch.json`）和锁 `watch.lock`、`config.last-read.json`、升级时的备份 `backups/`）、`documents/objects/`（封存的文档）、`snapshots/`（`rl export` 的默认输出位置）、`literature/`（文献检索的记录）、`artifacts/<attempt>/`（本机 run 的输出）、`work/T-x/`（任务的工作文档，在任务的 worktree 里写、随分支合并）、`tree-draft/`（建树者写的建树草稿 `tree.yaml` 和约束草稿 `constraints.md`，不是记录；`rl tree record` 记下后删掉）。`research/.gitignore` 让 `state/` 和 `artifacts/` 不进 git |
 | 任务的分支和 worktree | 任务得到持有者时，CLI 从主线建分支 `sr/T-x` 和 worktree `<仓库目录>-worktrees/T-x`（放在仓库目录旁边；项目是仓库里的一个子目录时，会话在 worktree 里的同一个子目录工作）：协调者放行时，科学家新建执行或准备任务时，或者认领、派发一个还没有 worktree 的任务时。依赖的任务（`--depends-on`）还没验收时先不建，因为分支要从已经合入前置的主线开出：这时派发只记下研究者，不开会话；最后一个前置验收时，`rl task accept` 为它建分支并通知研究者（还没派发的，通知创建者认领或派发）。主线只在 CLI 接受任务时移动：先在任务分支上做一个合并主线的 merge commit，在它上面跑任务的测试，通过后主 checkout 快进到这个提交。测试没通过仍要移动主线时用 `rl task accept T-x --force --reason ..`（记一个 `force` 标记）；合并冲突不能强制 |
 
-导入的计划不能换：再导入不同的计划会报 CONFLICT，判断依据是已经封存的计划。新的文档或新的方向，由协调者开子代理按 `rl tree prompt --from <文档>` 起草，用户批准后 `rl tree record` 记下（见下面的“假设树”）。
+导入的计划不能换：再导入不同的计划会报 CONFLICT，判断依据是已经封存的计划。新的文档或新的方向，由协调者用 `rl tree open --from <文档>` 交给建树者起草，用户批准后 `rl tree record` 记下（见下面的“假设树”）。
 
 项目必须是至少有一次提交的 git 仓库，任务分支才能建；项目本身不能放在别的仓库的 linked worktree 里。
 
@@ -82,16 +82,16 @@ compute:
 
 打开会话时选一次模型：按顺序取第一个可用的条目，即不是 `manual`、命令（`claude`、`codex`、`pi`）在 PATH 上的条目；所在宿主订阅额度低的条目排到最后（见“订阅额度”，所有角色都一样）。接着上次的宿主对话重新打开时，上次的条目还在列表里、还能用，就用它。一个都没有时不开会话，命令的输出说明原因。会话打开时用的条目记在会话记录上；开着的会话不换模型，改了配置只影响之后打开的会话。rl 自己不调用任何模型。
 
-`models.tree` 不是角色：它是协调者建树子代理的模型，每个宿主家族一条，默认是该家族最好的模型、effort 为 xhigh。协调者的待办里建树那一项（`build-tree`）写明用协调者所在宿主的那一条（没有就用第一条）；出了更好的模型就改这里。
+`models.tree` 是建树者（会话 `tree-builder`，角色 `tree`）的模型列表，默认是每个宿主家族最好的模型、effort 为 xhigh，选法和其他角色一样；出了更好的模型就改这里。
 
 ### 假设树
 
 假设只写研究判断；为检验一个假设做的准备、工程、校准和复核，都是它的假设任务下面的任务。建树不是任务，也不占角色：
 
-1. 还没有假设时，协调者的待办有一项 `build-tree`：开一个子代理（`models.tree` 的模型），只交代“运行 `rl tree prompt`，照它做，把它要的摘要交回来”。`rl tree prompt [--from <文档>...]` 打印给子代理的说明（默认读 `docs/plan.md`），协调者自己不读。宿主不能开子代理时，协调者自己照说明写。
-2. 子代理写 `research/tree-draft/tree.yaml`，用 `rl tree check` 检查格式（只报告，不记录），交回摘要。已经有草稿时，待办改为 `tree-draft`：请用户看草稿，免得重启后又开一个子代理。
-3. 协调者运行 `rl view`，研究页把草稿画出来（标明是草稿），用户在页面上看全文。要改就再开一个子代理，交代用户的原话；草稿改多少次都行。
-4. 用户批准后，`rl tree record --approval "<用户原话>"` 一次记下：假设、存疑标记（`rl hypothesis keep|drop` 由用户决定）、一条路线决定和用户的批准，然后删掉草稿。它不建任务：假设下面的工作由它的科学家在动手的时候开（旧草稿里的 `prep` 随草稿封存，只作说明）。不带 `--approval` 照样记下，标记 `unapproved`。
+1. 还没有假设时，协调者的待办有一项 `build-tree`：运行 `rl tree open [--from <文档>...] [--note "<用户的话>"]`，在新的 herdr 标签页里打开建树者（`tree-builder`，`models.tree` 的模型），并把它的标签页切到前面。用户在 `rl start --plan plan.md --prompt "<要求>"` 里写的要求，已经记在建树请求里（记录在 Meta 的 `tree_requests`），建树者原话照读。不在 herdr 里时照样记下，`rl session open tree-builder --print` 打印手动启动的命令。
+2. 建树者运行 `rl tree prompt`（要读的文档依次取 `--from`、请求里的文档、`docs/plan.md`，带着用户的原话），写 `research/tree-draft/tree.yaml` 和 `constraints.md`，用 `rl tree check` 检查格式（只报告，不记录）。已经有草稿时，它的待办改为 `tree-draft`：和用户过草稿。
+3. 建树者运行 `rl view`，研究页把草稿画出来（标明是草稿），用户在页面上看全文，在建树者的窗格里直接和它对话；要改就告诉它，草稿改多少次都行。用户在建树者窗格里刚说过话时，命令和观察者不往里打字（和协调者一样，见 `agents.user_quiet_minutes`）。
+4. 用户批准后，建树者运行 `rl tree record --approval "<用户原话>"`，一次记下：假设、存疑标记（`rl hypothesis keep|drop` 由用户决定）、一条路线决定和用户的批准，然后删掉草稿，并通知协调者（待办 `tree-recorded`：去排期，用户谈完后 `rl session close tree-builder`）。它不建任务：假设下面的工作由它的科学家在动手的时候开（旧草稿里的 `prep` 随草稿封存，只作说明）。不带 `--approval` 照样记下，标记 `unapproved`。
 5. 批准建树就是批准检验这些假设，放行它们的假设任务不再另要批准。以后由裁决引出的新假设，协调者直接排期、放行；只有预计会超出 `docs/constraints.md` 里一开始的预算时，才先问用户（`rl request --kind approval --task T-x ..`，答复用 `rl request answer RQ-x --by user --approve|--change --text "<原话>"`）。
 
 ### 会话
@@ -153,7 +153,7 @@ compute:
 2. 开着、在忙：不打字。它结束回合时，Stop hook 把还没告诉它的事项交给它（`decision: block` 加一行原因），记进 `told`，同一件事不会再拦第二次。只对 rl 打开的会话生效。
 3. 停在对话框：不打字，记下需要决定，交给协调者（协调者自己的对话框交给用户，列在 `rl status` 里）。
 4. 没有开着的会话：打开它（见上面的“会话”）。
-5. 协调者：它的 pane 也是用户的。用户在最近 `agents.user_quiet_minutes` 分钟里说过话时不打字：UserPromptSubmit hook 在用户下次说话时附上新事项，Stop hook 在协调者结束回合时交给它，用户安静下来以后观察者补送。
+5. 协调者和建树者：它们的 pane 也是用户的。用户在最近 `agents.user_quiet_minutes` 分钟里说过话时不打字：UserPromptSubmit hook 在用户下次说话时附上新事项，Stop hook 在协调者结束回合时交给它，用户安静下来以后观察者补送。
 6. 以上都没送到（herdr 不在、超时）：命令照样成功，输出 “could not notify X: <原因>; remedy: rl session open X or rl resume”。
 
 通知只是个指针，事实都在记录里，漏一次不丢东西：观察者在跑时下一拍补送；不在跑时，对方下次看 `rl inbox` 就能看到；谁有事却没开会话，`rl status` 里列着。
@@ -176,7 +176,7 @@ compute:
 | `agents.args.codex` | `[]` | 追加给 Codex 会话的参数，比如沙箱和审批方式 `["-s", "workspace-write"]` |
 | `agents.args.pi` | `[]` | 追加给 pi 会话的参数 |
 | `agents.beat_seconds` | `30` | 观察者两拍之间隔几秒 |
-| `agents.user_quiet_minutes` | `3` | 用户在协调者的 pane 里说过话之后，这么久之内命令和观察者都不往协调者的 pane 里输入 |
+| `agents.user_quiet_minutes` | `3` | 用户在协调者或建树者的 pane 里说过话之后，这么久之内命令和观察者都不往那个 pane 里输入 |
 | `agents.heartbeat_minutes` | `5` | 心跳超过这么久（且至少 2 × `beat_seconds` + 60 秒）算作观察者没在跑。只在 `rl status` 里显示，其他命令不警告 |
 | `agents.page_minutes` | `15` | 研究页至少每隔这么久重画一次；记录变了时每一拍都重画 |
 | `agents.deadlines` | `{default: 240}` | 一条待办事项等了多少分钟后，观察者再提醒一次（每件事只提醒一次）。键是事项的类型，即 `rl inbox` 每条第一行的名字，比如 `hypothesis-task`、`task-card`、`review-request`、`job-ended`、`decision-request`；没写的类型用 `default` |
@@ -276,7 +276,7 @@ compute:
 
 ## 2. 约束文档 `docs/constraints.md`
 
-建树时由协调者的子代理按计划起草（`research/tree-draft/constraints.md`），和假设树一起给用户看、一起批准；`rl tree record` 把它写进 `docs/constraints.md`，并和树一起封存在那条路线决定上。之后要改，用户直接编辑这个文件。它有四项：
+建树时由建树者按计划起草（`research/tree-draft/constraints.md`），和假设树一起给用户看、一起批准；`rl tree record` 把它写进 `docs/constraints.md`，并和树一起封存在那条路线决定上。之后要改，用户直接编辑这个文件。它有四项：
 
 - 研究目标和结论范围；
 - 允许的数据，以及哪些计算资源可以用于什么（资源本身写在 `smooth-research.yaml` 的 `compute`）；
@@ -310,7 +310,7 @@ compute:
   3. 用项目的 `.venv/bin/python` 写默认的 `smooth-research.yaml`（已有就不动），并列出各角色的模型、`models.tree` 和 compute，请用户看过再 `rl start`。
 
   前两步在 `bin/rl` 启动器里用 shell 完成。`--python` 低于 rl 要求的版本（3.13）时拒绝。uv 失败时 init 停下。
-- `rl start --plan <计划.md> [--title ..] [--no-exec]`：用户确认配置后在终端里运行（设计 2026-11-28）。生成目录和数据库，把计划（一个 Markdown 文件）复制成 `docs/plan.md` 并封存；不是 git 仓库时先 `git init`，然后 `git add -A` 提交项目目录里的全部内容（`.gitignore` 照常生效）：任务分支从主线建。提交失败只报告，后面照做。然后和 `rl resume` 一样打开协调者和观察者：在 herdr 里，协调者开在自己的 tab 并切到前面；不在 herdr 里、又是在终端里运行时，协调者就在这个终端里运行（exec，会话记录里记下主机和进程号，靠它判断协调者还在不在；新事项由它的 hook 送达），观察者不启动；不是终端（例如在 agent 的命令工具里）或带 `--no-exec` 时，只打印启动协调者的命令。已经开始过的项目再运行，等于 `rl resume`；给的计划和已封存的不同时拒绝。新项目没带 `--plan` 时拒绝。
+- `rl start --plan <计划.md> [--prompt "<给建树者的要求>"] [--title ..] [--no-exec]`：用户确认配置后在终端里运行（设计 2026-11-28，`--prompt` 见设计 2026-11-29）。生成目录和数据库，把计划（一个 Markdown 文件）复制成 `docs/plan.md` 并封存；`--prompt` 把用户的要求原话记进建树请求，协调者打开建树者时交给它（空字符串拒绝；已经开始过的项目也可以再加）；不是 git 仓库时先 `git init`，然后 `git add -A` 提交项目目录里的全部内容（`.gitignore` 照常生效）：任务分支从主线建。提交失败只报告，后面照做。然后和 `rl resume` 一样打开协调者和观察者：在 herdr 里，协调者开在自己的 tab 并切到前面；不在 herdr 里、又是在终端里运行时，协调者就在这个终端里运行（exec，会话记录里记下主机和进程号，靠它判断协调者还在不在；新事项由它的 hook 送达），观察者不启动；不是终端（例如在 agent 的命令工具里）或带 `--no-exec` 时，只打印启动协调者的命令。已经开始过的项目再运行，等于 `rl resume`；给的计划和已封存的不同时拒绝。新项目没带 `--plan` 时拒绝。
 - `rl setup [--link]`：重建插件自己的 CLI 环境；`--link` 只写 `~/.local/bin/rl`（`SMOOTH_RESEARCH_BIN` 可改目录）：一个小脚本，每次调用时找已安装的插件（先 Claude Code 的，再最新的 Codex 的）运行它的 `bin/rl`，插件升级后不用重写。那里已有别的 `rl` 时不覆盖。
 - `rl resume`：一次性操作，随时可以再跑：先接着做中断了的验收合并，再打开协调者的 pane（没打开时），然后打开所有有待办却没开着会话的会话，启动观察者（没在运行时），最后打印状态。没有 herdr 时只做第一步，并提示 `rl session open <名字> --print`。
 - `rl status`：只打印状态，不启动任何东西：观察者在不在跑（只作信息）、正在进行的工作、等用户的事、“没按流程做的事”（标记）、有事却没开会话的、工作已结束但还开着的会话、停在对话框的会话。

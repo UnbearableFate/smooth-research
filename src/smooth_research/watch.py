@@ -28,6 +28,7 @@ from typing import Iterator
 
 from . import herdr, inbox, launch, sessions
 from .project import ENV_PROJECT, agents_value, deadline_minutes
+from .roles import TALKS_WITH_USER
 from .store import Store
 from .util import RLError, atomic_write, now_utc, parse_time
 
@@ -166,7 +167,7 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     status, s = sessions._status(store, s, pane, info)
     if status != "idle" and status != "done":
         return None
-    if name == "coordinator" and sessions._minutes(s.get("last_user_at")) < agents_value(config,
+    if name in TALKS_WITH_USER and sessions._minutes(s.get("last_user_at")) < agents_value(config,
                                                                                           "user_quiet_minutes"):
         return None
     told, reminded = s.get("told") or {}, s.get("reminded") or {}

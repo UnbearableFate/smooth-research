@@ -35,6 +35,9 @@ class FakeHerdr:
             self.tabs.pop(tab, None)
             self.agents.pop(tab.replace(":t", ":p"), None)
             return {}
+        if (group, command) == ("tab", "focus"):
+            self.focused = rest[0]
+            return {}
         if (group, command) == ("tab", "get"):
             if rest[0] not in self.tabs:
                 raise RLError("HERDR", "no tab", herdr_code="tab_not_found")

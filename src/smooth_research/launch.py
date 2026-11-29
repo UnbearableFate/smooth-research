@@ -105,7 +105,7 @@ def launch_args(store: Store, entry: adapters.Entry, kind: str, name: str, host_
                 resume: bool = False) -> list[str]:
     """The agent's own command-line arguments: model, effort, session id and name (resume: go on with the host's
     conversation host_session instead of starting one, design 2026-11-27 3.2); tools by role (reviewers do not get
-    file edit tools, Codex advisors get web search); the subscription usage (usage.py): Claude Code reports it
+    file edit tools, Codex advisors and the tree builder get web search); the subscription usage (usage.py): Claude Code reports it
     through rl's status line, and Codex does not offer a cheaper model in a dialog when it runs low; then
     agents.args.<host> from the configuration."""
     if entry.entry == "claude":
@@ -117,7 +117,7 @@ def launch_args(store: Store, entry: adapters.Entry, kind: str, name: str, host_
         args = (["resume", host_session] if resume and host_session else []) + ["-m", entry.model]
         args += ["-c", f'model_reasoning_effort="{entry.effort}"'] if entry.effort else []
         args += ["-c", "notice.hide_rate_limit_model_nudge=true"]
-        args += ["--search"] if kind == "advisor" else []
+        args += ["--search"] if kind in ("advisor", "tree") else []  # the tree builder judges novelty
     else:
         args = ["--model", entry.model, "--session" if resume else "--session-id", host_session, "--name", name]
         args += ["--thinking", entry.effort] if entry.effort else []
