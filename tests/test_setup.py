@@ -196,6 +196,15 @@ def test_setup_link_writes_an_rl_that_finds_the_installed_plugin(tmp_path):
     assert (bin_dir / "rl").read_text() == "#!/bin/sh\necho mine\n"
 
 
+def test_setup_help_writes_and_builds_nothing(tmp_path):
+    bin_dir, home = tmp_path / "bin", tmp_path / "home"
+    env = {**os.environ, "SMOOTH_RESEARCH_BIN": str(bin_dir), "SMOOTH_RESEARCH_HOME": str(home)}
+    for args in (("setup", "--help"), ("setup", "--link", "-h"), ("setup", "--read-only", "--help")):
+        done = rl(tmp_path, *args, env=env)
+        assert done.returncode == 0 and "usage: rl setup" in done.stdout and "--link" in done.stdout, done.stderr
+    assert not bin_dir.exists() and not home.exists()
+
+
 def test_init_help_makes_nothing(tmp_path):
     root = tmp_path / "p"
     root.mkdir()

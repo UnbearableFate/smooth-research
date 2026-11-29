@@ -242,6 +242,30 @@ LINK
 
 # -- commands ---------------------------------------------------------------------------------------------------
 
+# rl setup lives here only (the Python CLI has no setup): its help is printed here and builds or writes nothing
+if [ "${1-}" = setup ]; then
+  for arg in "$@"; do
+    case $arg in
+      -h|--help)
+        cat <<'HELP'
+usage: rl setup [--project PROJECT]
+       rl setup --link
+
+Rebuild this plugin's Python environment, and the research project's own .venv when the project has one
+(--project, $SMOOTH_RESEARCH_PROJECT, else the nearest directory with smooth-research.yaml).
+
+options:
+  -h, --help  show this help and do nothing
+  --link      write ~/.local/bin/rl ($SMOOTH_RESEARCH_BIN/rl), a small script that runs the installed plugin's
+              rl, looked up on every call, so a plugin update needs no new link; a file there not written by
+              rl setup --link is left as it is
+HELP
+        exit 0
+        ;;
+    esac
+  done
+fi
+
 # rl --read-only changes nothing: it neither makes nor updates an environment in the project (uv init, uv add)
 case ${1-} in
   init|setup)
