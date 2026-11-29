@@ -216,7 +216,14 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
                   f"{h.get('purpose') or '-'}" + (" · composite" if h.get("composite") else "")]
         cardl += source_lines(store, h)
         cardl += [f"  flag: {flagline(f)}" for f in h.get("flags") or []]
-    cardl += ["How you test it is yours to decide: step by step, from the cheapest test that could settle it "
+    cons = store.project.constraints_path
+    cardl += [f"constraints: {store.project.rel(cons)}" + ("" if cons.is_file() else " (not found)")
+              + " — what only the user may change: claims in scope, data and compute use, the resource ceiling, "
+              "actions that need their decision first"]
+    cardl += ["Read the source document whole and the constraints once, at the start; then work from the section "
+              "the source names (the data, baselines, evaluation and risks a plan describes elsewhere are usually "
+              "part of this test too). "
+              "How you test it is yours to decide: step by step, from the cheapest test that could settle it "
               "(a small run, a feasibility check) to larger ones, at the least time and compute that proves or "
               "refutes it. A detailed plan is a reference, not a script. Make a task when its work is at hand and "
               "dispatch it to a researcher (a cheaper model; do one yourself only when handing it over costs more "
