@@ -26,6 +26,7 @@ hypotheses:
     purpose: whether averaging is worth it
     source: docs/plan.md § Averaging
     cost: about 0.1 cpu·h
+    tier: low
   - key: tails
     kind: main
     parent: main
@@ -35,6 +36,7 @@ hypotheses:
     purpose: whether the gain holds for bad draws
     source: docs/plan.md § Averaging
     cost: about 0.1 cpu·h
+    tier: mid
   - key: luck
     kind: competing
     title: The gain is seed luck
@@ -43,6 +45,7 @@ hypotheses:
     purpose: whether the result is real
     source: docs/plan.md § Averaging
     cost: about 0.05 cpu·h
+    tier: low
     doubt:
       lack: novelty
       basis: a textbook result (the variance of a mean)
@@ -58,7 +61,8 @@ def ok(result) -> str:
     return out
 
 
-CONSTRAINTS = "# Constraints\n\n## Goal and claims in scope\nAveraging on N(5,1).\n## Resource ceiling\n1 cpu·h.\n"
+CONSTRAINTS = ("# Constraints\n\n## Goal and claims in scope\nAveraging on N(5,1).\n## Resource ceiling\n1 cpu·h.\n"
+               "- low: up to 0.2 cpu·h\n- mid: up to 0.5 cpu·h\n")
 
 
 def write_draft(store: Store, text: str = DRAFT, constraints: str | None = CONSTRAINTS) -> None:

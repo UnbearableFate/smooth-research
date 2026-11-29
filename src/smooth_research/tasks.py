@@ -17,6 +17,7 @@ ended (result "close").
 
 from __future__ import annotations
 
+import re
 import shlex
 import subprocess
 from datetime import datetime, timezone
@@ -83,9 +84,13 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
     fl = _check(actor, *(("coordinator",) if kind in ("hypothesis", "phase") else ("scientist",) if kind == "execute"
                          else ("coordinator", "scientist")), what=f"making a {kind} task")
     coordinators = kind in ("hypothesis", "phase") or (kind == "prep" and actor.role == "coordinator")
+    tier_note = ""
+    if kind == "hypothesis" and targets and not envelope:
+        envelope, tier_note = tier_envelope(store, targets[0])
     if kind == "hypothesis" and (not targets or priority is None or not envelope or not reason):
         raise RLError("INVALID", "a hypothesis task card has four items: --targets H-x, --priority N, --envelope "
-                                 "\"about 4 MIG·h\", --reason \"<why here>\"")
+                                 "\"about 4 MIG·h\" (by default its hypothesis's tier ceiling in docs/constraints.md)"
+                                 ", --reason \"<why here>\"" + (f"; {tier_note}" if tier_note else ""))
     if kind == "phase" and not phase:
         raise RLError("INVALID", "a phase conclusion task names its phase (--phase PH-x)")
     if kind == "execute" and not experiment:
@@ -142,7 +147,28 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
     waits = "" if coordinators or held else \
         f"; it waits on {', '.join(waiting)}: rl task dispatch {tid} hands it to its researcher, whose session " \
         f"opens when they are accepted; rl task claim {tid} starts its branch now (merge the mainline later)"
-    return _result(tid, f"{tid} {kind} {task['state']}: {title}{where}{waits}", fl)
+    return _result(tid, f"{tid} {kind} {task['state']}: {title}{where}{waits}"
+                   + (f"; envelope {envelope} ({tier_note})" if tier_note and kind == "hypothesis" else ""), fl)
+
+
+def tier_envelope(store: Store, target: str) -> tuple[str | None, str]:
+    """A hypothesis task's envelope by default: its hypothesis's tier ceiling in docs/constraints.md (tree stages
+    design 2.4). (None, why) when the tier is undecided or has no ceiling there."""
+    from .project import constraint_tiers
+    with store.read() as tx:
+        try:
+            h = tx.require(target, "Hypothesis")
+        except RLError:
+            return None, ""
+    tier = h.get("tier") or "undecided"
+    if tier == "undecided":
+        return None, (f"{h['label']}'s tier is undecided: the user gives one before its test starts (rl hypothesis "
+                      f"revise {h['id']} --tier low|mid|high --reason \"<their words>\"), or give --envelope")
+    ceiling = constraint_tiers(store.project).get(tier)
+    if not ceiling:
+        return None, (f"docs/constraints.md gives no ceiling for {h['label']}'s tier {tier} (a line '- {tier}: "
+                      "<ceiling>' in its Resource ceiling section): give --envelope")
+    return re.sub(r"(?<=\d),(?=\d{3})", "", ceiling), f"tier {tier} of {h['label']}, from docs/constraints.md"
 
 
 def waits_on(tx: Tx, tid: str) -> list[str]:

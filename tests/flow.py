@@ -63,6 +63,7 @@ hypotheses:
     purpose: whether averaging is worth it
     source: docs/plan.md § Averaging
     cost: about 0.01 cpu·h
+    tier: low
 """
 
 
@@ -75,6 +76,7 @@ Whether averaging three estimates lowers the error on N(5,1).
 Simulated data only; this machine.
 ## Resource ceiling
 1 cpu·h in total.
+- low: up to 0.1 cpu·h
 ## Actions that need the user's decision first
 None.
 """

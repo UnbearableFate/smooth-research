@@ -130,17 +130,24 @@ def draft_panel(store: Store) -> str:
         return head + problems + f"<pre class=\"gl\">{esc(d.raw)}</pre></section>"
     kind = {"main": "主假设", "competing": "竞争解释"}
     lack = {"novelty": "新颖性", "feasibility": "可行性"}
+    tier_name = {"low": "低", "mid": "中", "high": "高", "undecided": "未定（开始前由你给定）"}
+    choice = {"go ahead": "照原样继续", "narrow": "收窄", "test another way": "换一种检验", "drop": "放弃"}
     hyps = []
     for h in d.hypotheses:
         rows = "".join(f"<dt>{name}</dt><dd>{esc(h.get(key))}</dd>" for name, key in (
             ("命题", "statement"), ("范围", "scope"), ("目的", "purpose"), ("出处", "source"), ("挂在", "parent"),
             ("预计用量", "cost")) if h.get(key))
+        rows += f"<dt>档位</dt><dd>{esc(tier_name.get(h.get('tier') or 'undecided', h.get('tier')))}</dd>"
         doubt = h.get("doubt")
+        decision = (doubt or {}).get("decision")
+        decided = (f"<br><span class=\"muted\">你的决定：</span>{esc(choice.get(decision.get('choice') or '', decision.get('choice')))}"
+                   f"（“{esc(decision.get('words'))}”）" + ("，这一项不记录" if decision.get("choice") == "drop" else "")
+                   if decision else "")
         hyps.append(f"<article class=\"dh\"><h4><span class=\"mono\">{esc(h['key'])}</span> {esc(h.get('title'))} "
                     f"<span class=\"tag\">{esc(kind.get(h.get('kind') or '', h.get('kind') or '?'))}</span></h4>"
                     f"<dl>{rows}</dl>" + (f"<p class=\"doubt\"><b>存疑（{esc(lack.get(doubt.get('lack') or '', doubt.get('lack')))}"
                                           f"不足）</b>：{esc(doubt.get('basis'))}<br><span class=\"muted\">选项：</span>"
-                                          f"{esc(doubt.get('options'))}</p>" if doubt else "") + "</article>")
+                                          f"{esc(doubt.get('options'))}{decided}</p>" if doubt else "") + "</article>")
     questions = "".join(f"<li>{esc(q)}</li>" for q in d.questions)
     return (head + problems + f"<h3>为什么是这几个假设</h3><p>{esc(d.why or '（没写）')}</p>"
             f"<h3>假设（{len(d.hypotheses)}）</h3>{''.join(hyps) or '<p>没有。</p>'}"

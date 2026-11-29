@@ -585,6 +585,19 @@ class Rules:
                              cmd=f"rl decide --kind phase --targets {ph['id']} --rationale ..", since=self.since(
                                  [t["id"] for t in self.tasks if self.tx.out(t["id"], "in_phase")
                                   and self.tx.out(t["id"], "in_phase")[0]["id"] == ph["id"]]), frm="cli")
+        for h in self.tx.all("Hypothesis"):  # a hypothesis whose test could start, its tier undecided (tree stages 2.4)
+            if h["disposition"] != "active" or h["evidence_status"] != "untested" or h.get("defer_reason") \
+                    or (h.get("tier") or "undecided") != "undecided" \
+                    or any(t["state"] != "cancelled" for t in self.hyp_tasks(h["id"])):
+                continue
+            parent = next((e["id"] for e in self.tx.out(h["id"], "derived_from") if e.get("primary")), None)
+            if parent and self.tx.require(parent)["evidence_status"] != "supported":
+                continue  # a later stage: it starts once the one before it is supported
+            self.add(type="tier-undecided", to="coordinator", subject=h["id"],
+                     ask="its tier is undecided: ask the user for one before its test starts",
+                     cmd=f"rl hypothesis revise {h['id']} --tier low|mid|high --reason \"<the user's words>\"",
+                     since=self.since([h["id"]] + ([parent] if parent else [])), frm="cli",
+                     note=f"{h.get('label')} {h['title']}; the ceilings are in docs/constraints.md (Resource ceiling)")
         for h in self.tx.all("Hypothesis"):  # composite hypotheses of older records
             if not h.get("composite") or h["evidence_status"] != "untested" or h["disposition"] in ("paused",
                                                                                                     "retired"):
@@ -766,8 +779,8 @@ class Rules:
             self.add(type="tree-recorded", to="coordinator", subject=(req or {}).get("recorded") or "tree",
                      since=(req or {}).get("recorded_at") or now_utc(), frm=TREE_BUILDER if req else "cli",
                      ask="the tree is recorded (rl tree): make and release a hypothesis task, usually one",
-                     cmd="rl task create --kind hypothesis --targets H-x --priority 1 --envelope \"<from its cost>\" "
-                         "--reason .. ; rl task release T-x",
+                     cmd="rl task create --kind hypothesis --targets H-x --priority 1 --reason .. (the envelope is "
+                         "its tier's ceiling unless --envelope is given); rl task release T-x",
                      note="close the tree builder once the user is done with it: rl session close tree-builder"
                      if req else None)
 

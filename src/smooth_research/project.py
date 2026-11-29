@@ -313,6 +313,44 @@ def deadline_minutes(config: dict, item_type: str) -> float:
     return float(DEFAULT_CONFIG["agents"]["deadlines"]["default"])
 
 
+_CEILING = re.compile(r"^\s*#+\s*(?:resource ceiling|资源上限)", re.IGNORECASE)
+_HEADING = re.compile(r"^\s*(#+)\s")
+_TIER_LINE = re.compile(r"^\s*(?:[-*+]\s*|\|\s*)?\**\s*(low|mid|high|低|中|高)(?:档)?\s*\**\s*(?:[:|：]|\s[-—–]\s)\s*(.+?)"
+                        r"\s*\|?\s*$", re.IGNORECASE)
+_TIER_NAMES = {"低": "low", "中": "mid", "高": "high"}
+
+
+def tier_table(text: str | None) -> dict[str, str]:
+    """The tiers' ceilings in the "Resource ceiling" section of the constraints (design 2026-11-29 tree stages, 2.4):
+    lines such as "- low: up to 10 node·h" or table rows "| mid | 100 node·h |" -> {"low": "up to 10 node·h"}. A
+    line without a number gives no ceiling. The values are the project's own; none are built in."""
+    out: dict[str, str] = {}
+    level = None
+    for line in (text or "").splitlines():
+        head = _HEADING.match(line)
+        if head:
+            if _CEILING.match(line):
+                level = len(head.group(1))
+                continue
+            if level is not None and len(head.group(1)) <= level:
+                level = None
+        if level is None:
+            continue
+        m = _TIER_LINE.match(line)
+        if m and re.search(r"\d", m.group(2)):  # "high: to be decided by the user" gives no ceiling
+            name = m.group(1).lower()
+            out.setdefault(_TIER_NAMES.get(name, name), m.group(2).strip(" |"))
+    return out
+
+
+def constraint_tiers(project: Project) -> dict[str, str]:
+    """tier_table of docs/constraints.md ({} without one)."""
+    try:
+        return tier_table(project.constraints_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return {}
+
+
 def limit(config: dict, key: str):
     """limits.envelope_lines, else the default."""
     limits = config.get("limits")

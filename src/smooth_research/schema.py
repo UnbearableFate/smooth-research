@@ -20,6 +20,9 @@ MIN_SCHEMA_VERSION = 5
 
 ENUMS: dict[str, tuple[str, ...]] = {
     "evidence_status": ("untested", "supported", "challenged", "inconclusive"),
+    # a hypothesis's resource tier: its ceiling is in docs/constraints.md (Resource ceiling); none recorded counts as
+    # undecided (design 2026-11-29 tree stages, 2.4)
+    "tier": ("low", "mid", "high", "undecided"),
     "disposition": ("candidate", "active", "paused", "retired"),
     # tree: read in older records only (the tree builder drafts the tree now, 11-27 design 7.2, 11-29 design)
     "task_kind": ("tree", "hypothesis", "phase", "prep", "execute"),
@@ -101,7 +104,7 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        source=F(), purpose=F(required=True), evidence_status=F(required=True, enum="evidence_status"),
        disposition=F(required=True, enum="disposition"), revision=F("int", True), label=F(required=True),
        composite=F("bool"), cost=F(), flag=F("json"), defer_reason=F(), origin=F(), needs_recheck=F("bool"),
-       recheck_reason=F(), kind=F(), flags=F("json")),
+       recheck_reason=F(), kind=F(), tier=F(enum="tier"), flags=F("json")),
     _e("Experiment", "E", graph=True, title=F(required=True), question=F(required=True), label=F(required=True),
        revision=F("int", True), revision_reason=F(), brief_ref=F(), manifest_path=F(), manifest_digest=F(),
        manifest=F("json"), protected=F("json"), semantic_tests=F(), design_commit=F(), sealed_at=F(),

@@ -28,9 +28,16 @@ tree.yaml:
         title, statement, scope, purpose: as `rl hypothesis add` takes them
         source: "<document path> § <section>"
         parent: empty, a recorded hypothesis (H-0003 or H1.2), or another entry's key
-        cost: the expected use of its whole test
-        doubt: {lack: novelty | feasibility, basis, options}   (only when one falls short)
+        cost: the expected use of its whole test (an estimate; "not measured" will do)
+        tier: low | mid | high | undecided: its resource ceiling, valued in docs/constraints.md (Resource ceiling)
+        doubt: {lack: novelty | feasibility, basis, options,                (only when one falls short)
+                decision: {choice: go ahead | narrow | test another way | drop, words: the user's words}}
     questions: [what only the user can settle]
+
+A plan's stages with gates between them are a line of entries, each stage's parent the one before; a preparation
+stage several hypotheses share is their root (design 2026-11-29 tree stages, 2.1, 2.2). A doubt the user decided
+is recorded with the decision: go ahead, narrow or another test make the hypothesis active (a main one), drop
+leaves the entry out (2.5).
 """
 
 from __future__ import annotations
@@ -45,7 +52,7 @@ import yaml
 
 from . import documents, labels
 from .flags import Flags
-from .project import PLAN_PATH, Project
+from .project import PLAN_PATH, Project, constraint_tiers, tier_table
 from .research import tree_lines
 from .roles import TREE_BUILDER, Actor, need
 from .store import Store, Tx
@@ -58,8 +65,11 @@ SECTION = "§"  # source: "<document path> § <section>"
 KINDS = ("main", "competing")
 LACKS = ("novelty", "feasibility")
 TOP_KEYS = ("why", "hypotheses", "prep", "questions")  # prep: older drafts, read and sealed, no task made
-HYP_KEYS = ("key", "kind", "title", "statement", "scope", "purpose", "source", "parent", "cost", "doubt")
-DOUBT_KEYS = ("lack", "basis", "options")
+HYP_KEYS = ("key", "kind", "title", "statement", "scope", "purpose", "source", "parent", "cost", "tier", "doubt")
+DOUBT_KEYS = ("lack", "basis", "options", "decision")
+DECISION_KEYS = ("choice", "words")
+TIERS = ("low", "mid", "high", "undecided")  # schema ENUMS["tier"]
+CHOICES = ("go ahead", "narrow", "test another way", "drop")  # the user's decision on a doubt; drop: not recorded
 _ID = re.compile(r"^H-\d+$")
 REQUESTS = "tree_requests"  # Meta: the tree requests, oldest first, as JSON (design 2026-11-29)
 WORDS_SHOWN = 6000  # characters of the user's words a pack shows; rl tree prompt prints them whole
@@ -241,6 +251,39 @@ def _unknown(obj: dict, keys: tuple[str, ...], where: str, problems: list[str]) 
                             "recorded")
 
 
+def _decision(raw, where: str, problems: list[str]) -> dict | None:
+    """The user's decision on a doubt: {choice, words} (design 2026-11-29 tree stages, 2.5); None when not given."""
+    if raw in (None, "", {}):
+        return None
+    if not isinstance(raw, dict):
+        problems.append(f"{where}: a mapping with choice ({' | '.join(CHOICES)}) and words (what the user said)")
+        return None
+    _unknown(raw, DECISION_KEYS, where, problems)
+    choice = _text(raw.get("choice"), f"{where}.choice", problems, required=True, why=" | ".join(CHOICES))
+    words = _text(raw.get("words"), f"{where}.words", problems, required=True, why="what the user said, as they said it")
+    if choice:
+        choice = " ".join(choice.lower().split())
+        if choice not in CHOICES:
+            problems.append(f"{where}.choice: {' | '.join(CHOICES)}, not {choice!r}")
+    return {"choice": choice, "words": words}
+
+
+def dropped(h: dict) -> bool:
+    """An entry the user dropped by their decision on its doubt: not recorded."""
+    return ((h.get("doubt") or {}).get("decision") or {}).get("choice") == "drop"
+
+
+def decided(h: dict) -> bool:
+    """An entry whose doubt the user decided to go on with (go ahead, narrow, test another way)."""
+    choice = ((h.get("doubt") or {}).get("decision") or {}).get("choice")
+    return bool(choice) and choice != "drop"
+
+
+def starts_active(h: dict) -> bool:
+    """A main hypothesis starts active unless an undecided doubt holds it; a competing one starts a candidate."""
+    return h.get("kind") == "main" and (not h.get("doubt") or decided(h))
+
+
 def read(project: Project) -> Draft:
     """Read and check the draft's format (no records needed: the parents it names are checked by resolve)."""
     path = draft_path(project)
@@ -294,8 +337,15 @@ def read(project: Project) -> Draft:
         for name, why in (("title", "a short title"), ("statement", "the testable claim with its decision rule"),
                           ("purpose", "one sentence on what testing it answers")):
             h[name] = _text(raw.get(name), f"{where}.{name}", p, required=True, why=why)
-        for name in ("scope", "source", "parent", "cost"):
+        for name in ("scope", "source", "parent", "cost", "tier"):
             h[name] = _text(raw.get(name), f"{where}.{name}", p)
+        if h["tier"]:
+            h["tier"] = h["tier"].lower()
+            if h["tier"] not in TIERS:
+                p.append(f"{where}.tier: {' | '.join(TIERS)}, not {h['tier']!r}")
+        else:
+            d.warnings.append(f"{where}: no tier ({' | '.join(TIERS)}); it counts as undecided, and the user gives "
+                              "one before its test starts")
         for name, why in (("scope", "where it is claimed to hold"),
                           ("source", f"which document and section: '<path> {SECTION} <section>'"),
                           ("cost", "the expected use of its whole test, for the budget")):
@@ -323,6 +373,9 @@ def read(project: Project) -> Draft:
                                      why="drop, narrow, test another way, go ahead")}
                 if h["doubt"]["lack"] and h["doubt"]["lack"] not in LACKS:
                     p.append(f"{where}.doubt.lack: novelty or feasibility, not {h['doubt']['lack']!r}")
+                decision = _decision(doubt.get("decision"), f"{where}.doubt.decision", p)
+                if decision:
+                    h["doubt"]["decision"] = decision
         d.hypotheses.append(h)
     if data.get("prep") not in (None, "", []):
         d.warnings.append("prep: no tasks are made from it any more; each hypothesis's scientist opens the work its "
@@ -345,6 +398,7 @@ def read(project: Project) -> Draft:
 def resolve(tx: Tx, d: Draft) -> dict[str, tuple[str, str] | None]:
     """Each entry's parent: ("draft", key), ("record", H-x) or None. What cannot be resolved goes to d.problems."""
     keys = {h["key"] for h in d.hypotheses}
+    gone = {h["key"] for h in d.hypotheses if dropped(h)}
     parents: dict[str, tuple[str, str] | None] = {}
     for h in d.hypotheses:
         ref, where = h.get("parent"), f"hypothesis {h['key']!r}.parent"
@@ -354,6 +408,9 @@ def resolve(tx: Tx, d: Draft) -> dict[str, tuple[str, str] | None]:
             d.problems.append(f"{where}: an entry is not its own parent")
         elif ref in keys:
             parents[h["key"]] = ("draft", ref)
+            if ref in gone and h["key"] not in gone:
+                d.problems.append(f"{where}: {ref!r} is dropped by the user's decision on its doubt and is not "
+                                  "recorded; drop this entry too, or hang it elsewhere")
         elif _ID.match(ref) or LABEL_RE.match(ref):
             try:
                 hid = labels.resolve(tx, ref).split("@")[0]
@@ -376,16 +433,45 @@ def resolve(tx: Tx, d: Draft) -> dict[str, tuple[str, str] | None]:
 
 
 def _ordered(d: Draft, parents: dict) -> list[dict]:
-    """Parents before their children, otherwise in the draft's order (labels count up the same way)."""
+    """The entries recorded (not those the user dropped), parents before their children, otherwise in the draft's
+    order (labels count up the same way)."""
     done: set[str] = set()
     out: list[dict] = []
-    while len(out) < len(d.hypotheses):
-        for h in d.hypotheses:
+    kept = [h for h in d.hypotheses if not dropped(h)]
+    while len(out) < len(kept):
+        for h in kept:
             p = parents.get(h["key"])
             if h["key"] not in done and (not p or p[0] == "record" or p[1] in done):
                 out.append(h)
                 done.add(h["key"])
     return out
+
+
+def tiers_for(project: Project) -> tuple[dict[str, str], str]:
+    """The tiers' ceilings the draft is checked against: the constraints draft's, else docs/constraints.md's."""
+    cons = constraints_draft(project)
+    if cons.is_file():
+        return tier_table(cons.read_bytes().decode("utf-8", errors="replace")), f"{DRAFT_DIR}/{CONSTRAINTS_FILE}"
+    return constraint_tiers(project), project.rel(project.constraints_path)
+
+
+def tier_warnings(project: Project, d: Draft) -> None:
+    """A tier the constraints give no ceiling for (2.4): a warning, recorded all the same."""
+    table, where = tiers_for(project)
+    for h in d.hypotheses:
+        if h.get("tier") in ("low", "mid", "high") and h["tier"] not in table and not dropped(h):
+            d.warnings.append(f"hypothesis {h['key']!r}.tier: {where} gives no ceiling for {h['tier']} (a line "
+                              f"'- {h['tier']}: <ceiling>' in its Resource ceiling section)")
+
+
+def entry_line(h: dict) -> str:
+    """One line per entry for the user (3): key, kind, title, tier, cost, parent; and the doubt's decision."""
+    doubt = h.get("doubt") or {}
+    decision = doubt.get("decision") or {}
+    return (f"{h['key']} · {h.get('kind') or '?'} · {h.get('title') or '?'} · tier {h.get('tier') or 'undecided'}"
+            f" · cost {h.get('cost') or '-'}" + (f" · parent {h['parent']}" if h.get("parent") else "")
+            + (f" · {doubt.get('lack')} doubt" + (f", decided: {decision.get('choice')}" if decision else
+                                                   ", undecided") if doubt else ""))
 
 
 def check(store: Store) -> dict:
@@ -397,6 +483,7 @@ def check(store: Store) -> dict:
     if d.parsed:
         with store.read() as tx:
             resolve(tx, d)
+        tier_warnings(store.project, d)
     cons = constraints_draft(store.project)
     if not cons.is_file() and not store.project.constraints_path.is_file():
         d.problems.append(f"no {DRAFT_DIR}/{CONSTRAINTS_FILE}, and the project has no docs/constraints.md yet: draft "
@@ -410,11 +497,14 @@ def check(store: Store) -> dict:
         raise RLError("INVALID", d.problem_text(rel) + ("\nwarnings:\n" + "\n".join(f"- {w}" for w in d.warnings)
                                                         if d.warnings else ""))
     doubts = sum(1 for h in d.hypotheses if h.get("doubt"))
+    gone = [h["key"] for h in d.hypotheses if dropped(h)]
     return {"draft": rel, "warnings": d.warnings,
-            "summary": f"{rel}: no problems. {len(d.hypotheses)} hypotheses ({doubts} with a doubt), "
-                       f"{len(d.questions)} questions for the user"
-                       + (f"; constraints draft {DRAFT_DIR}/{CONSTRAINTS_FILE}" if cons.is_file() else ""),
-            "next": ["hand back the summary rl tree prompt asks for"]}
+            "summary": f"{rel}: no problems. {len(d.hypotheses)} hypotheses ({doubts} with a doubt"
+                       + (f", {len(gone)} dropped by the user's decision: {', '.join(gone)}" if gone else "")
+                       + f"), {len(d.questions)} questions for the user"
+                       + (f"; constraints draft {DRAFT_DIR}/{CONSTRAINTS_FILE}" if cons.is_file() else "")
+                       + "\n" + "\n".join(f"  {entry_line(h)}" for h in d.hypotheses),
+            "next": ["go through it with the user as rl tree prompt says (rl view draws it)"]}
 
 
 # -- recording ------------------------------------------------------------------------------------------------
@@ -446,6 +536,7 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
     d = read(project)
     if d.problems:
         raise RLError("INVALID", d.problem_text(rel))
+    tier_warnings(project, d)
     digest = digest_bytes(d.data)
     sealed = documents.prepare(project, draft_path(project), "rationale")
     if sealed.digest != digest:
@@ -466,7 +557,8 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         text = "the tree was recorded without the user's approval (rl tree record --approval \"<their words>\")"
         fl.add("unapproved", text)
         hfl.add("unapproved", text)
-    made, doubted, competing = [], [], []
+    made, doubted, competing, undecided = [], [], [], []
+    gone = [h for h in d.hypotheses if dropped(h)]
     with store.write() as tx:
         before = tx.all("Document", path=sealed.source_path)
         if before:  # recorded already (by another rl tree record, or before a crash): its result stands
@@ -492,13 +584,21 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
             label = labels.for_hypothesis(tx, [pid] if pid else [], pid)
             hid = tx.next_id("Hypothesis")
             doubt = h.get("doubt")
-            # a competing explanation starts as a candidate, and so does one with a doubt until the user decides
-            active = h["kind"] == "main" and not doubt
+            # a competing explanation starts as a candidate, and so does one with a doubt until the user decides;
+            # a doubt the user decided in the draft is recorded settled, with their choice and words (2.5)
+            active = starts_active(h)
+            flag = None
+            if doubt:
+                decision = doubt.get("decision")
+                flag = {k: v for k, v in doubt.items() if k != "decision"} | {"by": actor.name}
+                if decision:
+                    flag |= {"settled": "keep", "settled_at": now, "decision": decision["choice"],
+                             "answer": decision["words"]}
             tx.create("Hypothesis", {"id": hid, "label": label, "title": h["title"], "statement": h["statement"],
                                      "scope": h.get("scope"), "source": h.get("source"), "purpose": h["purpose"],
                                      "evidence_status": "untested", "disposition": "active" if active else "candidate",
                                      "revision": 1, "cost": h.get("cost"), "kind": h["kind"], "origin": dec,
-                                     "flag": {**doubt, "by": actor.name} if doubt else None})
+                                     "tier": h.get("tier"), "flag": flag})
             if pid:
                 tx.link("derived_from", hid, pid, primary=True)
             tx.link("decides", dec, hid, revision=1)
@@ -506,10 +606,12 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
             tx.event("hypothesis.added", hid, f"{label}: {h['title']} (tree {dec})")
             ids[h["key"]] = hid
             made.append((label, hid, h))
-            if doubt:
+            if doubt and not decided(h):
                 doubted.append((hid, doubt["lack"]))
             if h["kind"] == "competing":
                 competing.append(hid)
+            if active and h.get("tier") in (None, "undecided"):
+                undecided.append(hid)
         rq = None
         if words:
             rq = tx.next_id("Ask")
@@ -525,6 +627,8 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
             _save(tx, rs)
         tx.event("decision", dec, f"route {', '.join(ids.values())}: {d.why}")
         tx.event("tree.recorded", dec, f"{len(made)} hypotheses"
+                                       + (f", left out by the user's decision: {', '.join(h['key'] for h in gone)}"
+                                          if gone else "")
                                        + (f", constraints {cons_ref}" if cons_ref else "")
                                        + (f", approved ({rq})" if rq else ", not approved"))
     warnings = list(d.warnings)
@@ -541,23 +645,33 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
     _cleanup(project, digest, warnings)
     lines = [f"recorded the tree: route decision {dec}" + (f", the user's approval {rq}" if rq else "")]
     for label, hid, h in made:
-        state = "active" if h["kind"] == "main" and not h.get("doubt") else "candidate"
+        state = "active" if starts_active(h) else "candidate"
+        doubt = h.get("doubt")
         lines.append(f"  {label} {hid} [{state}{', competing' if h['kind'] == 'competing' else ''}"
-                     f"{', ' + h['doubt']['lack'] + ' doubt' if h.get('doubt') else ''}] {h['title']}"
+                     + (f", {doubt['lack']} doubt" + (f" decided: {doubt['decision']['choice']}" if decided(h) else "")
+                        if doubt else "")
+                     + f"] {h['title']} · tier {h.get('tier') or 'undecided'}"
                      + (f" · {h['cost']}" if h.get("cost") else ""))
+    for h in gone:
+        lines.append(f"  not recorded: {h['key']} ({h.get('title')}), dropped by the user's decision on its doubt: "
+                     f"{h['doubt']['decision']['words'][:200]}")
     if cons_ref:
         lines.append(f"  constraints {cons_ref}, approved with the tree: written to docs/constraints.md")
     if d.questions:
         lines.append(f"  questions for the user, kept in the draft sealed with {dec}: " + " | ".join(d.questions))
     lines.append(f"{DRAFT_DIR}/ is deleted: what it held is in the records (the draft itself is {dec}'s document)")
     nxt = ["make a hypothesis task for each hypothesis to test now: rl task create --kind hypothesis --targets H-x "
-           "--priority N --envelope \"<from its cost>\" --reason \"<why now>\" (approving the tree approved testing "
-           "them: releasing their tasks needs no further approval)"]
+           "--priority N --reason \"<why now>\" (its envelope is its tier's ceiling in docs/constraints.md unless you "
+           "give --envelope; approving the tree approved testing them: releasing their tasks needs no further "
+           "approval). A child in a line of stages starts when its parent is supported"]
     nxt.append("usually release one hypothesis task (rl task release T-x): its scientist opens the work under it "
                "as it goes, cheapest test first, and dispatches it to researchers")
     if doubted:
         nxt.append(f"{', '.join(f'{h} ({lack})' for h, lack in doubted)} stay candidates until the user decides on "
-                   "the doubt: rl hypothesis keep|drop H-x with their answer")
+                   "the doubt: rl hypothesis keep|drop H-x --answer \"<their words>\"")
+    if undecided:
+        nxt.append(f"tier undecided: {', '.join(undecided)}; the user gives one before its test starts: rl hypothesis "
+                   "revise H-x --tier low|mid|high --reason \"<their words>\"")
     if competing:
         nxt.append(f"competing explanations {', '.join(competing)} are candidates: schedule them when the test of "
                    "the main hypothesis calls for them")
@@ -585,10 +699,12 @@ hypothesis expects is a hypothesis too (kind: competing): it can be tested side 
 Everything else that has to be done to test a hypothesis is work under it. The scientist who gets the hypothesis
 plans that work step by step and opens it as tasks when it is at hand; none of it goes into the tree:
 
-- A cheap first test (a pilot, a small run, a feasibility check): the scientist's first step, not a hypothesis.
+- A cheap first test (a pilot, a small run, a feasibility check): the scientist's first step, not a hypothesis,
+  unless the plan makes it a stage with its own gate (below).
 - Premises and engineering (locking the data, porting a baseline, wiring the method to new data, memory,
   accounting): tasks the scientist opens when the test needs them. Work several hypotheses need is done once, by
-  the first that needs it, and reused by the others.
+  the first that needs it, and reused by the others, unless the plan makes it a preparation stage of its own that
+  they share: then it is their root (below).
 - Settings that need a run to fix (budget levels, gate thresholds, other hyperparameters): calibration runs on a
   development set under the hypothesis; their results freeze the test.
 - Parts of the decision rule (beating each rival separately, a margin, a significance test): the decision rule
@@ -597,10 +713,11 @@ plans that work step by step and opens it as tasks when it is at hand; none of i
   verdict's interpretation. If one becomes the question after the verdict, it becomes a new hypothesis then.
 - Exploratory variants reported apart from the main decision (another gate, say): one more arm of the main
   experiment.
-- Going on to the next scale: a route decision after the verdict.
+- Going on to the next scale, when the plan sets no gate for it: the scientist's later step, or a route decision
+  after the verdict.
 - Validity checks (was the baseline weakened by the port; recompute it by the paper's protocol): runs under the
   hypothesis whose evidence bounds the verdict's scope.
-- "The implementation is correct" is not a hypothesis.
+- "The implementation is correct" is not a hypothesis, except as the root of shared preparation (below).
 
 The tree grows with the results: a new hypothesis comes when a verdict raises a new question. Do not turn the
 document's sections into hypotheses ahead of time; most sections of a plan are steps of one test. A plan usually
@@ -609,6 +726,43 @@ a plan claiming "method M beats baselines A and B under the shared conditions C"
 baselines, memory, budget levels, a gate and ablations, has one hypothesis, "M beats both A and B under C" with the
 plan's decision rule; the rest are tasks under it. Splitting it into sixteen hypotheses would hand each piece to a
 different scientist and leave nobody owning the test of the claim.
+
+## Stages with gates: a line of entries
+
+When the plan divides a direction into stages, each with its own go/no-go gate, and the stages answer different
+questions (whether the mechanism exists at all, whether it pays off, whether it carries over to scale), e.g.
+P0 CPU mechanism -> P1 one-GPU small model -> P2 several seeds -> P3 scale confirmation:
+- one entry per stage, each stage's parent the stage before it;
+- its statement is the stage's gate (what counts as passed, what as failed), its source the stage's section;
+- a stage starts only once the one before it is supported; when one is challenged, the line stops there, or
+  goes on narrowed as the plan says.
+What is inside a stage (data, baselines, tuning, ablations, calibration, validity checks) stays work under its
+entry. The unit of a line is a stage with a gate, not a section of the document. A plan that only says "small
+first, then large", with no gates, gives one entry: its scientist plans the steps.
+
+## Shared preparation: the root
+
+When several hypotheses share a preparation stage (a common framework, a data pipeline, ported baselines), it is
+their root: their entries (or the first stages of their lines) hang under it. Write it as kind: main, its
+statement the acceptance checklist, and what happens when it is challenged (the blocking items are recorded and
+the user decides on an alternative). Preparation that serves one hypothesis only stays work under that one.
+
+## No stages in the plan: the scientist goes step by step
+
+Do not split a direction into stages the plan does not have: one entry for it. Its scientist plans the test from
+cheap to costly (synthetic or CPU -> one-GPU small model -> several seeds -> larger scale) and adds a child of its
+own hypothesis for a next step that has its own gate, answers a different question and takes a higher tier; the
+cheaper steps are tasks.
+
+## Tiers: each entry's resource ceiling
+
+Give each entry a tier, low, mid or high, its ceiling in compute (node·h, GPU·h), apart from its `cost`, which
+is an estimate ("not measured" will do). The tiers' values are the project's: propose them in the constraints'
+Resource ceiling section from the compute at hand (say low up to 10, mid up to 100, high up to 1000 node·h) and
+the user changes them. Defaults: a preparation root mid; P0, synthetic or CPU low; P1 or one-GPU small model low
+or mid; P2 or several seeds on a mid-size model mid; P3 or scale confirmation high. A tier that cannot be set yet
+(often the high stages) is `undecided`: the user gives one before that test starts. The coordinator writes a
+hypothesis's tier into its task's envelope; going past it is flagged, never stopped.
 
 ## Each hypothesis
 
@@ -620,8 +774,9 @@ different scientist and leave nobody owning the test of the claim.
   tests it reads the document from there.
 - parent: empty for most; to hang it under a hypothesis, a recorded one (its id H-0003 or label H1.2) or another
   entry of this draft (its key).
-- cost: the expected compute use of its whole test, in the units of docs/constraints.md ("about 40 GPU·h"). The
-  coordinator compares it with the budget.
+- cost: the expected compute use of its whole test, in the units of docs/constraints.md ("about 40 GPU·h"); an
+  estimate, and "not measured" when there is no measured throughput to base it on: do not make up exact numbers.
+- tier: low, mid, high or undecided (above).
 - kind: main, or competing (an alternative explanation of the same result).
 
 ## Doubts
@@ -630,7 +785,11 @@ Check two things for each hypothesis. Novelty: has someone already answered it? 
 with the data, compute and time docs/constraints.md allows? When one falls short, do not drop or rewrite the
 hypothesis: give it a `doubt` with what is lacking, the basis, and the options (drop, narrow, test another way, go
 ahead); the user decides. A search hit is not a check: say a hypothesis was answered before only after reading
-the relevant part of the paper, and name the paper and where in it.
+the relevant part of the paper, and name the paper and where in it. When the user has decided (in your pane, "as
+you suggest" included), write their decision into the doubt: `decision: {choice: go ahead | narrow | test another
+way | drop, words: "<their words>"}`, and change the statement for narrow or another test. The entry is then
+recorded active (a main one); drop leaves it out of the records (children of a dropped entry go with it, or hang
+elsewhere). Without a decision it stays a candidate until the user decides.
 
 What the documents leave unclear, do not guess: put it in `questions`.
 """
@@ -655,7 +814,17 @@ hypotheses:
     purpose: whether M is worth adopting over A and B under C
     source: docs/plan.md § 2 Method          # <document path> § <section>
     parent:                      # empty; or H-0003 / H1.2 (recorded), or another entry's key
-    cost: about 40 GPU·h         # the whole test, in the units of docs/constraints.md
+    cost: about 40 GPU·h         # an estimate of the whole test, in the units of docs/constraints.md
+    tier: mid                    # low | mid | high | undecided; the ceilings are in the constraints
+  - key: main-scale              # the plan's next stage, behind its own gate: a child of the stage before
+    kind: main
+    title: M's gain holds at 8B
+    statement: ...
+    purpose: ...
+    source: docs/plan.md § 3 Scale-up
+    parent: main
+    cost: not measured
+    tier: undecided              # the user gives it before this stage starts
   - key: shortcut
     kind: competing
     title: The gain comes from longer context, not from M
@@ -663,10 +832,14 @@ hypotheses:
     purpose: ...
     source: docs/plan.md § 4 Risks
     cost: about 6 GPU·h
+    tier: low
     doubt:                       # only when novelty or feasibility falls short
       lack: novelty              # novelty | feasibility
       basis: <authors, year> (<arXiv id or DOI>), <section>: <what it already shows>
       options: drop | narrow to ... | test another way: ... | go ahead
+      decision:                  # only once the user has decided
+        choice: go ahead         # go ahead | narrow | test another way | drop
+        words: "doubts: as you suggest"
 questions:                       # what only the user can settle
   - ...
 ```
@@ -687,12 +860,17 @@ together with the tree. {start}Four sections:
 ## Data and compute: what may be used, and for what
 (the compute resources themselves are in smooth-research.yaml, compute)
 ## Resource ceiling
-(the total, in units such as GPU·h, MIG·h or node·h; the hypotheses' `cost` uses the same units)
+(the units: GPU·h, MIG·h or node·h, which the hypotheses' `cost` uses too; the project's total, or "no total
+budget yet"; which resources count toward the tiers and which are only recorded, e.g. a local GPU; and one line
+per tier, as rl reads them:)
+- low: up to 10 node·h
+- mid: up to 100 node·h
+- high: up to 1000 node·h
 ## Actions that need the user's decision first
 ```
 
 Take each from the documents. What they do not settle, write as "to be decided by the user" in its section and
-put the question in `questions` of the tree draft.
+put the question in `questions` of the tree draft. The tier values above are an example: propose the project's own.
 """
 
 TALK = """\
@@ -700,8 +878,10 @@ TALK = """\
 
 The user talks to you in your pane. When `rl tree check` reports no problems, run `rl view` (it draws both drafts
 in full on docs/research.html) and tell the user there, briefly and in plain words:
-- one line per hypothesis: key, kind, title, cost, and its parent if it has one;
-- the doubts, one line each: the hypothesis, novelty or feasibility, the options;
+- one line per hypothesis: key, kind, title, tier, cost, and its parent if it has one (`rl tree check` prints
+  them);
+- the doubts, one line each: the hypothesis, novelty or feasibility, the options, and the user's decision if
+  they gave one;
 - the constraints: one line per section, "to be decided" where it is open;
 - the questions only they can settle.
 Change the drafts as they say, as often as they like, and check again after each change. When they approve (one

@@ -11,6 +11,7 @@ from __future__ import annotations
 from . import documents, gitops, inbox, refs
 from .cards import card
 from .flags import line as flagline
+from .project import constraint_tiers
 from .research import brief, task_design, task_experiment, tree_lines
 from .reviews import REVIEWS_PER_ROUND, blocking, open_findings, round_ended, target_text, task_rounds
 from .roles import Actor, parse, task_of
@@ -237,8 +238,12 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
     hyps = [tx.require(e["id"]) for e in tx.out(t["id"], "targets") if e["label"] == "Hypothesis"]
     cardl = _task_card(store, tx, t)
     for h in hyps:
+        tier = h.get("tier") or "undecided"
+        ceiling = constraint_tiers(store.project).get(tier)
         cardl += [f"{h['id']} {h.get('label')}: {h['statement']}", f"  scope: {h.get('scope') or '-'} · purpose: "
-                  f"{h.get('purpose') or '-'}" + (" · composite" if h.get("composite") else "")]
+                  f"{h.get('purpose') or '-'}" + (" · composite" if h.get("composite") else ""),
+                  f"  tier: {tier}" + (f" ({ceiling}, docs/constraints.md)" if ceiling else "")
+                  + f" · cost estimate: {h.get('cost') or '-'}"]
         cardl += source_lines(store, h)
         cardl += [f"  flag: {flagline(f)}" for f in h.get("flags") or []]
     cons = store.project.constraints_path

@@ -1,6 +1,6 @@
 # Smooth Research 配置说明
 
-配置分四处：项目配置文件 `smooth-research.yaml`、约束文档 `docs/constraints.md`、几个环境变量、命令行选项。程序读取的只有 `smooth-research.yaml`。约束文档写给人和 agent 看，CLI 不解析它。
+配置分四处：项目配置文件 `smooth-research.yaml`、约束文档 `docs/constraints.md`、几个环境变量、命令行选项。程序读取的主要是 `smooth-research.yaml`。约束文档写给人和 agent 看，CLI 只读其中“资源上限”一节的档位行（第 2 节）。
 
 插件只做引导和记录，不卡住 agent。这里的配置没有一项是名额、并发上限、超时或预算的强制执行：会话开几个、任务同时跑几个，由协调者放行多少任务决定；时间和用量只用来显示和提醒。
 
@@ -86,13 +86,21 @@ compute:
 
 ### 假设树
 
-假设只写研究判断；为检验一个假设做的准备、工程、校准和复核，都是它的假设任务下面的任务。建树不是任务，也不占角色：
+假设只写研究判断；为检验一个假设做的准备、工程、校准和复核，都是它的假设任务下面的任务。树的形状按计划来（设计 2026-11-29 tree stages）：
+
+- 计划给一个方向分了阶段、阶段之间有进阶门槛、各阶段回答不同的问题时，每个阶段一个节点，后一阶段挂在前一阶段下面，连成一条线；后一阶段在前一阶段被支持后才开始。
+- 多个假设共用的准备阶段（公共框架、数据管线、基线移植）作这些线的根，写成 `kind: main`，命题写验收清单和受挑战时的处理。
+- 计划没有分阶段时只建一个节点；科学家执行时从低成本到高成本推进，下一步有自己的门槛、回答不同的问题、资源跨到更高一档时，用 `rl hypothesis add --parent H-x --tier .. --reason ..` 把它加成子节点（候选，协调者排期）。
+- 每个节点一个档位 `tier`：`low`、`mid`、`high` 或 `undecided`。档位是上限，`cost` 只是估算（可以写“未实测”）。档位的值写在约束文档的资源上限一节（第 2 节）。协调者建假设任务时不给 `--envelope`，envelope 就取该假设档位的上限；超出只按 `limits.envelope_lines` 打标记。档位未定的假设可以开始检验时（根节点，或前一阶段已被支持），协调者的待办有一项 `tier-undecided`：问用户，再 `rl hypothesis revise H-x --tier .. --reason "<用户原话>"`。没有档位的旧记录按未定处理。
+- 草稿里的 doubt 可以带用户的决定 `decision: {choice: go ahead | narrow | test another way | drop, words: "<原话>"}`：继续、收窄或换一种检验的，记录时直接是 active（竞争解释仍是候选），决定和原话记在假设的 `flag` 里；放弃的不记这一项（它的子节点要一起放弃或改挂别处，否则 `rl tree check` 报错）；没有决定的照旧停在候选，之后 `rl hypothesis keep|drop H-x --answer "<原话>"`。
+
+建树不是任务，也不占角色：
 
 1. 还没有假设时，协调者的待办有一项 `build-tree`：运行 `rl tree open [--from <文档>...] [--note "<用户的话>"]`，在新的 herdr 标签页里打开建树者（`tree-builder`，`models.tree` 的模型），并把它的标签页切到前面。用户在 `rl start --plan plan.md --prompt "<要求>"` 里写的要求，已经记在建树请求里（记录在 Meta 的 `tree_requests`），建树者原话照读。不在 herdr 里时照样记下，`rl session open tree-builder --print` 打印手动启动的命令。
-2. 建树者运行 `rl tree prompt`（要读的文档依次取 `--from`、请求里的文档、`docs/plan.md`，带着用户的原话），写 `research/tree-draft/tree.yaml` 和 `constraints.md`，用 `rl tree check` 检查格式（只报告，不记录）。已经有草稿时，它的待办改为 `tree-draft`：和用户过草稿。
+2. 建树者运行 `rl tree prompt`（要读的文档依次取 `--from`、请求里的文档、`docs/plan.md`，带着用户的原话），写 `research/tree-draft/tree.yaml` 和 `constraints.md`，用 `rl tree check` 检查格式（只报告，不记录；每个节点一行：key、kind、标题、档位、cost、parent；档位在约束草稿里没有上限时给警告）。已经有草稿时，它的待办改为 `tree-draft`：和用户过草稿。
 3. 建树者运行 `rl view`，研究页把草稿画出来（标明是草稿），用户在页面上看全文，在建树者的窗格里直接和它对话；要改就告诉它，草稿改多少次都行。用户在建树者窗格里刚说过话时，命令和观察者不往里打字（和协调者一样，见 `agents.user_quiet_minutes`）。
 4. 用户批准后，建树者运行 `rl tree record --approval "<用户原话>"`，一次记下：假设、存疑标记（`rl hypothesis keep|drop` 由用户决定）、一条路线决定和用户的批准，然后删掉草稿，并通知协调者（待办 `tree-recorded`：去排期，用户谈完后 `rl session close tree-builder`）。它不建任务：假设下面的工作由它的科学家在动手的时候开（旧草稿里的 `prep` 随草稿封存，只作说明）。不带 `--approval` 照样记下，标记 `unapproved`。
-5. 批准建树就是批准检验这些假设，放行它们的假设任务不再另要批准。以后由裁决引出的新假设，协调者直接排期、放行；只有预计会超出 `docs/constraints.md` 里一开始的预算时，才先问用户（`rl request --kind approval --task T-x ..`，答复用 `rl request answer RQ-x --by user --approve|--change --text "<原话>"`）。
+5. 批准建树就是批准检验这些假设，放行它们的假设任务不再另要批准。以后科学家加的新假设（裁决引出的问题，或带门槛、档位更高的下一阶段），协调者直接排期、放行；只有累计用量加上已分配的档位会超出 `docs/constraints.md` 里的项目总预算时，才先问用户；没有总预算时，新节点的档位按未定处理，开始前由用户给定（`rl request --kind approval --task T-x ..`，答复用 `rl request answer RQ-x --by user --approve|--change --text "<原话>"`）。
 
 ### 会话
 
@@ -280,10 +288,20 @@ compute:
 
 - 研究目标和结论范围；
 - 允许的数据，以及哪些计算资源可以用于什么（资源本身写在 `smooth-research.yaml` 的 `compute`）；
-- 资源上限（总量，用 GPU·h、MIG·h、node·h 这样的单位）；
+- 资源上限：单位（GPU·h、MIG·h、node·h），项目总预算（或“暂不设总预算”），哪些资源计入档位、哪些只记账（例如本机 GPU），以及每档一行的档位上限，例如：
+
+  ```markdown
+  ## Resource ceiling
+  No total budget yet. Miyabi node·h count; the local L4 is only recorded.
+  - low: up to 10 node·h
+  - mid: up to 100 node·h
+  - high: to be decided by the user
+  ```
+
+  `rl` 只读这一节里以 `low`、`mid`、`high`（或 低、中、高）开头的行（列表或表格行都行），用来检查草稿的档位，并作为假设任务默认的 envelope。数值由项目自己定，插件里不写死；写不出数值的档（如上面的 high）就不会被当成上限，用到时要给 `--envelope`；
 - 需要用户先决定的动作。
 
-它写的是只有用户能改的东西。计划里没写的，草稿里写“待用户定”，并列进要问用户的事；所有角色都遵守它；它不允许的事作为决定请求交给用户。CLI 不解析、不执行它：资源预算、可用的队列和各资源的使用范围只写在这里。协调者的 pack 附上它的前 25 行。由裁决引出的新假设，预计用量（假设的 `cost`）加上已用量（`rl status` 的 compute used 一节，按阶段列出；研究页上也有各假设任务的花费）会超出这里的资源上限时，协调者先问用户再放行；超没超出由协调者判断。
+它写的是只有用户能改的东西。计划里没写的，草稿里写“待用户定”，并列进要问用户的事；所有角色都遵守它；它不允许的事作为决定请求交给用户。CLI 除档位行以外不解析它，也不执行它：资源预算、可用的队列和各资源的使用范围只写在这里。协调者的 pack 附上它的前 25 行。科学家新加的假设，它的档位加上已用量（`rl status` 的 compute used 一节，按阶段列出；研究页上也有各假设任务的花费）和其他已分配的档位会超出这里的项目总预算时，协调者先问用户再放行；超没超出由协调者判断。
 
 ## 3. 环境变量
 

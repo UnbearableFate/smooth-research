@@ -284,7 +284,9 @@ id>" --quantity 0.17 --unit node_hours --resource-type compute --hardware "<node
 ATT-0001-1`. A shared job: one accounting ref, several `--attempts`, counted once; never split it into invented
 per-run numbers. Different units are never added, and unreported usage is not zero. When the recorded use of a
 hypothesis task crosses a line of its envelope (`limits.envelope_lines`), its holder is told; at the last line the
-coordinator too. Nothing is stopped for it.
+coordinator too. Nothing is stopped for it. A hypothesis task's envelope is, unless given, its hypothesis's tier
+ceiling (low, mid, high), read from the lines `- low: up to 10 node·h` of the Resource ceiling section of
+docs/constraints.md; the tier is a ceiling, the hypothesis's `cost` an estimate.
 
 ## After a plugin update
 

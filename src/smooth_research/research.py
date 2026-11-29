@@ -22,7 +22,7 @@ from .flags import Flags
 from .project import (CONFIG_NAME, MODEL_LISTS, RESEARCH_DIRS, Project, load_config, model_entries,
                       write_default_config)
 from .roles import Actor, need
-from .schema import LINKABLE, RELATIONS
+from .schema import ENUMS, LINKABLE, RELATIONS
 from .store import Store, Tx, _sort_key, label_of
 from .upgrade import environment
 from .util import RLError, digest_file, now_utc
@@ -161,15 +161,19 @@ def _task_of(tx: Tx, actor: Actor) -> dict | None:
 
 def add_hypothesis(store: Store, actor: Actor, title: str, statement: str, purpose: str, scope: str | None = None,
                    source: str | None = None, parent: str | None = None, assumes: list[str] = (),
-                   cost: str | None = None, candidate: bool = False, motivated_by: list[str] = ()) -> dict:
+                   cost: str | None = None, candidate: bool = False, motivated_by: list[str] = (),
+                   tier: str | None = None, reason: str | None = None) -> dict:
     """One hypothesis: the coordinator adds one (the initial tree comes through rl tree record, 7.2), or a scientist
-    proposes one a verdict raised (a candidate the coordinator schedules, 7.3). No task is needed. The primary
-    parent edge places it in the tree; ASSUMES edges name its premises (4.7). Composite hypotheses are no longer
-    made (the field stays for older records)."""
+    proposes one: a question a verdict raised (7.3), or the next step of its test that has its own gate, answers
+    another question and takes a higher tier (a child of its hypothesis; tree stages design 2.3). Either is a
+    candidate the coordinator schedules. No task is needed. The primary parent edge places it in the tree; ASSUMES
+    edges name its premises (4.7). The reason goes into the event. Composite hypotheses are no longer made (the
+    field stays for older records)."""
     fl = _flags(actor, "coordinator", "scientist", what="adding a hypothesis")
     if not (purpose or "").strip():
         raise RLError("INVALID", "a hypothesis needs --purpose: one sentence on what testing it answers (the "
                                  "research page shows it)")
+    _tier(tier)
     with store.write() as tx:
         task = _task_of(tx, actor)
         if parent:
@@ -185,7 +189,7 @@ def add_hypothesis(store: Store, actor: Actor, title: str, statement: str, purpo
         tx.create("Hypothesis", {"id": hid, "label": label, "title": title, "statement": statement, "scope": scope,
                                  "source": source, "purpose": purpose.strip(), "evidence_status": "untested",
                                  "disposition": "active" if active else "candidate", "revision": 1, "cost": cost,
-                                 "origin": task["id"] if task else None})
+                                 "tier": tier, "origin": task["id"] if task else None})
         if parent:
             tx.link("derived_from", hid, parent, primary=True)
         for premise in assumes:
@@ -193,20 +197,29 @@ def add_hypothesis(store: Store, actor: Actor, title: str, statement: str, purpo
         for m in motivated_by:
             tx.link("motivated_by", hid, m)
         fl.write(tx, hid)
-        tx.event("hypothesis.added", hid, f"{label}: {title}")
-    return _result(hid, f"{label} ({hid}) {'active' if active else 'candidate'}: {title}", fl, label=label)
+        tx.event("hypothesis.added", hid, f"{label}: {title}" + (f" (tier {tier})" if tier else "")
+                 + (f"; why: {reason.strip()}" if (reason or "").strip() else ""))
+    return _result(hid, f"{label} ({hid}) {'active' if active else 'candidate'}: {title}"
+                   + f" · tier {tier or 'undecided'}", fl, label=label)
+
+
+def _tier(tier: str | None) -> None:
+    if tier is not None and tier not in ENUMS["tier"]:
+        raise RLError("INVALID", f"--tier is one of {', '.join(ENUMS['tier'])}, not {tier!r} (the ceilings are in "
+                                 "docs/constraints.md, Resource ceiling)")
 
 
 def revise_hypothesis(store: Store, actor: Actor, hid: str, reason: str, statement: str | None = None,
                       scope: str | None = None, title: str | None = None, purpose: str | None = None,
-                      source: str | None = None, cost: str | None = None) -> dict:
-    """A hypothesis not yet decided changes its statement or scope as a new revision; title, purpose, source and cost
-    change in place. A decided one keeps its statement: what was judged stays recorded (5.1)."""
+                      source: str | None = None, cost: str | None = None, tier: str | None = None) -> dict:
+    """A hypothesis not yet decided changes its statement or scope as a new revision; title, purpose, source, cost
+    and tier change in place. A decided one keeps its statement: what was judged stays recorded (5.1)."""
     fl = _flags(actor, "scientist", "coordinator", what="revising a hypothesis")
+    _tier(tier)
     with store.write() as tx:
         h = tx.require(hid, "Hypothesis")
-        changes = {k: v for k, v in (("title", title), ("purpose", purpose), ("source", source), ("cost", cost))
-                   if v is not None}
+        changes = {k: v for k, v in (("title", title), ("purpose", purpose), ("source", source), ("cost", cost),
+                                     ("tier", tier)) if v is not None}
         scientific = {k: v for k, v in (("statement", statement), ("scope", scope)) if v is not None and v != h.get(k)}
         if scientific:
             if h["evidence_status"] != "untested":
@@ -237,8 +250,9 @@ def flag_hypothesis(store: Store, actor: Actor, hid: str, lack: str, basis: str,
     return _result(hid, f"{hid} flagged ({lack}); it stays a candidate until the user decides", fl)
 
 
-def settle_flag(store: Store, actor: Actor, hid: str, outcome: str) -> dict:
-    """The coordinator records the user's decision on a flagged hypothesis (keep it active, or leave it out)."""
+def settle_flag(store: Store, actor: Actor, hid: str, outcome: str, answer: str | None = None) -> dict:
+    """The coordinator records the user's decision on a flagged hypothesis (keep it active, or leave it out), with
+    their words when given (tree stages design 5: a decision given in the conversation is quoted)."""
     fl = _flags(actor, "coordinator", what="settling a flagged hypothesis")
     if outcome not in ("keep", "drop"):
         raise RLError("INVALID", "the outcome is keep or drop; narrowing or another test is a revision of the "
@@ -247,10 +261,12 @@ def settle_flag(store: Store, actor: Actor, hid: str, outcome: str) -> dict:
         h = tx.require(hid, "Hypothesis")
         if not h.get("flag"):
             raise RLError("INVALID", f"{hid} has no novelty or feasibility doubt to settle")
-        tx.update(hid, {"flag": {**h["flag"], "settled": outcome, "settled_at": now_utc()},
+        words = (answer or "").strip()
+        tx.update(hid, {"flag": {**h["flag"], "settled": outcome, "settled_at": now_utc(),
+                                 **({"answer": words} if words else {})},
                         "disposition": "active" if outcome == "keep" else "retired"})
         fl.write(tx, hid)
-        tx.event("hypothesis.flag_settled", hid, outcome)
+        tx.event("hypothesis.flag_settled", hid, outcome + (f": {words[:300]}" if words else ""))
     return _result(hid, f"{hid}: doubt settled ({outcome})", fl)
 
 
@@ -700,7 +716,8 @@ def tree_lines(tx: Tx, mark: dict[str, str] | None = None) -> list[str]:
             h = hyps[hid]
             status = h["evidence_status"] if h["evidence_status"] != "untested" else h["disposition"]
             m = (mark or {}).get(hid)
-            out.append(f"{'  ' * depth}{h['label']} {hid} [{status}] {h['title']}" + (f"  <- {m}" if m else ""))
+            out.append(f"{'  ' * depth}{h['label']} {hid} [{status}] {h['title']}"
+                       + (f" · tier {h['tier']}" if h.get("tier") else "") + (f"  <- {m}" if m else ""))
             walk(hid, depth + 1)
     walk(None, 0)
     return out

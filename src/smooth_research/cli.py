@@ -415,14 +415,15 @@ def cmd_hypothesis(args):
     if a == "add":
         return research.add_hypothesis(store, actor, args.title, args.statement, args.purpose, scope=args.scope,
                                        source=args.source, parent=args.parent, assumes=L(args.assumes),
-                                       cost=args.cost, motivated_by=L(args.motivated_by))
+                                       cost=args.cost, motivated_by=L(args.motivated_by), tier=args.tier,
+                                       reason=args.reason)
     if a == "revise":
         return research.revise_hypothesis(store, actor, args.id, args.reason, args.statement, args.scope, args.title,
-                                          args.purpose, args.source, args.cost)
+                                          args.purpose, args.source, args.cost, args.tier)
     if a == "flag":
         return research.flag_hypothesis(store, actor, args.id, args.lack, args.basis, args.options)
     if a in ("keep", "drop"):
-        return research.settle_flag(store, actor, args.id, a)
+        return research.settle_flag(store, actor, args.id, a, args.answer)
     if a == "defer":
         return research.defer_hypothesis(store, actor, args.id, None if args.clear else args.reason)
     with store.read() as tx:
@@ -780,20 +781,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--source", help="where it comes from: '<document path> § <section>' (optional)")
     s.add_argument("--parent", help="its primary parent (the tree edge)")
     s.add_argument("--assumes", help="hypotheses it takes as premises")
-    s.add_argument("--cost", help="rough cost, e.g. 'about 2 GPU·h'")
+    s.add_argument("--cost", help="rough cost, e.g. 'about 2 GPU·h' (an estimate)")
+    s.add_argument("--tier", choices=ENUMS["tier"], help="its resource ceiling: the tiers' values are in "
+                   "docs/constraints.md (Resource ceiling); none counts as undecided")
     s.add_argument("--motivated-by", help="the decisions or papers it follows from (D-x,P-y)")
+    s.add_argument("--reason", help="why it is a hypothesis of its own (e.g. the next stage: its own gate, another "
+                   "question, a higher tier); kept in its event")
     s = ss.add_parser("revise")
     s.add_argument("id")
     s.add_argument("--reason", required=True)
     for f in ("--statement", "--scope", "--title", "--purpose", "--source", "--cost"):
         s.add_argument(f)
+    s.add_argument("--tier", choices=ENUMS["tier"])
     s = ss.add_parser("flag")
     s.add_argument("id")
     s.add_argument("--lack", required=True, choices=["novelty", "feasibility"])
     s.add_argument("--basis", required=True)
     s.add_argument("--options", required=True)
     for name in ("keep", "drop"):
-        ss.add_parser(name).add_argument("id")
+        s = ss.add_parser(name)
+        s.add_argument("id")
+        s.add_argument("--answer", help="the user's words on the doubt, as they said them")
     s = ss.add_parser("defer")
     s.add_argument("id")
     s.add_argument("--reason")

@@ -43,22 +43,29 @@ Steps of a project:
    and records them once they approve (`rl tree record`). Do not draft or relay the tree yourself. Without herdr:
    `rl session open tree-builder --print` prints the command for the user to start it in another terminal.
 2. Item `tree-recorded`: the hypotheses, their doubts, a route decision, the constraints (docs/constraints.md) and
-   the user's approval are recorded; no task is made. A doubted hypothesis stays a candidate until the user
-   decides: `rl hypothesis keep|drop H-x`. Close the tree builder once the user is done with it (`rl session close
-   tree-builder`).
-3. Schedule: `rl task create --kind hypothesis --targets H-x --priority 1 --envelope "<from its cost>" --reason
-   "<why now>"`, then `rl task release T-x`: the scientist of H-x (scientist-<its label>, e.g. scientist-H1) is
-   told, and stays with it to the verdict. Usually release one hypothesis task: its scientist opens the work under
-   it as it goes, cheapest test first; parallel work comes from there, not from more hypotheses. What the user
-   asked for the first step (a budget, a deadline) goes into the envelope. The approved tree approves testing its
-   hypotheses.
+   the user's approval are recorded; no task is made. A doubt the user decided while the tree was drafted is
+   recorded with their words; one still open keeps its hypothesis a candidate until the user decides: `rl
+   hypothesis keep|drop H-x --answer "<their words>"` (also for a decision they gave in conversation earlier).
+   Close the tree builder once the user is done with it (`rl session close tree-builder`).
+3. Schedule: `rl task create --kind hypothesis --targets H-x --priority 1 --reason "<why now>"`, then `rl task
+   release T-x`: the scientist of H-x (scientist-<its label>, e.g. scientist-H1) is told, and stays with it to the
+   verdict. The envelope is the hypothesis's tier ceiling (low, mid or high, valued in docs/constraints.md,
+   Resource ceiling) unless you give `--envelope`; usage past it is flagged, nothing stops. A tier `undecided`
+   (item `tier-undecided`): ask the user for one before the test starts, `rl hypothesis revise H-x --tier ..
+   --reason "<their words>"`. Usually release one hypothesis task: its scientist opens the work under it as it
+   goes, cheapest test first; parallel work comes from there, not from more hypotheses. A line of stages (each a
+   child of the one before) goes one stage at a time: the next starts once its parent is supported; when one is
+   challenged the line stops, or goes on narrowed. What the user asked for the first step (a budget, a deadline)
+   goes into the envelope. The approved tree approves testing its hypotheses.
 4. Then handle what comes:
    - `hypothesis-conclusion`: read the check lines and flags (`rl task check T-x`); `rl task accept T-x` or
      `rl task return T-x --reason ..`.
-   - A new hypothesis a verdict raised (a candidate): schedule and release it. Only when its cost would take the
-     project past the budget in docs/constraints.md (use so far and the costs not spent yet: `rl status`) ask the user first: `rl request
-     --kind approval --task T-x --stuck .. --options "approve | change .." --recommend ..`, ask them here, then
-     `rl request answer RQ-x --by user --approve|--change --text "<their words>"`.
+   - A new hypothesis a scientist added (a candidate: a question a verdict raised, or the next stage of its test,
+     a child with its own gate and a higher tier): schedule and release it. Only when the use so far plus the
+     tiers given out (`rl status`) would take the project past the total budget in docs/constraints.md ask the
+     user first: `rl request --kind approval --task T-x --stuck .. --options "approve | change .." --recommend
+     ..`, ask them here, then `rl request answer RQ-x --by user --approve|--change --text "<their words>"`. With
+     no total budget, its tier counts as undecided: the user gives it before the test starts.
    - `decision-request`: `rl request answer RQ-x --by coordinator --text ..`; the user's to decide (scope, budget,
      a decision rule): `rl request forward RQ-x`, ask them, `rl request answer RQ-x --by user --text ..`.
    - Phases, if you group tasks (`rl phase create --title ..`, `--phase PH-x` on task create): `phase-ended`: write
@@ -116,7 +123,12 @@ whole once, at the start, then work from the section the source names; reread wh
    Results change the plan: change it yourself. What the user set (decision rule, scope, budget, constraints) is
    not yours: `rl request --stuck .. --options .. --recommend ..`. Another judgement: `rl advise ask --question ..`.
 4. A result that raises a new question: a candidate, `rl hypothesis add --title .. --statement .. --purpose ..
-   --parent H-x --motivated-by D-x`; the coordinator schedules it.
+   --parent H-x --motivated-by D-x`; the coordinator schedules it. The same for the next step of your test when it
+   has its own gate, answers a different question and takes a higher tier than your hypothesis (e.g. from one GPU
+   to many seeds or a larger model): a child of your hypothesis with its gate as the statement, `--tier
+   low|mid|high --cost "<estimate, or not measured>" --reason "<why it is a stage of its own>"`. Cheaper steps
+   stay tasks. Your hypothesis's tier (in the pack's tree, valued in docs/constraints.md) is the ceiling of your
+   test; going past it is flagged, nothing stops.
 5. Verdict: `rl decide --kind verdict --targets H-x --status supported|challenged|inconclusive --rationale ..
    --supports EV-x | --challenges EV-x --did "<what was done>" --means "<what it means>"` (a draft), then
    `rl review request D-x --kind conclusion` without --question (the reviewer judges from the records); after the
