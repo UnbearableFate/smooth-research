@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from . import gitops
 from .project import limit
 from .reviews import ENDED, ended, open_findings, pass_key, target_text
+from .research import parent_of
 from .roles import scientist_of, session_name, task_of
 from .schema import TASK_DONE
 from .store import Tx
@@ -590,7 +591,7 @@ class Rules:
                     or (h.get("tier") or "undecided") != "undecided" \
                     or any(t["state"] != "cancelled" for t in self.hyp_tasks(h["id"])):
                 continue
-            parent = next((e["id"] for e in self.tx.out(h["id"], "derived_from") if e.get("primary")), None)
+            parent = parent_of(self.tx, h["id"])
             if parent and self.tx.require(parent)["evidence_status"] != "supported":
                 continue  # a later stage: it starts once the one before it is supported
             self.add(type="tier-undecided", to="coordinator", subject=h["id"],
@@ -765,7 +766,9 @@ class Rules:
                          cmd="rl tree prompt", note=f"the user's request, {said}" if said else None)
             return
         hypotheses = self.tx.all("Hypothesis")
-        if state == "asked" or not hypotheses:
+        recorded = state == "recorded" or any(d["kind"] == "route" for d in self.decisions)
+        if state == "asked" or (not hypotheses and not recorded):  # a tree whose every entry the user dropped is
+            # recorded all the same (its route decision): no build-tree then
             note = (f"the user asked (rl start --prompt): {said}" if state == "asked" and said else
                     "a draft is waiting in research/tree-draft/: the tree builder goes through it with the user"
                     if draft else "it drafts the tree from docs/plan.md; the user talks to it in its tab")

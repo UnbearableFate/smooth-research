@@ -17,7 +17,6 @@ ended (result "close").
 
 from __future__ import annotations
 
-import re
 import shlex
 import subprocess
 from datetime import datetime, timezone
@@ -85,12 +84,12 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
                          else ("coordinator", "scientist")), what=f"making a {kind} task")
     coordinators = kind in ("hypothesis", "phase") or (kind == "prep" and actor.role == "coordinator")
     tier_note = ""
-    if kind == "hypothesis" and targets and not envelope:
-        envelope, tier_note = tier_envelope(store, targets[0])
-    if kind == "hypothesis" and (not targets or priority is None or not envelope or not reason):
-        raise RLError("INVALID", "a hypothesis task card has four items: --targets H-x, --priority N, --envelope "
-                                 "\"about 4 MIG·h\" (by default its hypothesis's tier ceiling in docs/constraints.md)"
-                                 ", --reason \"<why here>\"" + (f"; {tier_note}" if tier_note else ""))
+    card = ("a hypothesis task card has four items: --targets H-x, --priority N, --envelope \"about 4 MIG·h\" (by "
+            "default the tier ceiling in docs/constraints.md of its one hypothesis), --reason \"<why here>\"")
+    if kind == "hypothesis" and (not targets or priority is None or not reason
+                                 or (not envelope and len(targets) != 1)):
+        raise RLError("INVALID", card + ("; with several targets give --envelope for them together"
+                                         if targets and len(targets) > 1 and not envelope else ""))
     if kind == "phase" and not phase:
         raise RLError("INVALID", "a phase conclusion task names its phase (--phase PH-x)")
     if kind == "execute" and not experiment:
@@ -113,6 +112,10 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
             if not named:
                 raise RLError("INVALID", "--title is needed (a hypothesis task takes its hypothesis's title)")
             title = ("Test " if kind == "hypothesis" else "") + "; ".join(named)
+        if kind == "hypothesis" and not envelope:  # read in this transaction: a tier revised meanwhile counts
+            envelope, tier_note = tier_envelope(tx, store.project, targets[0])
+            if not envelope:
+                raise RLError("INVALID", f"{card}; {tier_note}")
         tid = tx.next_id("Task")
         deps = [tx.require(d, "Task") for d in depends_on]
         waiting = [d["id"] for d in deps if d["state"] not in ("accepted", "cancelled")]
@@ -151,24 +154,20 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
                    + (f"; envelope {envelope} ({tier_note})" if tier_note and kind == "hypothesis" else ""), fl)
 
 
-def tier_envelope(store: Store, target: str) -> tuple[str | None, str]:
+def tier_envelope(tx: Tx, project, target: str) -> tuple[str | None, str]:
     """A hypothesis task's envelope by default: its hypothesis's tier ceiling in docs/constraints.md (tree stages
-    design 2.4). (None, why) when the tier is undecided or has no ceiling there."""
+    design 2.4), kept on the task as it is now. (None, why) when the tier is undecided or has no ceiling there."""
     from .project import constraint_tiers
-    with store.read() as tx:
-        try:
-            h = tx.require(target, "Hypothesis")
-        except RLError:
-            return None, ""
+    h = tx.require(target, "Hypothesis")
     tier = h.get("tier") or "undecided"
     if tier == "undecided":
         return None, (f"{h['label']}'s tier is undecided: the user gives one before its test starts (rl hypothesis "
                       f"revise {h['id']} --tier low|mid|high --reason \"<their words>\"), or give --envelope")
-    ceiling = constraint_tiers(store.project).get(tier)
+    ceiling = constraint_tiers(project).get(tier)
     if not ceiling:
         return None, (f"docs/constraints.md gives no ceiling for {h['label']}'s tier {tier} (a line '- {tier}: "
-                      "<ceiling>' in its Resource ceiling section): give --envelope")
-    return re.sub(r"(?<=\d),(?=\d{3})", "", ceiling), f"tier {tier} of {h['label']}, from docs/constraints.md"
+                      "<quantity> <unit>' in its Resource ceiling section): give --envelope")
+    return ceiling, f"tier {tier} of {h['label']}, from docs/constraints.md"
 
 
 def waits_on(tx: Tx, tid: str) -> list[str]:
@@ -271,6 +270,13 @@ def release(store: Store, actor: Actor, tid: str) -> dict:
         why = approval_problem(tx, tid)
         if why:
             fl.add("unapproved", f"released although {why}")
+        for e in tx.out(tid, "targets") if task["kind"] == "hypothesis" else ():
+            # a stage starts once the one before it is supported (tree stages design 2.1): recorded, not refused
+            parent = next((p["id"] for p in tx.out(e["id"], "derived_from") if p.get("primary")), None)
+            status = tx.require(parent)["evidence_status"] if parent else "supported"
+            if status != "supported":
+                fl.add("parent-not-supported", f"released while {e['id']}'s parent {parent} is {status}, not "
+                                               "supported")
         waiting = waits_on(tx, tid)
         who = claimant(task)
         changes = {"state": "open", "released_at": now_utc(), "revision": task["revision"] + 1}

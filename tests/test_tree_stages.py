@@ -8,6 +8,7 @@ import flow
 
 from smooth_research import tree
 from smooth_research.project import tier_table
+from smooth_research.usage_view import envelope
 from smooth_research.store import Store
 
 C = "coordinator"
@@ -115,9 +116,12 @@ def test_the_prompt_gives_the_stage_root_and_tier_rules():
 
 
 def test_tier_table_reads_the_resource_ceiling_section_only():
-    assert tier_table(CONSTRAINTS) == {"low": "up to 0.2 cpu·h", "mid": "up to 1,000 cpu·h"}
-    assert tier_table("## Resource ceiling\n| 低 | 5 GPU·h |\n| **high** | 50 GPU·h |\n") == {
+    assert tier_table(CONSTRAINTS) == {"low": "0.2 cpu·h", "mid": "1000 cpu·h"}
+    assert tier_table("## Resource ceiling\n| 低 | 5 GPU·h |\n| **high** | 50 | GPU·h |\n") == {
         "low": "5 GPU·h", "high": "50 GPU·h"}
+    # prose with a number names no ceiling; one an envelope can read does (review of e06ee47, 2)
+    assert tier_table("## Resource ceiling\n- mid: TBD after P2\n- high: 2 seeds, then decide\n") == {}
+    assert envelope(tier_table("## Resource ceiling\n| mid | 100 | node·h |\n")["mid"]) == {"node_hours": 100.0}
     assert tier_table("# Constraints\n- low: 1 h\n") == {}
     assert tier_table("## Resource ceiling\n- high: to be decided by the user\n") == {}
 
@@ -170,9 +174,13 @@ def test_the_envelope_comes_from_the_tier_and_an_undecided_tier_is_asked_for(pro
     assert items == []  # H1's tier is mid; H1.1.1 is a later stage, its parent untested
     out = ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H1", "--priority", "1", "--reason", "first",
                 who=C))
-    assert "envelope up to 1000 cpu·h (tier mid of H1" in out
+    assert "envelope 1000 cpu·h (tier mid of H1" in out
     with project.read() as tx:
-        assert tx.require("T-0001")["envelope"] == "up to 1000 cpu·h"
+        assert tx.require("T-0001")["envelope"] == "1000 cpu·h"
+    # several targets: no ceiling of one covers the others (review of e06ee47, 4)
+    code, _, err = rl("task", "create", "--kind", "hypothesis", "--targets", "H1.1,H1.1.1", "--priority", "2",
+                      "--reason", "both", who=C)
+    assert code == 1 and "with several targets give --envelope" in err
     code, _, err = rl("task", "create", "--kind", "hypothesis", "--targets", "H1.1.1", "--priority", "2",
                       "--reason", "next", who=C)
     assert code == 1 and "tier is undecided" in err and "rl hypothesis revise H-0003 --tier" in err
@@ -186,7 +194,51 @@ def test_the_envelope_comes_from_the_tier_and_an_undecided_tier_is_asked_for(pro
     assert not [i for i in flow.items(project, C) if i.type == "tier-undecided"]
     out = ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H1.1.1", "--priority", "2", "--reason", "next",
                 who=C))
-    assert "envelope up to 0.2 cpu·h" in out
+    assert "envelope 0.2 cpu·h" in out
+
+
+def test_a_stage_released_before_its_parent_is_supported_is_flagged(project, rl):
+    write(project)
+    ok(rl("tree", "record", "--approval", "approved", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H1.1", "--priority", "1", "--reason", "early",
+          who=C))
+    out = ok(rl("task", "release", "T-0001", who=C))
+    assert "flag: [parent-not-supported]" in out and "H-0001 is untested" in out
+
+
+def test_dropping_every_entry_records_a_tree_and_asks_for_no_new_one(project, rl):
+    write(project, """\
+why: one idea, dropped by the user
+hypotheses:
+  - key: only
+    kind: main
+    title: Only
+    statement: s
+    purpose: p
+    source: docs/plan.md § Averaging
+    tier: low
+    doubt: {lack: novelty, basis: known, options: drop, decision: {choice: drop, words: "drop it"}}
+""")
+    ok(rl("tree", "record", "--approval", "approved", who=C))
+    assert "build-tree" not in flow.types(project, C)
+    with project.read() as tx:
+        [ev] = [e for e in tx.all("Event") if e["type"] == "tree.recorded"]
+    assert 'only ("drop it")' in ev["summary"]
+
+
+def test_a_retried_record_finishes_writing_the_approved_constraints(project, rl, monkeypatch):
+    write(project)
+    cons = project.project.constraints_path
+    cons.write_text("# Constraints\n## Resource ceiling\n- mid: 5 node·h\n", encoding="utf-8")
+    publish, cleanup = tree._publish, tree._cleanup
+    monkeypatch.setattr(tree, "_publish", lambda *a: None)  # a crash after the transaction
+    monkeypatch.setattr(tree, "_cleanup", lambda *a: None)
+    ok(rl("tree", "record", "--approval", "approved", who=C))
+    assert "5 node·h" in cons.read_text(encoding="utf-8")
+    monkeypatch.setattr(tree, "_publish", publish)
+    monkeypatch.setattr(tree, "_cleanup", cleanup)
+    out = ok(rl("tree", "record", "--approval", "approved", who=C))
+    assert "recorded already" in out and cons.read_text(encoding="utf-8") == CONSTRAINTS
 
 
 def test_keep_quotes_the_users_words_and_a_scientist_adds_a_stage_with_its_tier(project, rl):
@@ -195,6 +247,11 @@ def test_keep_quotes_the_users_words_and_a_scientist_adds_a_stage_with_its_tier(
     ok(rl("hypothesis", "keep", "H1.2", "--answer", "go ahead with medians", who=C))
     med = hyps(project)["Medians help too"]
     assert med["disposition"] == "active" and med["flag"]["answer"] == "go ahead with medians"
+    # a later drop replaces the decision recorded with the tree, which is kept as previous (review of e06ee47, 3)
+    ok(rl("hypothesis", "drop", "H1.1", who=C))
+    p0 = hyps(project)["P0"]
+    assert p0["flag"]["settled"] == "drop" and "decision" not in p0["flag"] and "answer" not in p0["flag"]
+    assert p0["flag"]["previous"]["decision"] == "go ahead" and p0["flag"]["lack"] == "novelty"
     out = ok(rl("hypothesis", "add", "--title", "P2 at scale", "--statement", "s", "--purpose", "p", "--parent",
                 "H1.1.1", "--tier", "high", "--cost", "not measured", "--reason", "its own gate, a higher tier",
                 who="scientist-H1.1.1"))

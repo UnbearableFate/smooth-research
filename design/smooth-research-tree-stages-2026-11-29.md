@@ -138,14 +138,16 @@ doubt 增加一个可选字段 `decision`，写用户选的处理方式和原话
 
 按 AGENTS.md 第 4 条，实现时做了以下调整和补充：
 
-- **档位表的写法。** `rl` 只读约束“Resource ceiling”（或“资源上限”）一节里以 `low` / `mid` / `high`（或 低 / 中 / 高）开头、带数字的行，列表行和表格行都可以，例如 `- mid: up to 100 node·h`。没有数字的行（如 `high: to be decided by the user`）不算上限。数值仍由项目定，插件不写死（`project.tier_table`）。
-- **档位写进 envelope 的方式。** 协调者建假设任务时不给 `--envelope`，就取该假设档位的上限作 envelope（千位逗号去掉，免得用量解析读错）；档位未定或约束里没有它的上限时，照旧要求 `--envelope`，错误信息说明怎样给档位。给了 `--envelope` 的照用。
+- **档位表的写法。** `rl` 只读约束“Resource ceiling”（或“资源上限”）一节里以 `low` / `mid` / `high`（或 低 / 中 / 高）开头的行，列表行和表格行都可以，例如 `- mid: up to 100 node·h` 或 `| mid | 100 | node·h |`。一行里要有“数量 + 小时单位”（node·h、GPU·h、MIG·h、cpu·h、node_hours 等）才算上限，存成用量提醒能读的形式（`100 node·h`，千位逗号去掉）。`high: to be decided by the user`、`mid: TBD after P2` 这类行不算上限（`project.tier_table`）。数值仍由项目定，插件不写死。
+- **档位写进 envelope 的方式。** 协调者建只有一个目标的假设任务时不给 `--envelope`，就在建任务的同一个事务里读该假设当时的档位，取它的上限作 envelope，此后 envelope 就是任务上的快照。档位未定、约束里没有它的上限、或任务有多个目标时，照旧要求 `--envelope`，错误信息说明原因。给了 `--envelope` 的照用。
+- **阶段线的顺序。** 放行假设任务时，目标的父节点还没有被支持，照样放行，在任务上留标记 `parent-not-supported`（写明父节点和它当时的状态），按插件原则第 2 条只记录。
 - **“开始前需给定档位”的待办。** 新增协调者待办 `tier-undecided`：只对已经可以开始检验的假设出现，即 active、未检验、没有暂缓、还没有（未取消的）假设任务，并且是根节点或父节点已被支持。阶段线上后面的阶段不提前出现。用户给了档位（`rl hypothesis revise H-x --tier .. --reason "<原话>"`）或协调者带 `--envelope` 建了任务后，待办消失。没有档位的旧记录按未定处理，所以旧项目里没有任务的 active 根节点也会出现这一项。
+- **改变已结清的 doubt。** `rl hypothesis keep|drop` 作用在记录时已有决定的假设上时，新的结清取代旧的：`decision`、`answer` 换成这一次的（没给 `--answer` 就没有 `answer`），旧的结清放进 `flag.previous`。
 - **`decision` 的格式。** 写成 `decision: {choice, words}`，`choice` 取 `go ahead`、`narrow`、`test another way`、`drop` 之一，`words` 是用户原话，两项都必填。收窄和换一种检验时，建树者同时改好 statement。记录时，决定写进假设的 `flag`：`settled: keep`、`decision`、`answer`，和 `rl hypothesis keep` 的结果一致。竞争解释即使有继续的决定，仍按现行规则停在 candidate，只是 doubt 已结清。
-- **放弃的节点。** 不记录，但它仍在封存的草稿里，`tree.recorded` 事件和 `rl tree record` 的输出列出被放弃的 key 和原话。它的子节点如果没有一起放弃，`rl tree check` 报格式问题（记下来会挂在一个不存在的父节点上）。
+- **放弃的节点。** 不记录，但它仍在封存的草稿里，`tree.recorded` 事件和 `rl tree record` 的输出列出被放弃的 key 和原话（事件里截到 120 字，全文在封存的草稿里）。它的子节点如果没有一起放弃，`rl tree check` 报格式问题（记下来会挂在一个不存在的父节点上）。所有节点都放弃时，树照样记下（路线决定和批准都在），协调者的待办不再出现 `build-tree`。
+- **中断后重跑 `rl tree record`。** 记录在事务里提交，`docs/constraints.md` 在事务之后写。两步之间中断时，重跑会认出“已经记过”，这时如果约束草稿还在、和封存在该路线决定上的约束一致，而 `docs/constraints.md` 不同或不存在，就把批准过的约束写进去（先写临时文件再改名），然后才删草稿。从快照恢复时 `docs/constraints.md` 不会自动恢复，这一点没有改（快照恢复是另一件事）。
 - **已有 candidate 的决定。** `rl hypothesis keep|drop` 增加可选 `--answer "<用户原话>"`，写进 `flag.answer` 和事件，用于第 5 节说的“引用原话改为 active”。
-- **科学家加子节点。** `rl hypothesis add` 增加 `--tier` 和可选 `--reason`（理由写进事件）。`rl hypothesis revise` 增加 `--tier`（和 cost 一样原地改）。累计用量加已分配档位是否超出总预算，仍由协调者判断（角色卡），不加自动计算。
+- **科学家加子节点。** `rl hypothesis add` 增加 `--tier` 和可选 `--reason`（理由写进事件）。`rl hypothesis revise` 增加 `--tier`（和 cost 一样原地改）。累计用量加已分配档位是否超出总预算，仍由协调者判断（角色卡），不加自动计算。`rl status` 的 compute 一节补上判断所需的事实：阶段之外的用量、未结束的假设任务的 envelope、未检验假设的档位（及其上限）和 cost。科学家新加的候选不另发通知：协调者在收到上级假设的结论时看到它（和以前一样）。
 - **`rl tree check` 的输出。** 每个节点一行：key、kind、标题、档位、cost、parent，以及 doubt 是否已有决定；没写档位的节点给警告（按未定处理）。
 - **显示。** 假设树的行（`rl hypothesis list`、各 pack）在有档位时附 `· tier X`；科学家的假设任务卡显示档位及其上限和 cost 估算；研究页的草稿面板显示档位和用户的决定。
 - **schema。** 假设增加可选字段 `tier`（枚举 low / mid / high / undecided）。旧记录不写也满足（按未定），记录格式不需要迁移，schema 版本仍是 6。
-

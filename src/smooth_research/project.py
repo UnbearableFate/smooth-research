@@ -322,8 +322,9 @@ _TIER_NAMES = {"低": "low", "中": "mid", "高": "high"}
 
 def tier_table(text: str | None) -> dict[str, str]:
     """The tiers' ceilings in the "Resource ceiling" section of the constraints (design 2026-11-29 tree stages, 2.4):
-    lines such as "- low: up to 10 node·h" or table rows "| mid | 100 node·h |" -> {"low": "up to 10 node·h"}. A
-    line without a number gives no ceiling. The values are the project's own; none are built in."""
+    lines such as "- low: up to 10 node·h" or table rows "| mid | 100 | node·h |" -> {"low": "10 node·h"}, each
+    the quantity and unit an envelope reads (_ceiling); a row without one gives no ceiling. The values are the
+    project's own; none are built in."""
     out: dict[str, str] = {}
     level = None
     for line in (text or "").splitlines():
@@ -337,10 +338,25 @@ def tier_table(text: str | None) -> dict[str, str]:
         if level is None:
             continue
         m = _TIER_LINE.match(line)
-        if m and re.search(r"\d", m.group(2)):  # "high: to be decided by the user" gives no ceiling
+        ceiling = _ceiling(m.group(2)) if m else None
+        if ceiling:  # "high: to be decided by the user" or "mid: TBD after P2" gives no ceiling
             name = m.group(1).lower()
-            out.setdefault(_TIER_NAMES.get(name, name), m.group(2).strip(" |"))
+            out.setdefault(_TIER_NAMES.get(name, name), ceiling)
     return out
+
+
+_QUANTITY = re.compile(r"(?<![\w.])(\d+(?:,\d{3})*(?:\.\d+)?)\s*([A-Za-z][\w·.\-]*)")
+_HOURS = re.compile(r"(?:·|_|-|\b)h(?:ours?)?$|^h(?:ours?)?$", re.IGNORECASE)
+
+
+def _ceiling(text: str) -> str | None:
+    """A tier row's ceiling as an envelope reads it ("up to 1,000 node·h" -> "1000 node·h"): the first quantity
+    with a unit of hours (node·h, GPU·h, MIG·h, cpu·h, node_hours), table cells joined; None without one, so a row
+    of prose names no ceiling."""
+    for m in _QUANTITY.finditer(text.replace("|", " ")):
+        if _HOURS.search(m.group(2)):
+            return f"{m.group(1).replace(',', '')} {m.group(2)}"
+    return None
 
 
 def constraint_tiers(project: Project) -> dict[str, str]:

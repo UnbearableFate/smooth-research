@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import (compute, herdr, hooks, inbox, labels, launch, literature, messages, pack, page, refs, research,
                reviews, runs, snapshot, tasks, upgrade, usage, verify, watch)
-from .project import find_project
+from .project import constraint_tiers, find_project
 from .roles import Actor, current, need
 from .schema import ENUMS, LINKABLE, PAPER_ASSESSMENTS, TASK_DONE
 from .store import Store
@@ -182,7 +182,7 @@ def cmd_inbox(args):
     return {"items": [i.__dict__ for i in items], "summary": inbox.render(items, who)}
 
 
-def compute_lines(tx) -> list[str]:
+def compute_lines(tx, store_project=None) -> list[str]:
     """Compute used per phase and the cost of the hypotheses not tested yet: what the coordinator weighs a new
     hypothesis against the initial budget with (7.2)."""
     from .store import label_of
@@ -200,11 +200,28 @@ def compute_lines(tx) -> list[str]:
         out.append(f"  {ph['id']} {ph.get('title') or ''}: {fmt(used) if used else 'nothing counted'}"
                    + (" (some of it shared between tasks, counted in each)" if shared else "")
                    + (f" · budget {ph['budget']}" if ph.get("budget") else ""))
-    waiting = [h for h in tx.all("Hypothesis") if h.get("cost") and h.get("disposition") in ("active", "candidate")
+    outside = {}
+    for t in tx.all("Task", kind="hypothesis"):  # work outside any phase
+        if not tx.out(t["id"], "in_phase"):
+            for unit, q in task_usage(tx, t)["used"].items():
+                outside[unit] = outside.get(unit, 0.0) + q
+    if outside:
+        out.append(f"  outside phases: {fmt(outside)}")
+    given = [f"{t['id']} {t['envelope']}" for t in tx.all("Task", kind="hypothesis")
+             if t["state"] not in TASK_DONE and t.get("envelope")]
+    if given:  # the tiers given out (tree stages design 2.3)
+        out.append("  envelopes of open hypothesis tasks: " + "; ".join(given[:12])
+                   + (f"; … {len(given) - 12} more" if len(given) > 12 else ""))
+    tiers = constraint_tiers(store_project) if store_project else {}
+    waiting = [h for h in tx.all("Hypothesis") if h.get("disposition") in ("active", "candidate")
                and h.get("evidence_status") in (None, "untested")
                and not any(label_of(e["id"]) == "Task" for e in tx.inc(h["id"], "targets"))]
     if waiting:
-        out.append("  not tested yet: " + "; ".join(f"{h['id']} {h['cost']}" for h in waiting[:12])
+        def one(h):
+            tier = h.get("tier") or "undecided"
+            return (f"{h['id']} tier {tier}" + (f" ({tiers[tier]})" if tier in tiers else "")
+                    + (f", cost {h['cost']}" if h.get("cost") else ""))
+        out.append("  not tested yet: " + "; ".join(one(h) for h in waiting[:12])
                    + (f"; … {len(waiting) - 12} more" if len(waiting) > 12 else ""))
     return out
 
@@ -249,7 +266,7 @@ def status_lines(store: Store) -> list[str]:
             lines.append("at a dialog:")
             lines += [f"  {x['name']}: {x['needs_decision'][:200]}" + (" (yours to answer)" if x["name"] ==
                                                                        "coordinator" else "") for x in dialogs]
-        lines += compute_lines(tx)
+        lines += compute_lines(tx, store.project)
         reports = [a for a in tx.all("Ask", kind="report")]
         since = reports[-1]["created_at"] if reports else ""
         new = [t for t in tx.all("Task", kind="hypothesis") if t["state"] == "accepted"

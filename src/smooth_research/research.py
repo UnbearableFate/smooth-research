@@ -262,8 +262,13 @@ def settle_flag(store: Store, actor: Actor, hid: str, outcome: str, answer: str 
         if not h.get("flag"):
             raise RLError("INVALID", f"{hid} has no novelty or feasibility doubt to settle")
         words = (answer or "").strip()
-        tx.update(hid, {"flag": {**h["flag"], "settled": outcome, "settled_at": now_utc(),
-                                 **({"answer": words} if words else {})},
+        # this settlement replaces an earlier one (a decision recorded with the tree, say), kept as `previous`
+        earlier = {k: h["flag"][k] for k in ("settled", "settled_at", "decision", "answer", "previous")
+                   if k in h["flag"]}
+        doubt = {k: v for k, v in h["flag"].items() if k not in earlier}
+        tx.update(hid, {"flag": {**doubt, "settled": outcome, "settled_at": now_utc(),
+                                 **({"answer": words} if words else {}),
+                                 **({"previous": earlier} if earlier.get("settled") else {})},
                         "disposition": "active" if outcome == "keep" else "retired"})
         fl.write(tx, hid)
         tx.event("hypothesis.flag_settled", hid, outcome + (f": {words[:300]}" if words else ""))

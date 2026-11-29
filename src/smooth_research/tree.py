@@ -522,6 +522,18 @@ def _cleanup(project: Project, digest: str, warnings: list[str]) -> None:
         warnings.append(f"the draft could not be deleted ({exc}); delete {DRAFT_DIR}/ yourself: it is recorded")
 
 
+def _publish(project: Project, data: bytes, ref: str, warnings: list[str]) -> None:
+    """docs/constraints.md from the approved constraints draft, written whole (a temporary file renamed)."""
+    path = project.constraints_path
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    except OSError as exc:
+        warnings.append(f"docs/constraints.md could not be written ({exc}): copy it from {ref}")
+
+
 def record(store: Store, actor: Actor | None, approval: str | None = None) -> dict:
     """Record the approved draft in one transaction (7.2 step 4), close the tree request and tell the coordinator,
     then delete the draft. The exact draft, its questions for the user too, is sealed as the route decision's
@@ -564,6 +576,12 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         if before:  # recorded already (by another rl tree record, or before a crash): its result stands
             dec = before[0]["owner"]
             warnings: list[str] = []
+            sealed_cons = [d for d in tx.all("Document", owner=dec) if d["doc_type"] == "constraints"]
+            if cons_data is not None and sealed_cons and sealed_cons[0]["latest_digest"] == cons_sealed.digest \
+                    and (not project.constraints_path.is_file()
+                         or project.constraints_path.read_bytes() != cons_data):
+                # a crash came between the record and docs/constraints.md: finish what the user approved
+                _publish(project, cons_data, sealed_cons[0]["id"], warnings)
             _cleanup(project, digest, warnings)
             return {"id": dec, "duplicate": True, "warnings": warnings,
                     "summary": f"this draft was recorded already: route decision {dec} (rl show {dec}); nothing "
@@ -627,17 +645,14 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
             _save(tx, rs)
         tx.event("decision", dec, f"route {', '.join(ids.values())}: {d.why}")
         tx.event("tree.recorded", dec, f"{len(made)} hypotheses"
-                                       + (f", left out by the user's decision: {', '.join(h['key'] for h in gone)}"
+                                       + (", left out by the user's decision: " + "; ".join(
+                                           f"{h['key']} (\"{h['doubt']['decision']['words'][:120]}\")" for h in gone)
                                           if gone else "")
                                        + (f", constraints {cons_ref}" if cons_ref else "")
                                        + (f", approved ({rq})" if rq else ", not approved"))
     warnings = list(d.warnings)
     if cons_data is not None:
-        try:
-            project.constraints_path.parent.mkdir(parents=True, exist_ok=True)
-            project.constraints_path.write_bytes(cons_data)
-        except OSError as exc:
-            warnings.append(f"docs/constraints.md could not be written ({exc}): copy it from {cons_ref}")
+        _publish(project, cons_data, cons_ref, warnings)
     elif not project.constraints_path.is_file():
         warnings.append("no constraints draft was recorded and the project has no docs/constraints.md: draft one "
                         "as rl tree prompt says, show it to the user and write it to docs/constraints.md once they "
