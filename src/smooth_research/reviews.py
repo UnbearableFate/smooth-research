@@ -2,11 +2,12 @@
 
 A review round (RV) is one author, one target and one reviewer session (reviewer-RV-x). The target is a commit of an
 execute or preparation task (a design review) or a draft verdict or stop (a conclusion review; a revised conclusion
-is a new draft, reviewed in the same round). A round holds at most two reviews ("passes"): review, fix, recheck, fix.
+is a new draft, reviewed in the same round). A round holds at most limits.reviews_per_round reviews ("passes", two
+by default: review, fix, recheck, fix).
 
-- The first review ends the round when it passes with no finding open. Otherwise the author fixes and asks for the
+- A review ends the round when it passes with no finding open. Otherwise the author fixes and asks for the
   recheck (`rl review request <target> --recheck-of RV-x`), or goes on.
-- The second review ends the round whatever remains: passed on a pass verdict, closed on a fail. Findings still open
+- The last review the round holds ends it whatever remains: passed on a pass verdict, closed on a fail. Findings still open
   stay on the record, and the round is flagged (open-findings). More review is a new round.
 - While a review waits, the author can move it to a newer commit or draft (the same request with --recheck-of); that
   is not another review. The reviewer answers with the target it reviewed (--at); a verdict on anything other than
@@ -26,12 +27,12 @@ from __future__ import annotations
 
 from . import documents, gitops
 from .flags import Flags
+from .project import reviews_per_round
 from .roles import Actor, need, session_name, task_of
 from .schema import FINDING_CLOSED, TASK_DONE
 from .store import Store, Tx, label_of
 from .util import RLError, now_utc, short
 
-REVIEWS_PER_ROUND = 2
 SEVERE = ("medium", "high")
 ENDED = ("passed", "closed", "escalated")  # escalated: older records only (schema 6 closes them)
 
@@ -68,18 +69,24 @@ def task_rounds(tx: Tx, task_id: str) -> list[dict]:
     return [t for t in tx.all("Ticket", task_id=task_id) if t["kind"] == "review"]
 
 
-def ended(r: dict, task: dict | None = None) -> bool:
-    """A round is over: passed or closed, its two reviews given, or its task (given here) ended (3.3)."""
+def per_round(tx: Tx) -> int:
+    """How many reviews a round holds: limits.reviews_per_round of the project's configuration."""
+    return reviews_per_round(tx.project.config if tx.project is not None else None)
+
+
+def ended(r: dict, task: dict | None = None, limit: int | None = None) -> bool:
+    """A round is over: passed or closed, its reviews given (limit, limits.reviews_per_round), or its task (given
+    here) ended (3.3)."""
     if r["status"] in ENDED:
         return True
-    if r["status"] != "waiting" and reviews_done(r) >= REVIEWS_PER_ROUND:
+    if r["status"] != "waiting" and reviews_done(r) >= (limit or reviews_per_round(None)):
         return True
     return bool(task) and task["state"] in TASK_DONE
 
 
 def round_ended(tx: Tx, r: dict) -> bool:
     task = tx.get(r["task_id"], "Task") if r.get("task_id") else None
-    return ended(r, task)
+    return ended(r, task, per_round(tx))
 
 
 def round_author(tx: Tx, r: dict) -> str:
@@ -282,7 +289,7 @@ KINDS = {"Task": "design", "Decision": "conclusion"}
 
 def request(store: Store, actor: Actor, target: str, kind: str | None = None, question: str | None = None,
             recheck_of: str | None = None) -> dict:
-    """Open a round on a target, or with --recheck-of go on with one: its second review when its first is answered,
+    """Open a round on a target, or with --recheck-of go on with one: its next review when the last is answered,
     the waiting review moved to the current commit or draft when the reviewer has not answered yet (not another
     review), or a new round (flagged round-ended) when it has ended. The reviewer session is told (result wake)."""
     if kind == "tree":
@@ -308,12 +315,12 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
         entry.update(requested_by=actor.name, requested_at=now_utc(), question=question)
         current = _recheck_round(tx, recheck_of, kind, task_id, target) if recheck_of else None
         if current is not None and round_ended(tx, current):
-            why = current["status"] if current["status"] in ENDED else f"its {REVIEWS_PER_ROUND} reviews given"
+            why = current["status"] if current["status"] in ENDED else f"its {per_round(tx)} review(s) given"
             current = None
             fl.add("round-ended", f"{recheck_of} had ended ({why}) when {actor.name} asked for its recheck; a new "
                                   "round was opened instead")
-            warnings.append(f"{recheck_of} has ended ({why}): this opens a new round of up to {REVIEWS_PER_ROUND} "
-                            "reviews instead")
+            warnings.append(f"{recheck_of} has ended ({why}): this opens a new round of up to {per_round(tx)} "
+                            "review(s) instead")
         if current is None:
             if not recheck_of:
                 live = [t for t in tx.all("Ticket", review_kind=kind) if t["kind"] == "review"
@@ -399,7 +406,7 @@ def _open(tx: Tx, actor: Actor, kind: str, task_id: str | None, target: str, ent
                          "requested_by": actor.name, "question": question, "author": actor.name})
     tx.event("review.requested", rv, f"{kind} of {target} at {target_text(entry)}")
     return rv, (f"{rv} waits for its reviewer: {kind} review of {target} at {target_text(entry)} (review 1 of "
-                f"{REVIEWS_PER_ROUND})")
+                f"{per_round(tx)})")
 
 
 def _recheck(tx: Tx, cur: dict, entry: dict) -> tuple[str, str]:
@@ -408,8 +415,10 @@ def _recheck(tx: Tx, cur: dict, entry: dict) -> tuple[str, str]:
     tx.update(cur["id"], {"passes": passes + [entry], "status": "waiting", "target_id": entry["target"],
                           "verdict": None})
     tx.event("review.recheck", cur["id"], f"review {entry['n']} of {entry['target']} at {target_text(entry)}")
+    limit = per_round(tx)
+    last = "; the round ends with its answer" if entry["n"] >= limit else ""
     return cur["id"], (f"{cur['id']} waits for its reviewer: recheck of {entry['target']} at {target_text(entry)} "
-                       f"(review {entry['n']} of {REVIEWS_PER_ROUND}; the round ends with its answer)")
+                       f"(review {entry['n']} of {limit}{last})")
 
 
 MOVED = ("commit", "target", "design", "design_snapshot")
@@ -494,7 +503,8 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
     (category, severity, text, loc; a finding located in the protected scope is a method finding unless
     engineering_reason says why not) and the earlier findings it closes (n, status fixed|constrained|withdrawn,
     conditions). A finding the author rejected and the reviewer leaves open becomes disputed. The first review ends the
-    round when it passes with nothing open; the second ends it whatever remains. The author is told (result wake)."""
+    round when it passes with nothing open; the last the round holds (limits.reviews_per_round) ends it whatever
+    remains. The author is told (result wake)."""
     fl = Flags(actor.name if actor else "?")
     need(actor, "reviewer", what="answering a review", flags=fl)
     if verdict not in ("pass", "fail"):
@@ -531,6 +541,7 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
                 warnings.append(f"{rv}#F{f['n']} was rejected by its author ({(f.get('rejected') or {}).get('reason')}"
                                 "); you kept it, so it is disputed (closing it as withdrawn accepts the reason)")
         done = reviews_done(t) + 1
+        limit = per_round(tx)
         for raw in findings:
             if not isinstance(raw, dict):
                 raise RLError("INVALID", "each finding is {category, severity, text, loc[, engineering_reason]}")
@@ -554,7 +565,7 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
         if prep:
             changes["answer_ref"] = documents.register(tx, prep, rv)
         left = open_findings({"findings": items})
-        if done >= REVIEWS_PER_ROUND:
+        if done >= limit:
             status = "passed" if verdict == "pass" else "closed"
         else:
             status = "passed" if verdict == "pass" and not left else "answered"
@@ -570,7 +581,7 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
         "; the round has ended"
     return {"id": rv, "status": status, "flags": written, "warnings": warnings, "wake": [author],
             "summary": f"{rv} {verdict} at {target_text(passes[-1])} -> {status} (review {done} of "
-                       f"{REVIEWS_PER_ROUND}){end}; {author} is told"}
+                       f"{limit}){end}; {author} is told"}
 
 
 def reject(store: Store, actor: Actor, ref: str, reason: str) -> dict:

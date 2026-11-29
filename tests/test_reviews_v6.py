@@ -1,5 +1,5 @@
-"""Review rounds of the 2026-11-27 design (chapter 6): one author, one target, one reviewer session, at most two
-reviews; the waiting review can move to a newer target; the reviewer names what it reviewed (--at); the author can
+"""Review rounds of the 2026-11-27 design (chapter 6): one author, one target, one reviewer session, at most
+limits.reviews_per_round reviews (two by default); the waiting review can move to a newer target; the reviewer names what it reviewed (--at); the author can
 reject a finding with a reason; who does a step is flagged, never refused; nothing of an ended round is on a list."""
 
 from __future__ import annotations
@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 
 import pytest
+import yaml
 from conftest import git
 
 from smooth_research import gitops, inbox, reviews
@@ -181,6 +182,50 @@ def test_the_second_review_ends_the_round_whatever_remains(project, rl):
     assert out["id"] == "RV-0002" and out["wake"] == ["reviewer-RV-0002"]
     assert [f["code"] for f in out["flags"]] == ["round-ended"] and out["warnings"]
     assert "round-ended" in codes(ticket(project, "RV-0002"))
+
+
+def reviews_per_round(store: Store, value) -> None:
+    path = store.project.root / "smooth-research.yaml"
+    config = yaml.safe_load(path.read_text())
+    config.setdefault("limits", {})["reviews_per_round"] = value
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+
+
+def test_the_number_of_reviews_a_round_holds_comes_from_the_configuration(project, rl):
+    c1 = setup(project)
+    reviews_per_round(project, 3)
+    out = res(rl("--json", "review", "request", "T-0002", who=S))
+    assert "review 1 of 3" in out["summary"]
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", c1, "--findings", FAIL_METHOD,
+          who="reviewer-RV-0001"))
+    c2 = commit(project, "src/sim.py", SIM + "\n# fixed half\n")
+    out = res(rl("--json", "review", "request", "T-0002", "--recheck-of", "RV-0001", who=S))
+    assert "review 2 of 3" in out["summary"] and "ends with its answer" not in out["summary"]
+    out = res(rl("--json", "review", "answer", "RV-0001", "--verdict", "fail", "--at", c2, who="reviewer-RV-0001"))
+    assert out["status"] == "answered"  # the second review no longer ends the round
+    c3 = commit(project, "src/sim.py", SIM + "\n# fixed\n")
+    out = res(rl("--json", "review", "request", "T-0002", "--recheck-of", "RV-0001", who=S))
+    assert out["id"] == "RV-0001" and "review 3 of 3; the round ends with its answer" in out["summary"]
+    out = res(rl("--json", "review", "answer", "RV-0001", "--verdict", "fail", "--at", c3, who="reviewer-RV-0001"))
+    assert out["status"] == "closed" and [f["code"] for f in out["flags"]] == ["open-findings"]
+
+
+def test_a_round_of_one_review_ends_with_its_first_answer(project, rl):
+    c1 = setup(project)
+    reviews_per_round(project, 1)
+    ok(rl("review", "request", "T-0002", who=S))
+    out = res(rl("--json", "review", "answer", "RV-0001", "--verdict", "fail", "--at", c1, "--findings", FAIL_METHOD,
+                 who="reviewer-RV-0001"))
+    assert out["status"] == "closed" and "review 1 of 1" in out["summary"]
+
+
+def test_a_bad_reviews_per_round_warns_and_keeps_two(project, rl):
+    c1 = setup(project)
+    reviews_per_round(project, 0)
+    code, out, err = rl("review", "request", "T-0002", who=S)
+    assert code == 0 and "limits.reviews_per_round must be a positive whole number" in out + err
+    assert "review 1 of 2" in out
+    ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", c1, who="reviewer-RV-0001"))
 
 
 def test_a_second_round_on_the_same_work_is_opened_with_a_warning(project, rl):

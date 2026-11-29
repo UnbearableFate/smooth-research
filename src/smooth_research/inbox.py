@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from . import gitops
-from .project import limit
+from .project import limit, reviews_per_round
 from .research import parent_of
 from .reviews import ENDED, ended, open_findings, pass_key, target_text
 from .roles import scientist_of, session_name, task_of
@@ -720,7 +720,7 @@ class Rules:
             if m.get("closed_at"):
                 continue
             r = rounds.get(m["subject"].split("#")[0]) if m["kind"] == "discussion" else None
-            if r and ended(r, self.by_id.get(r.get("task_id") or "")):
+            if r and ended(r, self.by_id.get(r.get("task_id") or ""), reviews_per_round(self.config)):
                 continue
             self.add(type={"question": "question", "discussion": "review-discussion",
                            "consult": "consultation"}[m["kind"]], to=m["to_role"],

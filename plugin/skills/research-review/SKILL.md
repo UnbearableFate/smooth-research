@@ -23,10 +23,10 @@ Then go on with other work or end your turn: the answer comes back to you as an 
 
 ## Rules of a round
 
-- At most two reviews: review, fix, recheck, fix. A first review that passes with nothing open ends the round.
-  The recheck ends it whatever remains; the author makes the last fixes and goes on, and findings still open stay
+- At most `limits.reviews_per_round` reviews (two by default: review, fix, recheck, fix). A review that passes with
+  nothing open ends the round. The last review ends it whatever remains; the author makes the last fixes and goes on, and findings still open stay
   on the record as flags. More review is a new round.
-- Both reviews are by the same reviewer session: the recheck wakes it, and it remembers what it found.
+- All reviews of a round are by the same reviewer session: a recheck wakes it, and it remembers what it found.
 - Findings are method (the design: what is tested and how it is measured) or engineering (it does not run as
   designed), with severity low, medium or high. A finding in the protected scope is method unless the reviewer
   says why not. Nothing is refused for an open finding: dispatching with a method finding open, or running

@@ -970,7 +970,7 @@ def build_parser() -> argparse.ArgumentParser:
     choice.add_argument("--approve", action="store_true", help="an approval: the user approved")
     choice.add_argument("--change", action="store_true", help="an approval: the user wants it changed")
 
-    sp = add("review", cmd_review, "review rounds of up to two reviews: request (a round, its recheck, or moving a "
+    sp = add("review", cmd_review, "review rounds of up to limits.reviews_per_round reviews (2 by default): request (a round, its recheck, or moving a "
                                    "waiting review to a newer target), answer, reject a finding")
     ss = subs(sp)
     s = ss.add_parser("request")
@@ -980,7 +980,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="read from the target; tree is refused with what replaced it (older tree rounds stay "
                         "readable)")
     s.add_argument("--question")
-    s.add_argument("--recheck-of", metavar="RV-x", help="the round's second review, of the current commit or draft; "
+    s.add_argument("--recheck-of", metavar="RV-x", help="the round's next review (a recheck), of the current commit or draft; "
                    "while its review still waits, that review moves to it instead (not another review)")
     s = ss.add_parser("answer")
     s.add_argument("id")

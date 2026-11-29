@@ -39,7 +39,8 @@ UNREAD = "_unread"  # in a loaded configuration: why the file could not be read
 # the user typed there within it; beat_seconds, heartbeat_minutes, page_minutes and deadlines are the optional
 # observer's (rl watch): its beat, when its heartbeat counts as stopped, how often it redraws the research page,
 # and how long (minutes, by item type, default for the rest) an item waits before it is reminded once. limits:
-# envelope_lines are the shares of a hypothesis task's envelope at which its usage is flagged. compute: where
+# envelope_lines are the shares of a hypothesis task's envelope at which its usage is flagged; reviews_per_round is
+# how many reviews a review round holds before it ends (design 2026-11-27, chapter 6). compute: where
 # experiments run (compute.py). Budgets stay in docs/constraints.md.
 # compute.coordinator: login disables checkout/shell resources and requires explicit run placement.
 # compute.tests: local (rl runs semantic tests and done checks itself) or job (they run as short jobs).
@@ -51,17 +52,17 @@ UNREAD = "_unread"  # in a loaded configuration: why the file could not be read
 DEFAULT_CONFIG: dict = {
     "version": 1,
     "models": {
-        "coordinator": ["claude:claude-opus-5-5@high", "codex:gpt-6-astra@high"],
-        "scientist": ["claude:claude-opus-5-5@high", "codex:gpt-6-astra@high"],
-        "researcher": ["claude:claude-sonnet-5-5@medium", "codex:gpt-6-astra@medium"],
-        "reviewer": ["codex:gpt-6-astra@medium", "claude:claude-opus-5-5@medium"],
-        "advisor": ["codex:gpt-6-astra@high", "claude:claude-fable-5-2@high"],
-        # the tree builder: the best model of each family at xhigh (7.2); change it when a better one comes out
-        "tree": ["claude:claude-fable-5-2@xhigh", "codex:gpt-6.2-astra@xhigh"],
+        "coordinator": ["claude:claude-opus-5-5@medium", "codex:gpt-6-astra@high"],
+        "scientist": ["claude:claude-opus-5-5@xhigh", "codex:gpt-6.2-astra@high"],
+        "researcher": ["claude:claude-sonnet-5-5@xhigh", "codex:gpt-6.2-sol@xhigh"],
+        "reviewer": ["codex:gpt-6.2-astra@high", "claude:claude-opus-5-5@high"],
+        "advisor": ["codex:gpt-6-astra@max", "claude:claude-fable-5-2@max"],
+        # the tree builder (7.2); change it when a better model comes out
+        "tree": ["claude:claude-opus-5-5@high", "codex:gpt-6.2-astra@xhigh"],
     },
-    "agents": {"args": {"claude": ["--permission-mode", "auto"], "codex": [], "pi": []}, "beat_seconds": 30,
-               "user_quiet_minutes": 3, "heartbeat_minutes": 5, "page_minutes": 15, "deadlines": {"default": 240}},
-    "limits": {"envelope_lines": [0.8, 1.0, 1.5]},
+    "agents": {"args": {"claude": ["--permission-mode", "auto"], "codex": [], "pi": []}, "beat_seconds": 60,
+               "user_quiet_minutes": 3, "heartbeat_minutes": 5, "page_minutes": 15, "deadlines": {"default": 20}},
+    "limits": {"envelope_lines": [0.8, 1.0, 1.5], "reviews_per_round": 2},
     "usage": {"switch_left_percent": 10},
     "compute": {"coordinator": "local", "default": "local", "repository": "none", "tests": "local",
                 "resources": {"local": {"kind": "local"}}},
@@ -233,6 +234,10 @@ def config_warnings(config: dict) -> list[str]:
     if value is not None and not (isinstance(value, list) and value and all(_minutes(v) and v > 0 for v in value)):
         out.append(f"{CONFIG_NAME}: limits.envelope_lines must be a list of positive shares, not {value!r}; using "
                    f"{DEFAULT_CONFIG['limits']['envelope_lines']}")
+    value = limits.get("reviews_per_round")
+    if value is not None and not (_count(value) and value > 0):
+        out.append(f"{CONFIG_NAME}: limits.reviews_per_round must be a positive whole number, not {value!r}; using "
+                   f"{DEFAULT_CONFIG['limits']['reviews_per_round']}")
     usage = config.get("usage")
     for key in DEFAULT_CONFIG["usage"]:
         value = usage.get(key) if isinstance(usage, dict) else None
@@ -377,6 +382,13 @@ def limit(config: dict, key: str):
     default = DEFAULT_CONFIG["limits"][key]
     ok = isinstance(value, list) and value and all(_minutes(v) and v > 0 for v in value)
     return sorted(float(v) for v in value) if ok else list(default)
+
+
+def reviews_per_round(config: dict | None) -> int:
+    """limits.reviews_per_round: how many reviews a round holds (its last one ends it), else the default."""
+    limits = (config or {}).get("limits")
+    value = limits.get("reviews_per_round") if isinstance(limits, dict) else None
+    return value if _count(value) and value > 0 else DEFAULT_CONFIG["limits"]["reviews_per_round"]
 
 
 def tests_mode(config: dict) -> str:
@@ -707,7 +719,8 @@ def write_default_config(root: Path) -> Path:
                 "# advisor); entry is claude, codex, pi or manual; the first available one is used when a\n"
                 "# session opens. models.tree: the tree builder (tree-builder), which drafts the tree with you.\n"
                 "# agents: launch arguments per host, and the times of the optional observer (rl watch)\n"
-                "# (docs/configuration.md). limits: envelope_lines (shares of an envelope that are flagged).\n"
+                "# (docs/configuration.md). limits: envelope_lines (shares of an envelope that are flagged),\n"
+                "# reviews_per_round (how many reviews a review round holds; its last one ends it).\n"
                 "# compute: where experiments run; rl connects to none of them (rl compute steps prints how to\n"
                 "# stage a commit there). compute.tests: local, or job when even tests must run as jobs.\n")
         path.write_text(text + yaml.safe_dump(DEFAULT_CONFIG, sort_keys=False, allow_unicode=True), encoding="utf-8")

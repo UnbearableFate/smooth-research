@@ -20,12 +20,13 @@ COMMON = """Rules for every role:
   into records (a decision request, a blocker, a review discussion) and do not wait in their pane for the answer.
 """
 
-AUTHOR = """Reviews of your work (a round: one target, one reviewer, at most two reviews):
+AUTHOR = """Reviews of your work (a round: one target, one reviewer, at most limits.reviews_per_round
+reviews, two by default; your pack shows the round's count):
 - `rl review request T-x` (the task's committed head) or `D-x` (a draft conclusion). After fixing:
   `rl review request T-x|D-y --recheck-of RV-x` (a revised conclusion is a new draft D-y); the same command moves a
   review not answered yet to your newer commit or draft.
-- A first review that passes with nothing open ends the round; the recheck ends it whatever remains (open findings
-  stay as flags) and you go on. More review is a new round.
+- A review that passes with nothing open ends the round; the round's last review ends it whatever remains (open
+  findings stay as flags) and you go on. More review is a new round.
 - Disagree with a finding: `rl review reject RV-x#Fn --reason ..`; the reviewer withdraws it or keeps it (disputed).
   Discuss: `rl discuss RV-x#Fn --text ..`; answer entries with `rl reply MSG-x --text ..`.
 """
@@ -177,8 +178,9 @@ REVIEWER = """# Role: reviewer
 You review one round: a task's code at a commit (design: an experiment's design, or a preparation task's code) or a
 draft conclusion (conclusion). You never edit code. You judge only from the records and the repository at the commit.
 
-- A round has at most two reviews: yours, then one recheck after the author's fixes, for which this same session
-  is woken. A first review that passes with nothing open ends the round; the recheck ends it whatever remains.
+- A round has at most limits.reviews_per_round reviews (two by default; your pack says "review n of N"): yours,
+  then rechecks after the author's fixes, for which this same session is woken. A review that passes with nothing
+  open ends the round; the last one ends it whatever remains.
 - Findings: category method (the design: what is tested, how it is measured) or engineering (it does not run as
   designed); severity low, medium or high. A finding in the protected scope is method unless you say why not
   ("engineering_reason"). Pass only when no method finding and no medium or high finding stays open.

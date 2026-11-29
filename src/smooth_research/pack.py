@@ -13,7 +13,7 @@ from .cards import card
 from .flags import line as flagline
 from .project import constraint_tiers
 from .research import brief, task_design, task_experiment, tree_lines
-from .reviews import REVIEWS_PER_ROUND, blocking, open_findings, round_ended, target_text, task_rounds
+from .reviews import blocking, open_findings, per_round, round_ended, target_text, task_rounds
 from .roles import Actor, parse, task_of
 from .schema import TASK_DONE
 from .store import Store, Tx
@@ -332,7 +332,7 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str]
             continue
         if round_ended(tx, r):
             continue
-        rounds.append(f"{r['id']} {r['status']} · review {len(r.get('passes') or [])} of {REVIEWS_PER_ROUND}")
+        rounds.append(f"{r['id']} {r['status']} · review {len(r.get('passes') or [])} of {per_round(tx)}")
         rounds += [f"  F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:200]}"
                    for f in r.get("findings") or [] if f["status"] in ("open", "draft", "rejected", "disputed")]
     deps = [f"{d['id']} {tx.require(d['id'])['title']}: " + ", ".join(
@@ -356,8 +356,8 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], 
     r = tx.require(actor.subject, "Ticket")
     lp = (r.get("passes") or [{}])[-1]
     cardl = [f"{r['id']} {r.get('review_kind')} review · {r['status']} · review {len(r.get('passes') or [])} of "
-             f"{REVIEWS_PER_ROUND}" + (" (the round ends with this answer)"
-                                       if len(r.get("passes") or []) >= REVIEWS_PER_ROUND else ""),
+             f"{per_round(tx)}" + (" (the round ends with this answer)"
+                                   if len(r.get("passes") or []) >= per_round(tx) else ""),
              f"target {r.get('target_id')} · task {r.get('task_id')} · requested by {lp.get('requested_by')}",
              f"answer with --at {target_text(lp)} (what this review is of; a newer target moves it, not you)",
              f"question: {lp.get('question') or '-'}"]

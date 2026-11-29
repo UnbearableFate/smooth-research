@@ -452,7 +452,7 @@ def test_the_observer_reads_the_configuration_again_each_beat(project, monkeypat
         path.write_text(yaml.safe_dump(config, sort_keys=False))
     monkeypatch.setattr(watch.time, "sleep", sleep)
     assert watch.run(project)["summary"] == "stopped"
-    assert slept == [30, 5]
+    assert slept == [60, 5]
 
 
 def test_the_printed_command_has_a_real_session_id(project, monkeypatch):

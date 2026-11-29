@@ -59,7 +59,7 @@ fast-forward of the main checkout. Failing tests stop it unless `rl task accept 
 conflict always does.
 
 A review round is one author, one target (a task's commit or a draft conclusion) and one reviewer session, with at
-most two reviews: review, fix, recheck, fix. Findings have a category (method or engineering) and a severity; the
+most `limits.reviews_per_round` reviews (two by default: review, fix, recheck, fix). Findings have a category (method or engineering) and a severity; the
 author may reject one with a reason (`rl review reject`). Going on with findings open, or without a review, is
 flagged, not refused; a verdict stays a draft until `rl decide --final`.
 
@@ -186,7 +186,7 @@ Modules of `src/smooth_research/`:
 | `flags.py` | Flags: what was done outside the process, written on the record instead of refusing it |
 | `gitops.py` | Task branches and worktrees, protected scope, the merge on acceptance |
 | `manifest.py` | The experiment manifest (arms, seeds, split, config, metrics) |
-| `reviews.py` | Review rounds (two reviews each) with method and engineering findings, rejections, advice tickets |
+| `reviews.py` | Review rounds (`limits.reviews_per_round` reviews each, two by default) with method and engineering findings, rejections, advice tickets |
 | `messages.py` | Questions, answers and review discussion |
 | `refs.py` | Locators in notes and messages, checked when written and expanded when read |
 | `documents.py` | Sealed, content-addressed documents |

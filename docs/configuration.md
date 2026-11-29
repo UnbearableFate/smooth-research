@@ -11,21 +11,22 @@
 ```yaml
 version: 1
 models:
-  coordinator: [claude:claude-opus-5-5@high, codex:gpt-6-astra@high]
-  scientist: [claude:claude-opus-5-5@high, codex:gpt-6-astra@high]
-  researcher: [claude:claude-sonnet-5-5@medium, codex:gpt-6-astra@medium]
-  reviewer: [codex:gpt-6-astra@medium, claude:claude-opus-5-5@medium]
-  advisor: [codex:gpt-6-astra@high, claude:claude-fable-5-2@high]
-  tree: [claude:claude-fable-5-2@xhigh, codex:gpt-6.2-astra@xhigh]
+  coordinator: [claude:claude-opus-5-5@medium, codex:gpt-6-astra@high]
+  scientist: [claude:claude-opus-5-5@xhigh, codex:gpt-6.2-astra@high]
+  researcher: [claude:claude-sonnet-5-5@xhigh, codex:gpt-6.2-sol@xhigh]
+  reviewer: [codex:gpt-6.2-astra@high, claude:claude-opus-5-5@high]
+  advisor: [codex:gpt-6-astra@max, claude:claude-fable-5-2@max]
+  tree: [claude:claude-opus-5-5@high, codex:gpt-6.2-astra@xhigh]
 agents:
   args: {claude: [--permission-mode, auto], codex: [], pi: []}
-  beat_seconds: 30
+  beat_seconds: 60
   user_quiet_minutes: 3
   heartbeat_minutes: 5
   page_minutes: 15
-  deadlines: {default: 240}
+  deadlines: {default: 20}
 limits:
   envelope_lines: [0.8, 1.0, 1.5]
+  reviews_per_round: 2
 usage:
   switch_left_percent: 10
 compute:
@@ -50,9 +51,10 @@ compute:
   - 某一节（如 `models`、`agents`）不是键值对：这一节全用默认值；
   - `models.<角色>` 或 `models.tree` 不是列表（写成一个字符串时当作只有一个条目的列表，不警告）：用默认列表；某个条目格式不对：跳过这一条；
   - `agents.beat_seconds`、`user_quiet_minutes`、`heartbeat_minutes`、`page_minutes` 不是正数：用默认值；
-  - `agents.deadlines.<类型>` 不是正的分钟数：这个类型改用 `default`，`default` 也不能用时用 240；
+  - `agents.deadlines.<类型>` 不是正的分钟数：这个类型改用 `default`，`default` 也不能用时用 20；
   - `agents.args.<宿主>` 不是参数列表：用默认参数（写成一个字符串时按 shell 的规则拆开，不警告）；
   - `limits.envelope_lines` 不是正数列表：用默认值；
+  - `limits.reviews_per_round` 不是正整数：用 2；
   - `usage.switch_left_percent` 不是 0 到 100 的数：用 10；
   - `compute.repository` 不是 `github-private` 或 `none`：按 `none`；`compute.tests` 不是 `local` 或 `job`：按 `local`；`compute.coordinator` 不是 `local` 或 `login`：按 `login`；
   - 计算资源有问题（见下面的“计算资源”）：不认识的键没有作用；`kind`、`connect`、`jobs` 的值不认识时，这个资源不能用（不回退到 ssh 或 shell）；`code` 的值不认识时按 `git`；远程资源缺 `host` 或 `workspace`、`workspace` 不是绝对路径、名字含有不允许的字符、`connect: local` 却写了 `jobs: shell` 或不是 `code: archive` 时，这个资源也不能用；`compute.default` 不是能用的资源时，用第一个能用的。
@@ -183,11 +185,11 @@ compute:
 | `agents.args.claude` | `["--permission-mode", "auto"]` | 追加给 Claude Code 会话的参数（不只观察者，所有打开会话的命令都用）。三个宿主都可以写成列表，也可以写成一个字符串（按 shell 的规则拆开） |
 | `agents.args.codex` | `[]` | 追加给 Codex 会话的参数，比如沙箱和审批方式 `["-s", "workspace-write"]` |
 | `agents.args.pi` | `[]` | 追加给 pi 会话的参数 |
-| `agents.beat_seconds` | `30` | 观察者两拍之间隔几秒 |
+| `agents.beat_seconds` | `60` | 观察者两拍之间隔几秒 |
 | `agents.user_quiet_minutes` | `3` | 用户在协调者或建树者的 pane 里说过话之后，这么久之内命令和观察者都不往那个 pane 里输入 |
 | `agents.heartbeat_minutes` | `5` | 心跳超过这么久（且至少 2 × `beat_seconds` + 60 秒）算作观察者没在跑。只在 `rl status` 里显示，其他命令不警告 |
 | `agents.page_minutes` | `15` | 研究页至少每隔这么久重画一次；记录变了时每一拍都重画 |
-| `agents.deadlines` | `{default: 240}` | 一条待办事项等了多少分钟后，观察者再提醒一次（每件事只提醒一次）。键是事项的类型，即 `rl inbox` 每条第一行的名字，比如 `hypothesis-task`、`task-card`、`review-request`、`job-ended`、`decision-request`；没写的类型用 `default` |
+| `agents.deadlines` | `{default: 20}` | 一条待办事项等了多少分钟后，观察者再提醒一次（每件事只提醒一次）。键是事项的类型，即 `rl inbox` 每条第一行的名字，比如 `hypothesis-task`、`task-card`、`review-request`、`job-ended`、`decision-request`；没写的类型用 `default` |
 
 每一拍做这些事：
 
@@ -203,6 +205,12 @@ compute:
 | 键 | 默认值 | 含义 |
 |---|---|---|
 | `limits.envelope_lines` | `[0.8, 1.0, 1.5]` | hypothesis 任务的计算包络（`--envelope "about 4 MIG·h"`）的几条线。已记录的用量越过任何一条线时，`rl run usage` 通知持有它的 scientist（一条 `usage-line` 事项：调整计划或发决定请求）；越过最后一条线时也通知协调者。之后有新的决定或包络改了，事项消失。用量按单位分开计算，不同单位不相加。只提醒，不停任何工作 |
+
+### 审查轮次
+
+| 键 | 默认值 | 含义 |
+|---|---|---|
+| `limits.reviews_per_round` | `2` | 一轮审查最多几次（第一次审查加上之后的复查）。某次审查通过且没有未关闭的发现时，这一轮提前结束；第 N 次审查不论结果都结束这一轮，没关的发现留在记录上并打 `open-findings` 标记，作者照常往下走，再审就开新一轮。改了之后，进行中的轮次在下一条命令按新值算：已经审满新次数、正在等作者的轮次就此结束 |
 
 ### 订阅额度
 

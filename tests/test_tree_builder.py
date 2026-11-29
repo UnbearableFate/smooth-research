@@ -62,7 +62,7 @@ def test_rl_start_opens_the_coordinator_and_the_coordinator_opens_the_tree_build
     assert "tree request 1 opened" in out and "talk to the tree builder" in out
     s = opened(project)[B]
     assert s["role"] == "tree" and s["cwd"] == str(project.project.root)
-    assert s["entry"] == "claude:claude-fable-5-2@xhigh"  # models.tree
+    assert s["entry"] == "claude:claude-opus-5-5@high"  # models.tree
     pane, first = fake.prompts[-1]
     assert pane == s["herdr_pane"] and "You are tree-builder" in first and "tree-build" in first
     assert fake.focused == s["herdr_tab"]  # its tab in front: the user talks to it next

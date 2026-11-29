@@ -45,7 +45,7 @@ ENUMS: dict[str, tuple[str, ...]] = {
     # ruling: older records only (a round no longer escalates)
     "advice_kind": ("consult", "ruling"),
     # waiting: the reviewer or advisor works on it; answered: a verdict is in, the author acts; passed: ended with a
-    # pass; closed: ended otherwise (its second review is in, advice given, round abandoned); escalated: older
+    # pass; closed: ended otherwise (its last review is in, advice given, round abandoned); escalated: older
     # records only (schema 6 turns them into closed)
     "ticket_status": ("waiting", "answered", "passed", "escalated", "closed"),
     "segment": ("scientist", "researcher"),  # older records only
