@@ -18,6 +18,8 @@ from .util import now_utc
 # The codes, with what each one says was skipped (the list grew out of sorting every refusal of the old CLI; the
 # design's appendix A lists where each one is written).
 CODES = {
+    "parent-not-supported": "a hypothesis task released while its hypothesis's parent was not supported (a stage "
+                            "started before the one before it)",
     "unapproved": "released or recorded without the user's approval, or against their answer",
     "untested": "handed on without a passing test of the commit",
     "unreviewed": "handed on, run or finalized without a review that covers it",

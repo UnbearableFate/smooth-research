@@ -598,9 +598,13 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
         fl.write(tx, dec)
         tx.event("decision", dec, f"{d['kind']} final: {', '.join(h['id'] for h in hyps)} "
                                   f"{d.get('evidence_status_set') or d.get('disposition_set')}")
-    from .inbox import recipients
+    from .inbox import all_items, recipients
     with store.read() as tx:  # the holders of tasks on hypotheses that assume these (3.2: upstream changed)
         tell = recipients(tx, store.project.config, ("upstream-changed",))
+        # a next stage this verdict lets start, its tier undecided: the coordinator asks the user (tree stages 2.4)
+        kids = {k["id"] for h in hyps for k in children(tx, h["id"])}
+        if any(i.type == "tier-undecided" and i.subject in kids for i in all_items(tx, store.project.config)):
+            tell = list(dict.fromkeys([*tell, "coordinator"]))
     return _result(dec, f"{dec} final; {', '.join(h['id'] for h in hyps)} -> "
                         f"{d.get('evidence_status_set') or d.get('disposition_set')}", fl, wake=tell)
 

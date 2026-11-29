@@ -200,29 +200,35 @@ def compute_lines(tx, store_project=None) -> list[str]:
         out.append(f"  {ph['id']} {ph.get('title') or ''}: {fmt(used) if used else 'nothing counted'}"
                    + (" (some of it shared between tasks, counted in each)" if shared else "")
                    + (f" · budget {ph['budget']}" if ph.get("budget") else ""))
-    outside = {}
-    for t in tx.all("Task", kind="hypothesis"):  # work outside any phase
-        if not tx.out(t["id"], "in_phase"):
-            for unit, q in task_usage(tx, t)["used"].items():
+    outside: dict[str, float] = {}
+    shared = False
+    for t in tx.all("Task"):  # work outside any phase: hypothesis tasks and tasks of no hypothesis task
+        if t["kind"] in ("hypothesis", "prep", "execute") and not tx.out(t["id"], "in_phase") and (
+                t["kind"] == "hypothesis" or not tx.out(t["id"], "part_of")):
+            u = task_usage(tx, t)
+            shared = shared or bool(u["shared"])
+            for unit, q in u["used"].items():
                 outside[unit] = outside.get(unit, 0.0) + q
     if outside:
-        out.append(f"  outside phases: {fmt(outside)}")
+        out.append(f"  outside phases: {fmt(outside)}"
+                   + (" (some of it shared between tasks, counted in each)" if shared else ""))
     given = [f"{t['id']} {t['envelope']}" for t in tx.all("Task", kind="hypothesis")
              if t["state"] not in TASK_DONE and t.get("envelope")]
     if given:  # the tiers given out (tree stages design 2.3)
-        out.append("  envelopes of open hypothesis tasks: " + "; ".join(given[:12])
-                   + (f"; … {len(given) - 12} more" if len(given) > 12 else ""))
+        out.append("  envelopes of open hypothesis tasks: " + "; ".join(given))
     tiers = constraint_tiers(store_project) if store_project else {}
     waiting = [h for h in tx.all("Hypothesis") if h.get("disposition") in ("active", "candidate")
                and h.get("evidence_status") in (None, "untested")
-               and not any(label_of(e["id"]) == "Task" for e in tx.inc(h["id"], "targets"))]
+               and not any(label_of(e["id"]) == "Task" and tx.require(e["id"])["state"] != "cancelled"
+                           for e in tx.inc(h["id"], "targets"))]
     if waiting:
         def one(h):
             tier = h.get("tier") or "undecided"
             return (f"{h['id']} tier {tier}" + (f" ({tiers[tier]})" if tier in tiers else "")
                     + (f", cost {h['cost']}" if h.get("cost") else ""))
         out.append("  not tested yet: " + "; ".join(one(h) for h in waiting[:12])
-                   + (f"; … {len(waiting) - 12} more" if len(waiting) > 12 else ""))
+                   + (f"; … {len(waiting) - 12} more (rl hypothesis list shows every tier)" if len(waiting) > 12
+                      else ""))
     return out
 
 

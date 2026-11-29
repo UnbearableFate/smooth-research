@@ -56,7 +56,7 @@ from .project import PLAN_PATH, Project, constraint_tiers, tier_table
 from .research import tree_lines
 from .roles import TREE_BUILDER, Actor, need
 from .store import Store, Tx
-from .util import LABEL_RE, RLError, digest_bytes, now_utc, short
+from .util import LABEL_RE, RLError, atomic_write, digest_bytes, now_utc, short
 
 DRAFT_DIR = "research/tree-draft"
 DRAFT_FILE = "tree.yaml"
@@ -510,28 +510,31 @@ def check(store: Store) -> dict:
 # -- recording ------------------------------------------------------------------------------------------------
 
 
-def _cleanup(project: Project, digest: str, warnings: list[str]) -> None:
-    """Delete the draft that was recorded, and only that one: a draft written again meanwhile stays."""
-    path = draft_path(project)
+def _cleanup(project: Project, digest: str, cons: bytes | None, warnings: list[str]) -> None:
+    """Delete the drafts that were recorded, and only those: a tree or constraints draft written again meanwhile
+    (or a constraints draft that appeared) stays, and so do both."""
+    path, cons_path = draft_path(project), constraints_draft(project)
     try:
         if path.is_file() and digest_bytes(path.read_bytes()) != digest:
-            warnings.append(f"{DRAFT_DIR}/{DRAFT_FILE} changed since it was recorded: it is left for you")
+            warnings.append(f"{DRAFT_DIR}/{DRAFT_FILE} changed since it was recorded: {DRAFT_DIR}/ is left for you")
+            return
+        if cons_path.is_file() and cons_path.read_bytes() != cons:
+            warnings.append(f"{DRAFT_DIR}/{CONSTRAINTS_FILE} is not the one recorded: {DRAFT_DIR}/ is left for you")
             return
         shutil.rmtree(draft_dir(project))
     except OSError as exc:
         warnings.append(f"the draft could not be deleted ({exc}); delete {DRAFT_DIR}/ yourself: it is recorded")
 
 
-def _publish(project: Project, data: bytes, ref: str, warnings: list[str]) -> None:
-    """docs/constraints.md from the approved constraints draft, written whole (a temporary file renamed)."""
-    path = project.constraints_path
+def _publish(project: Project, data: bytes, ref: str, warnings: list[str]) -> bool:
+    """docs/constraints.md from the approved constraints, written whole; False (and a warning) when it could not."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(path)
+        atomic_write(project.constraints_path, data)
+        return True
     except OSError as exc:
-        warnings.append(f"docs/constraints.md could not be written ({exc}): copy it from {ref}")
+        warnings.append(f"docs/constraints.md could not be written ({exc}): copy it from {ref} (rl show {ref} or "
+                        f"{DRAFT_DIR}/{CONSTRAINTS_FILE}, which is kept)")
+        return False
 
 
 def record(store: Store, actor: Actor | None, approval: str | None = None) -> dict:
@@ -562,6 +565,9 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         except UnicodeDecodeError as exc:
             raise RLError("INVALID", f"{DRAFT_DIR}/{CONSTRAINTS_FILE} is not UTF-8 ({exc}): nothing was recorded")
         cons_sealed = documents.prepare(project, cons_path, "constraints")
+        if cons_sealed.digest != digest_bytes(cons_data):  # what is sealed is what is published
+            raise RLError("CONFLICT", f"{DRAFT_DIR}/{CONSTRAINTS_FILE} changed while it was read: nothing was "
+                                      "recorded; run rl tree record again")
         cons_sealed = replace(cons_sealed, source_path=f"{DRAFT_DIR}/{CONSTRAINTS_FILE}@{short(cons_sealed.digest, 16)}")
     words = (approval or "").strip()
     hfl = Flags(actor.name)
@@ -576,13 +582,15 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         if before:  # recorded already (by another rl tree record, or before a crash): its result stands
             dec = before[0]["owner"]
             warnings: list[str] = []
-            sealed_cons = [d for d in tx.all("Document", owner=dec) if d["doc_type"] == "constraints"]
-            if cons_data is not None and sealed_cons and sealed_cons[0]["latest_digest"] == cons_sealed.digest \
-                    and (not project.constraints_path.is_file()
-                         or project.constraints_path.read_bytes() != cons_data):
-                # a crash came between the record and docs/constraints.md: finish what the user approved
-                _publish(project, cons_data, sealed_cons[0]["id"], warnings)
-            _cleanup(project, digest, warnings)
+            current = project.constraints_path.read_bytes() if project.constraints_path.is_file() else None
+            if cons_data is not None and current != cons_data:
+                # rl tree record stopped before writing it, or docs/constraints.md changed since: not overwritten
+                warnings.append(f"docs/constraints.md is not {DRAFT_DIR}/{CONSTRAINTS_FILE}, approved with {dec}. If "
+                                "rl tree record stopped before writing it, copy the draft there, then delete "
+                                f"{DRAFT_DIR}/; if docs/constraints.md was changed since (a later tree, the user), "
+                                f"keep it and delete {DRAFT_DIR}/")
+            else:
+                _cleanup(project, digest, cons_data, warnings)
             return {"id": dec, "duplicate": True, "warnings": warnings,
                     "summary": f"this draft was recorded already: route decision {dec} (rl show {dec}); nothing "
                                "was recorded again"}
@@ -645,19 +653,20 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
             _save(tx, rs)
         tx.event("decision", dec, f"route {', '.join(ids.values())}: {d.why}")
         tx.event("tree.recorded", dec, f"{len(made)} hypotheses"
-                                       + (", left out by the user's decision: " + "; ".join(
-                                           f"{h['key']} (\"{h['doubt']['decision']['words'][:120]}\")" for h in gone)
-                                          if gone else "")
+                                       + (f", left out by the user's decision: {', '.join(h['key'] for h in gone)} "
+                                          "(their words: " + "; ".join(
+                                              f"{h['key']} \"{h['doubt']['decision']['words'][:60]}\"" for h in gone)
+                                          + f"; in full in {dec}'s draft)" if gone else "")
                                        + (f", constraints {cons_ref}" if cons_ref else "")
                                        + (f", approved ({rq})" if rq else ", not approved"))
     warnings = list(d.warnings)
-    if cons_data is not None:
-        _publish(project, cons_data, cons_ref, warnings)
-    elif not project.constraints_path.is_file():
+    published = cons_data is None or _publish(project, cons_data, cons_ref, warnings)
+    if cons_data is None and not project.constraints_path.is_file():
         warnings.append("no constraints draft was recorded and the project has no docs/constraints.md: draft one "
                         "as rl tree prompt says, show it to the user and write it to docs/constraints.md once they "
                         "approve")
-    _cleanup(project, digest, warnings)
+    if published:
+        _cleanup(project, digest, cons_data, warnings)
     lines = [f"recorded the tree: route decision {dec}" + (f", the user's approval {rq}" if rq else "")]
     for label, hid, h in made:
         state = "active" if starts_active(h) else "candidate"
@@ -671,10 +680,13 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         lines.append(f"  not recorded: {h['key']} ({h.get('title')}), dropped by the user's decision on its doubt: "
                      f"{h['doubt']['decision']['words'][:200]}")
     if cons_ref:
-        lines.append(f"  constraints {cons_ref}, approved with the tree: written to docs/constraints.md")
+        lines.append(f"  constraints {cons_ref}, approved with the tree: "
+                     + ("written to docs/constraints.md" if published else "NOT written to docs/constraints.md"))
     if d.questions:
         lines.append(f"  questions for the user, kept in the draft sealed with {dec}: " + " | ".join(d.questions))
-    lines.append(f"{DRAFT_DIR}/ is deleted: what it held is in the records (the draft itself is {dec}'s document)")
+    if published:
+        lines.append(f"{DRAFT_DIR}/ is deleted unless a warning says otherwise: what it held is in the records (the "
+                     f"draft itself is {dec}'s document)")
     nxt = ["make a hypothesis task for each hypothesis to test now: rl task create --kind hypothesis --targets H-x "
            "--priority N --reason \"<why now>\" (its envelope is its tier's ceiling in docs/constraints.md unless you "
            "give --envelope; approving the tree approved testing them: releasing their tasks needs no further "

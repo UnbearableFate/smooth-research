@@ -8,8 +8,8 @@ import flow
 
 from smooth_research import tree
 from smooth_research.project import tier_table
-from smooth_research.usage_view import envelope
 from smooth_research.store import Store
+from smooth_research.usage_view import envelope
 
 C = "coordinator"
 
@@ -223,7 +223,7 @@ hypotheses:
     assert "build-tree" not in flow.types(project, C)
     with project.read() as tx:
         [ev] = [e for e in tx.all("Event") if e["type"] == "tree.recorded"]
-    assert 'only ("drop it")' in ev["summary"]
+    assert 'decision: only (their words: only "drop it"' in ev["summary"]
 
 
 def test_a_retried_record_finishes_writing_the_approved_constraints(project, rl, monkeypatch):
@@ -237,8 +237,55 @@ def test_a_retried_record_finishes_writing_the_approved_constraints(project, rl,
     assert "5 node·h" in cons.read_text(encoding="utf-8")
     monkeypatch.setattr(tree, "_publish", publish)
     monkeypatch.setattr(tree, "_cleanup", cleanup)
+    # the retry overwrites nothing: it says what differs and keeps the drafts (recheck of 09f8da9)
     out = ok(rl("tree", "record", "--approval", "approved", who=C))
-    assert "recorded already" in out and cons.read_text(encoding="utf-8") == CONSTRAINTS
+    assert "recorded already" in out and "copy the draft there" in out and "5 node·h" in cons.read_text("utf-8")
+    assert tree.constraints_draft(project.project).read_text("utf-8") == CONSTRAINTS
+    cons.write_text(CONSTRAINTS, encoding="utf-8")  # the agent copies it, as told
+    ok(rl("tree", "record", "--approval", "approved", who=C))
+    assert not tree.draft_dir(project.project).exists()
+
+
+def test_a_constraints_draft_changed_during_the_record_is_kept(project, rl, monkeypatch):
+    write(project)
+    publish = tree._publish
+
+    def edit_then_publish(*a):
+        tree.constraints_draft(project.project).write_text(CONSTRAINTS + "- high: 9 cpu·h\n", encoding="utf-8")
+        return publish(*a)
+    monkeypatch.setattr(tree, "_publish", edit_then_publish)
+    out = ok(rl("tree", "record", "--approval", "approved", who=C))
+    assert "is not the one recorded" in out and "high: 9 cpu·h" in tree.constraints_draft(project.project).read_text(
+        "utf-8")
+
+
+def test_a_ceiling_keeps_every_unit_and_a_phase_route_leaves_build_tree(project, rl):
+    assert envelope(tier_table("## Resource ceiling\n- low: 4 MIG·h, 0.5 node·h\n- mid: 10 nodeh\n")["low"]) == {
+        "mig_instance_hours": 4.0, "node_hours": 0.5}
+    assert "build-tree" in flow.types(project, C)
+    ok(rl("phase", "create", "--title", "planning", who=C))
+    ok(rl("decide", "--kind", "route", "--targets", "PH-0001", "--rationale", "plan first", who=C))
+    assert "build-tree" in flow.types(project, C)
+
+
+def test_a_verdict_that_lets_an_undecided_stage_start_wakes_the_coordinator(project, rl):
+    write(project)
+    ok(rl("tree", "record", "--approval", "approved", who=C))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H1.1", "--status", "supported", "--rationale", "r", "--did",
+          "d", "--means", "m", who="scientist-H1.1"))
+    out = ok(rl("decide", "--final", "D-0002", who="scientist-H1.1"))
+    assert "coordinator" in out  # told: H1.1.1 may start, its tier undecided
+
+
+def test_status_shows_tiers_and_ignores_cancelled_tasks(project, rl):
+    write(project)
+    ok(rl("tree", "record", "--approval", "approved", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H1", "--priority", "1", "--reason", "x", who=C))
+    out = ok(rl("status"))
+    assert "envelopes of open hypothesis tasks: T-0001 1000 cpu·h" in out and "H-0002 tier low (0.2 cpu·h)" in out
+    assert "H-0001 tier" not in out
+    ok(rl("task", "cancel", "T-0001", "--reason", "later", who=C))
+    assert "H-0001 tier mid (1000 cpu·h)" in ok(rl("status"))
 
 
 def test_keep_quotes_the_users_words_and_a_scientist_adds_a_stage_with_its_tier(project, rl):

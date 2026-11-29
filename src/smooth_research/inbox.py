@@ -23,8 +23,8 @@ from datetime import datetime, timezone
 
 from . import gitops
 from .project import limit
-from .reviews import ENDED, ended, open_findings, pass_key, target_text
 from .research import parent_of
+from .reviews import ENDED, ended, open_findings, pass_key, target_text
 from .roles import scientist_of, session_name, task_of
 from .schema import TASK_DONE
 from .store import Tx
@@ -766,7 +766,7 @@ class Rules:
                          cmd="rl tree prompt", note=f"the user's request, {said}" if said else None)
             return
         hypotheses = self.tx.all("Hypothesis")
-        recorded = state == "recorded" or any(d["kind"] == "route" for d in self.decisions)
+        recorded = state == "recorded" or bool(self.tx.all("Event", type="tree.recorded"))
         if state == "asked" or (not hypotheses and not recorded):  # a tree whose every entry the user dropped is
             # recorded all the same (its route decision): no build-tree then
             note = (f"the user asked (rl start --prompt): {said}" if state == "asked" and said else
