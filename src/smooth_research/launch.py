@@ -317,8 +317,11 @@ def start_agent(store: Store, s: dict, timeout: int = 90, tab: str | None = None
             raise
         waiting = answer_trust(pane, entry.entry, Path(s["cwd"]), timeout, label=name)
         if not waiting:
-            with store.write() as tx:
+            from .sessions import settle  # after the agent started: noting it never makes the opening fail (2.3)
+
+            def trusted(tx):
                 tx.event("session.trusted", name, f"answered {entry.entry}'s folder trust question for {s['cwd']}")
+            settle(store, trusted)
     if not waiting:
         screen = _until_started(pane, entry.entry, timeout)
         if unseen(entry.entry, screen):

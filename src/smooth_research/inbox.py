@@ -852,6 +852,15 @@ class Rules:
 
 
 
+# Items that only report (design 2026-11-30 bugfix 010-012, 2.5): listed in rl inbox, the pack and rl status, but
+# they open no session, are not typed into a pane and do not stop a turn; the rest are work.
+REPORT_TYPES = frozenset({"cleanup-worktree"})
+
+
+def work(items: list[Item]) -> list[Item]:
+    return [i for i in items if i.type not in REPORT_TYPES]
+
+
 def all_items(tx: Tx, config: dict) -> list[Item]:
     return Rules(tx, config).run()
 

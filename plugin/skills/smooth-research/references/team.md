@@ -84,8 +84,10 @@ user's, listed in `{{rl}} status`.
 `agents.beat_seconds` it redraws `docs/research.html` when the records changed (or every `agents.page_minutes`),
 types into open idle sessions the items they were not told of (a notice that did not get through, items the
 coordinator's pane held back, a job past its expected end), reminds once of an item waiting longer than
-`agents.deadlines`, and records sessions at a dialog. It opens, claims and closes nothing and changes no research
-record. When it is not running, nothing stops: `{{rl}} view` draws the page, `{{rl}} inbox` shows what waits.
+`agents.deadlines`, and records sessions at a dialog. It opens a session only when work did not reach it (no
+session open, the oldest untold work item two beats old; never the coordinator or the tree builder, never one closed
+with `{{rl}} session close`: close it that way to keep it closed). It claims and closes nothing and changes no
+research record. When it is not running, nothing stops: `{{rl}} view` draws the page, `{{rl}} inbox` shows what waits.
 
 ## Subagents
 

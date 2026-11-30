@@ -7,9 +7,13 @@ Each beat:
    past its expected end), and reminds it once of an item waiting longer than agents.deadlines;
 3. notes a session at a dialog (needs_decision); the to-do rules give that to the coordinator (to the user, for the
    coordinator's own dialog).
-It opens no session, claims nothing, closes no session, finishes no merge, switches no model and clears no context.
-It writes only the sessions' told, reminded and needs_decision (with the bookkeeping that tells the user's typing in
-the coordinator's pane from ours), its heartbeat file and the research page. A beat that finds the lock taken is
+4. opens the session of a recipient whose work did not reach it: work items not told to it, the oldest waiting two
+   beats, no session open and no live agent, not closed by hand (rl session close), not the user, the coordinator or
+   the tree builder (design 2026-11-30 bugfix 010-012, 2.4). An opening that fails is not tried again for ten
+   minutes. Items that only report (inbox.REPORT_TYPES) open nothing and are not typed.
+It claims nothing, closes no session, finishes no merge, switches no model and clears no context. It writes only the
+sessions' told, reminded and needs_decision (with the bookkeeping that tells the user's typing in the coordinator's
+pane from ours), the sessions it opens, its state files and the research page. A beat that finds the lock taken is
 skipped; the observer does not stop for it. When it stops, research goes on: commands tell the sessions themselves.
 
 Its state files have one writer each (design 2026-11-30, 4.2): observer.json, the identity of the resident observer
@@ -263,6 +267,42 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     return None
 
 
+OPEN_RETRY_S = 600  # an opening that failed is not tried again for this long (other recipients go on)
+_open_failed: dict[str, float] = {}  # session name -> when the observer's opening of it failed (this process)
+
+
+def reopen(store: Store, by_to: dict[str, list[inbox.Item]]) -> list[str]:
+    """Open the sessions whose work did not reach them (design 2026-11-30 bugfix 010-012, 2.4). Whether the agent
+    lives is asked outside any transaction (sessions.live ends a record whose pane is gone); the opening's own write
+    checks again that nothing changed."""
+    config = store.project.config
+    wait_s = 2 * agents_value(config, "beat_seconds")
+    out = []
+    for name, its in sorted(by_to.items()):
+        if name in ("user", "coordinator") or name in TALKS_WITH_USER:
+            continue
+        if time.monotonic() - _open_failed.get(name, -OPEN_RETRY_S) < OPEN_RETRY_S:
+            continue
+        with store.read() as tx:
+            if sessions.hand_closed(tx, name):
+                continue
+            last = sessions.latest_row(tx, name)
+            told = (last or {}).get("told") or {}
+            late = [i for i in its if i.key() not in told and inbox.minutes_since(i.since) * 60 >= wait_s]
+        if not late:
+            continue
+        s, _, _ = sessions.live(store, name)
+        if s is not None:
+            continue
+        with store.read() as tx:
+            last = sessions.latest_row(tx, name)
+        said = sessions.open_session(store, name, expect=(last or {}).get("id", ""))
+        if said.startswith("could not open"):
+            _open_failed[name] = time.monotonic()
+        out.append(f"opened by the observer: {said}" if ": opened" in said or "pane was started" in said else said)
+    return out
+
+
 def beat(store: Store) -> dict:
     """One pass: tell, remind, note dialogs, redraw."""
     config = store.project.config
@@ -272,7 +312,7 @@ def beat(store: Store) -> dict:
             items = inbox.all_items(tx, config)
             opened = [s for s in tx.all("Session") if s["status"] == "open"]
         by_to: dict[str, list[inbox.Item]] = {}
-        for it in items:
+        for it in inbox.work(items):  # what only reports is not typed (2.5)
             if it.to != "user":
                 by_to.setdefault(it.to, []).append(it)
         opened.sort(key=lambda s: s["name"] == "coordinator")  # what the others hear may be news to it
@@ -283,6 +323,7 @@ def beat(store: Store) -> dict:
                 out = f"{s['name']}: {exc.message}"
             if out:
                 done.append(out)
+        done += reopen(store, by_to)
     _redraw(store)
     return {"actions": done, "summary": "\n".join(done) or "nothing to do"}
 

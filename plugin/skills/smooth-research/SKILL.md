@@ -78,8 +78,9 @@ draws it; the observer redraws it while it runs).
   command that ends their work (accepting or cancelling its task), only while idle.
 - `{{rl}} watch` is the optional observer (`{{rl}} resume` starts it): it redraws the research page, delivers
   notices that did not get through to open idle sessions, reminds once of what waits longer than
-  `agents.deadlines`, and reports sessions at a dialog. It changes no record and opens no session; research goes on
-  without it.
+  `agents.deadlines`, reports sessions at a dialog, and opens the session of one whose work did not reach it (not
+  the coordinator or the tree builder, not one closed with `{{rl}} session close`). It changes no research record;
+  research goes on without it.
 
 ## Where things are
 

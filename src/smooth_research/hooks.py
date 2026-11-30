@@ -25,6 +25,7 @@ from .roles import ENV_SESSION, TALKS_WITH_USER
 from .util import RLError, now_utc
 
 NOTICE = "[smooth-research]"
+HOOK_BUDGET_S = 20.0  # a hook notes what it handed over within this, well inside the hosts' hook timeouts
 SHOWN = 4  # items handed over at once (13: at most four, one line each); the rest are in rl inbox
 
 
@@ -118,7 +119,7 @@ def _out(event: str, text: str) -> dict:
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
-def _untold(event: dict):
+def _untold(event: dict, work_only: bool = True):
     """(store, session record, items not told yet) for the session rl opened here, or None."""
     name = os.environ.get(ENV_SESSION)
     if not name:
@@ -132,7 +133,7 @@ def _untold(event: dict):
         s = sessions.open_record(tx, name)
         if s is None:  # opened by hand (rl session open --print): no record of what it was told
             return None
-        items = sessions.untold(tx, project.config, name, s)
+        items = sessions.untold(tx, project.config, name, s, work_only)
     return store, s, items
 
 
@@ -155,7 +156,7 @@ def stop(host: str, raw: str) -> dict:
         if not items:
             return {}
         from .sessions import mark_told
-        mark_told(store, s["id"], items, "handed over by the Stop hook")
+        mark_told(store, s["id"], items, "handed over by the Stop hook", budget=HOOK_BUDGET_S)
         return {"decision": "block",
                 "reason": f"{NOTICE} New since you last looked (rl inbox lists all):\n{_lines(items)}\n"
                           "Handle these, then end your turn."}
@@ -173,7 +174,7 @@ def user_prompt(host: str, raw: str) -> dict:
         return {}
     try:
         prompt = str(event.get("prompt") or "")
-        found = _untold(event)
+        found = _untold(event, work_only=False)  # the user hears of reports too (2.5)
         if not found:
             return {}
         store, s, items = found
@@ -184,7 +185,7 @@ def user_prompt(host: str, raw: str) -> dict:
         if not items:
             return {}
         from .sessions import mark_told
-        mark_told(store, s["id"], items, "added to the user's prompt")
+        mark_told(store, s["id"], items, "added to the user's prompt", budget=HOOK_BUDGET_S)
         return _out("UserPromptSubmit", f"{NOTICE} Also new for you since you last looked (rl inbox lists all):\n"
                                         f"{_lines(items)}")
     except RLError:

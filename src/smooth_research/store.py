@@ -452,8 +452,9 @@ class Store:
             yield Tx(txn, False, self.actor, self.project)
 
     @contextmanager
-    def write(self) -> Iterator[Tx]:
-        """One atomic write: everything inside commits together or not at all."""
+    def write(self, timeout: float | None = None) -> Iterator[Tx]:
+        """One atomic write: everything inside commits together or not at all. timeout: how long to wait for the
+        lock (LOCK_TIMEOUT_S by default)."""
         if self.read_only:
             raise RLError("READ_ONLY", "this command records something, and --read-only writes nothing: nothing was "
                                        "written")
@@ -462,7 +463,7 @@ class Store:
             raise RLError("UNSUPPORTED", f"this project was written by a newer smooth-research (record format "
                                          f"{self.newer}; this CLI writes {SCHEMA_VERSION}): it can still be read, "
                                          "but writes need the newer plugin. Update the plugin; nothing was written")
-        with self._lock(exclusive=True), self._open(write=True) as db, db.write() as txn:
+        with self._lock(exclusive=True, timeout=timeout), self._open(write=True) as db, db.write() as txn:
             tx = Tx(txn, True, self.actor, self.project)
             meta = tx.meta()
             found = meta.get("schema_version")

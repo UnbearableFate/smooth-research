@@ -28,6 +28,7 @@ from __future__ import annotations
 import os
 import shlex
 import socket
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -95,21 +96,45 @@ def open_record(tx: Tx, name: str) -> dict | None:
     return live[-1] if live else None
 
 
-def untold(tx: Tx, config: dict, name: str, s: dict | None) -> list[inbox.Item]:
-    """The session's items it was not told of yet."""
+def untold(tx: Tx, config: dict, name: str, s: dict | None, work_only: bool = True) -> list[inbox.Item]:
+    """The session's items it was not told of yet: its work items (2.5), or all of them."""
     told = (s or {}).get("told") or {}
-    return [i for i in inbox.for_recipient(tx, config, name) if i.key() not in told]
+    mine = inbox.for_recipient(tx, config, name)
+    return [i for i in (inbox.work(mine) if work_only else mine) if i.key() not in told]
 
 
-def mark_told(store: Store, sid: str, items: list[inbox.Item], how: str) -> None:
+NOTICE_BUDGET_S = 90.0  # how long the writes that note what a notice did may wait for the store, in all (2.3)
+
+
+def settle(store: Store, write, budget: float = NOTICE_BUDGET_S) -> bool:
+    """One write that notes an external effect already done (a pane started, a prompt typed): tried again while the
+    store is busy, within budget seconds in all, never the effect itself (design 2026-11-30 bugfix 010-012, 2.3).
+    write(tx) gets everything it writes decided before the first try, so a retry writes the same. False when the
+    budget ran out."""
+    deadline = time.monotonic() + budget
+    while True:
+        left = deadline - time.monotonic()
+        try:
+            with store.write(timeout=max(left, 0.5)) as tx:
+                write(tx)
+            return True
+        except RLError as exc:
+            if exc.code != "LOCKED" or time.monotonic() >= deadline:
+                return False
+
+
+def mark_told(store: Store, sid: str, items: list[inbox.Item], how: str, budget: float = NOTICE_BUDGET_S) -> bool:
+    """Note the items as told the session; False when the store stayed busy for the whole budget."""
     stamp = now_utc()
-    with store.write() as tx:
+
+    def write(tx: Tx) -> None:
         s = tx.require(sid, "Session")
         told = dict(s.get("told") or {})
         told.update({i.key(): stamp for i in items})
         tx.update(sid, {"told": told})
         for i in items:
             tx.event("notice", i.subject, f"{i.type} to {s['name']}: {how}")
+    return settle(store, write, budget)
 
 
 # -- choosing a model and a folder ------------------------------------------------------------------------------
@@ -391,24 +416,38 @@ TYPE_TRIES = 3  # notices of one item typed and not taken up before the commands
 SUBMIT_MS = 8_000
 
 
+UNRECORDED = "told (typed at {stamp}, confirmed) but the record of it could not be written; it may be told once more"
+
+
 def type_items(store: Store, s: dict, pane: str, items: list[inbox.Item], text: str | None = None,
-               tell: bool = True) -> str | None:
+               tell: bool = True, count: bool = True) -> str | None:
     """Type the items (or text) into the pane and wait until herdr sees the agent take it up; None then (the items
     noted as told, unless tell is False: a reminder of items told already), else why not. Typed and not taken up
     (llm-opt bugfix design 2): nothing is noted as told, a notice event names each item, and the next command or
-    observer beat types it again, up to TYPE_TRIES times; the hooks hand it over all the same."""
+    observer beat types it again, up to TYPE_TRIES times; the hooks hand it over all the same. count False: a
+    reminder outside that count (it writes no 'typed, not taken up' event). The writes after typing wait within
+    the notice budget and are never a reason to type again (design 2026-11-30 bugfix 010-012, 2.3)."""
     status, why = herdr.submit(pane, text or notice_text(items), timeout_ms=SUBMIT_MS)
     if status == "refused":
         return why
-    with store.write() as tx:
-        tx.update(s["id"], {"last_prompt_at": now_utc()})
-        if status == "unconfirmed":
+    stamp = now_utc()
+
+    def noted(tx: Tx) -> None:
+        tx.update(s["id"], {"last_prompt_at": stamp})
+        if status == "unconfirmed" and count:
             for key, i in {i.key(): i for i in items}.items():  # once per item per submission
                 tx.event("notice", i.subject, f"{key} to {s['name']}: {NOT_TAKEN} ({why})")
+        elif status == "unconfirmed":  # a reminder outside the count (a usage limit's end, the disk)
+            for key, i in {i.key(): i for i in items}.items():
+                tx.event("notice", i.subject, f"{key} to {s['name']}: reminder not confirmed ({why})")
+    if not settle(store, noted):
+        if status == "unconfirmed":
+            return f"typed at {stamp[11:19]}, not confirmed ({why}), and the record of it could not be written"
+        return UNRECORDED.format(stamp=stamp[11:19])
     if status == "unconfirmed":
         return f"typed but not taken up ({why}); the observer or the next command types it again"
-    if items and tell:
-        mark_told(store, s["id"], items, "typed")
+    if items and tell and not mark_told(store, s["id"], items, "typed"):
+        return UNRECORDED.format(stamp=stamp[11:19])
     return None
 
 
@@ -461,9 +500,9 @@ def wake(store: Store, name: str, open_it: bool = True) -> str:
             return f"{name}: being started by another command; it reads its pack when it is up"
         if s is None:
             with store.read() as tx:
-                items = inbox.for_recipient(tx, store.project.config, name)
+                items = inbox.work(inbox.for_recipient(tx, store.project.config, name))
             if not items:
-                return f"{name}: nothing waits on it"
+                return f"{name}: no work waits on it"
             if not open_it:
                 return f"{name}: has work but no open session (rl session open {name})"
             return open_session(store, name, items)
@@ -505,9 +544,34 @@ def wake_all(store: Store, names: list[str]) -> list[str]:
 # -- opening and closing -----------------------------------------------------------------------------------------
 
 
-def open_session(store: Store, name: str, items: list[inbox.Item] | None = None) -> str:
+def hand_closed(tx: Tx, name: str) -> bool:
+    """Whether the session's last closing was rl session close (closed by hand) and nothing opened it since: the
+    observer leaves it closed (design 2026-11-30 bugfix 010-012, 2.4). A pane closed in herdr reads as gone."""
+    closed = [e for e in tx.all("Event", type="session.closed", entity_id=name)]
+    opened = [e for e in tx.all("Event", type="session.opened", entity_id=name)]
+    if not closed or closed[-1]["summary"] != "closed by hand":
+        return False
+    return not opened or opened[-1]["seq"] < closed[-1]["seq"]
+
+
+def latest_row(tx: Tx, name: str) -> dict | None:
+    rows = tx.all("Session", name=name)
+    return rows[-1] if rows else None
+
+
+def undelivered(tx: Tx, config: dict, name: str) -> list[inbox.Item]:
+    """The work items of a session that has none open, not told to its last one."""
+    told = (latest_row(tx, name) or {}).get("told") or {}
+    return [i for i in inbox.work(inbox.for_recipient(tx, config, name)) if i.key() not in told]
+
+
+def open_session(store: Store, name: str, items: list[inbox.Item] | None = None,
+                 expect: str | None = None) -> str:
     """Open a session in its own herdr tab: the first usable entry of its role (or the one of its earlier
-    conversation, which it goes on with), in its folder; its first prompt says who it is and to read its pack."""
+    conversation, which it goes on with), in its folder; its first prompt says who it is and to read its pack.
+    expect (the observer's opening, design 2026-11-30 bugfix 010-012, 2.4): the id of the session record the
+    observer saw last ('' for none); the opening is made only when, in its own write, that is still the latest,
+    the session was not closed by hand and work not told to it still waits."""
     actor = parse(name)
     with store.read() as tx:
         rows = tx.all("Session", name=name)
@@ -515,7 +579,7 @@ def open_session(store: Store, name: str, items: list[inbox.Item] | None = None)
         if live_rows:
             return f"{name}: runs already ({live_rows[-1].get('herdr_pane') or 'being started'})"
         earlier = next((o for o in reversed(rows) if o.get("host_session_id")), None)
-        items = items if items is not None else inbox.for_recipient(tx, store.project.config, name)
+        items = items if items is not None else inbox.work(inbox.for_recipient(tx, store.project.config, name))
     entry = choose_entry(store, actor.role, prefer=(earlier or {}).get("entry"))
     if entry is None:
         return f"could not open {name}: no usable model entry for the {actor.role} (models.{actor.role})"
@@ -523,6 +587,13 @@ def open_session(store: Store, name: str, items: list[inbox.Item] | None = None)
     with store.write() as tx:
         if open_record(tx, name):  # opened meanwhile by another command: that one runs
             return f"{name}: being started by another command"
+        if expect is not None:
+            last = latest_row(tx, name)
+            if (last or {}).get("id", "") != expect or hand_closed(tx, name):
+                return f"{name}: changed meanwhile; not opened"
+            items = undelivered(tx, store.project.config, name)
+            if not items:
+                return f"{name}: nothing undelivered any more; not opened"
         cwd, moved = place(store, tx, name)
         if moved:  # its conversation is bound to a folder that is gone; a new one reads its pack (009 design 2.3)
             resume = None
@@ -532,7 +603,8 @@ def open_session(store: Store, name: str, items: list[inbox.Item] | None = None)
                                   "effort": entry.effort, "status": "open", "cwd": cwd,
                                   "conversations": 1 + sum(o.get("conversations") or 0 for o in rows)})
         tx.event("session.opened", name, f"{entry} in {cwd}" + (f", going on with {resume}" if resume else "")
-                 + (f" ({moved}; a new conversation)" if moved else ""))
+                 + (f" ({moved}; a new conversation)" if moved else "")
+                 + (f" by the observer (undelivered {items[0].key()})" if expect is not None and items else ""))
     try:
         started = launch.start_agent(store, s, resume=resume)
     except RLError as exc:
@@ -540,18 +612,29 @@ def open_session(store: Store, name: str, items: list[inbox.Item] | None = None)
             tx.update(sid, {"status": "ended", "ended_at": now_utc()})
             tx.event("session.failed", name, exc.message[:300])
         return f"could not open {name}: {exc.message[:300]}; remedy: rl session open {name}"
-    with store.write() as tx:
-        tx.update(sid, {"herdr_tab": started["tab"], "herdr_pane": started["pane"],
-                        "host_session_id": started["host_session"], "needs_decision": started["waiting"],
-                        "last_active_at": now_utc()})
-        s = tx.require(sid, "Session")
+    bind = {"herdr_tab": started["tab"], "herdr_pane": started["pane"], "host_session_id": started["host_session"],
+            "needs_decision": started["waiting"], "last_active_at": now_utc()}
+
+    def bound_it(tx: Tx) -> None:
+        tx.update(sid, bind)
+    unbound = not settle(store, bound_it)  # the pane is started: noting it never starts another (2.3)
+    s = {**s, **bind}
     if started["waiting"]:
-        return f"{name}: opened, waits at a dialog ({started['waiting'][:200]})"
+        return f"{name}: opened, waits at a dialog ({started['waiting'][:200]})" + (
+            "; the record of its pane could not be written" if unbound else "")
+    if unbound:  # herdr reuses pane ids: type only into the agent that is still this session's own
+        pane, info = launch.bound(store, s)
+        if info is None or info.get("agent_status") == "blocked":
+            return (f"{name}: its pane was started ({started['pane']}) but the record of it could not be written; "
+                    "its first prompt was not typed (the pane no longer shows its agent ready); rl session open "
+                    f"{name} finds it again")
     rl = launch.rl_command(store.project)
     first = (f"{NOTICE} You are {name}. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
              "waits on you. ") + (f"({moved}.) " if moved else "") + " | ".join(notice_line(i) for i in items[:3])
     why = type_items(store, s, started["pane"], items, first)
-    return f"{name}: opened ({entry})" + ("" if why is None else f"; its first prompt was not typed ({why})")
+    head = (f"{name}: its pane was started ({started['pane']}) but the record of it could not be written; "
+            if unbound else f"{name}: opened ({entry})")
+    return head + ("" if why is None else f"; its first prompt: {why}")
 
 
 def close(store: Store, name: str, why: str, force: bool = False) -> str:

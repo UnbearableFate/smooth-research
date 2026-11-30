@@ -142,7 +142,7 @@ def _run_on(store: Store, focus: bool = False) -> list[str]:
         if not problem:
             with store.read() as tx:
                 items = inbox.all_items(tx, store.project.config)
-            done += [w for w in sessions.wake_all(store, sorted({i.to for i in items if i.to != "user"}))
+            done += [w for w in sessions.wake_all(store, sorted({i.to for i in inbox.work(items) if i.to != "user"}))
                      if not w.endswith(": told already")]
     done.append(watch.start(store))
     return done

@@ -178,7 +178,7 @@ compute:
 
 ### 观察者（可选）
 
-观察者是一个只读的循环（`rl watch run`），在自己的 herdr tab（标签 `rl watch`）里运行。`rl resume` 在它没在运行时启动它（`rl watch start` 也可以单独启动），`rl watch once` 立刻走一拍。它不改研究记录（任务、审核、决定、运行），不开会话，不认领，不关会话，不收尾合并，不换模型，不清上下文；它写的只有会话记录里的 `told`、`needs_decision`、心跳文件和研究页。它停了研究照常进行，只是少了下面这些。
+观察者是一个只读的循环（`rl watch run`），在自己的 herdr tab（标签 `rl watch`）里运行。`rl resume` 在它没在运行时启动它（`rl watch start` 也可以单独启动），`rl watch once` 立刻走一拍。它不改研究记录（任务、审核、决定、运行），不认领，不关会话，不收尾合并，不换模型，不清上下文；它写的只有会话记录里的 `told`、`reminded`、`needs_decision`，它补开的会话，它自己的状态文件和研究页。只有一种情形它打开会话：工作没送到（见下面第 4 条）。它停了研究照常进行，只是少了下面这些。
 
 | 键 | 默认值 | 含义 |
 |---|---|---|
@@ -194,10 +194,11 @@ compute:
 每一拍做这些事：
 
 1. 记录变了（`data_version` 变了）或者距上次超过 `page_minutes` 时，重画 `docs/research.html`。没有观察者时用 `rl view` 生成；页面写明生成于何时。
-2. 对每个开着、空闲的会话，把还没告诉过它的事项打给它：命令没送到的，给协调者暂缓的，以及到点才出现的（例如作业过了预计结束时间还没有结果，`job-overdue`）；等得超过 `agents.deadlines` 的再提醒一次。往协调者 pane 里打字的规则同上面的“交接和通知”。接收方没开会话的，不替它打开，只在 `rl status` 里列出。
+2. 对每个开着、空闲的会话，把还没告诉过它的事项打给它：命令没送到的，给协调者暂缓的，以及到点才出现的（例如作业过了预计结束时间还没有结果，`job-overdue`）；等得超过 `agents.deadlines` 的再提醒一次。往协调者 pane 里打字的规则同上面的“交接和通知”。只报告的事项（`cleanup-worktree`）不打字、不开会话。
 3. 记下停在对话框的会话（`needs_decision`）。
-4. 写心跳 `research/state/observer.json`：进程号和启动时间、跑的代码（build、rl）、启动参数和窗格。只有常驻的 `rl watch run` 写它；启动观察者的命令写 `observer-launch.json`，重画页面的写 `page.json`。
-5. 项目选定的 rl（`research/state/rl`，见第 6 节）变了，连续两拍都不同，就用选定的 rl 按原来的参数重新执行自己。跟不上的旧观察者由 `rl resume` 停掉、在原窗格里用选定的 rl 重新启动。
+4. 补开工作没送到的会话：它有没告诉过它的工作事项、最早一条已等了两拍、没有开着的会话也没有活着的同名 agent、最近一次不是用 `rl session close` 关掉的、不是协调者或建树者时，观察者像命令一样打开它（事件 `session.opened ... by the observer`）。在 herdr 里直接关掉的 pane 看起来和崩溃一样，会被补开；不想让它再开，用 `rl session close`。打开失败的，十分钟内不再试，不影响别的。
+5. 写心跳 `research/state/observer.json`：进程号和启动时间、跑的代码（build、rl）、启动参数和窗格。只有常驻的 `rl watch run` 写它；启动观察者的命令写 `observer-launch.json`，重画页面的写 `page.json`。
+6. 项目选定的 rl（`research/state/rl`，见第 6 节）变了，连续两拍都不同，就用选定的 rl 按原来的参数重新执行自己。跟不上的旧观察者由 `rl resume` 停掉、在原窗格里用选定的 rl 重新启动。
 
 同一时刻只走一拍：每一拍持有 `research/state/watch.lock`，抢不到锁就跳过这一拍，不退出。每一拍都重读配置。
 
