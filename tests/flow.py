@@ -39,13 +39,15 @@ def ok(result) -> str:
     return out
 
 
-def items(store: Store, who: str) -> list[inbox.Item]:
+def items(store: Store, who: str, reports: bool = False) -> list[inbox.Item]:
+    """The recipient's to-do items; the ones that only report (a worktree to clean up) with reports=True."""
     with store.read() as tx:
-        return inbox.for_recipient(tx, store.project.config, who)
+        found = inbox.for_recipient(tx, store.project.config, who)
+    return found if reports else inbox.work(found)
 
 
-def types(store: Store, who: str) -> list[str]:
-    return [i.type for i in items(store, who)]
+def types(store: Store, who: str, reports: bool = False) -> list[str]:
+    return [i.type for i in items(store, who, reports)]
 
 
 def worktree(store: Store, tid: str) -> Path:

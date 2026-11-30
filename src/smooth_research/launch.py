@@ -79,6 +79,29 @@ def redact(screen: str) -> str:
     return PRIVATE.sub(r"\1 (not quoted)", screen)
 
 
+# A host stopped by its usage limit says so at the bottom of its pane (design 2026-11-30 bugfix 010-012, 5.1). The
+# texts are the hosts' own (Claude Code 2.1: "You've hit your limit", "... session limit", "... weekly limit", the
+# monthly spend limit, older "usage limit reached"; Codex 0.17: "You've hit your usage limit"); the recovered text is
+# what Claude Code types itself when the limit resets.
+LIMITED = {"claude": re.compile(r"You[’']ve hit your (?:[\w-]+ )*limit|usage limit reached|limit reached\s*[·∙|]",
+                                re.IGNORECASE),
+           "codex": re.compile(r"You[’']ve hit your usage limit", re.IGNORECASE)}
+RECOVERED = re.compile(r"usage limit has reset|limit has reset", re.IGNORECASE)
+LIMIT_LINES = 12  # how far up from the bottom of the pane a limit's text counts
+
+
+def limited(host: str | None, screen: str) -> str | None:
+    """The limit text at the bottom of the pane when the host shows it and no recovery below it; else None."""
+    pattern = LIMITED.get(host or "")
+    lines = [x for x in screen.splitlines() if x.strip()][-LIMIT_LINES:]
+    if pattern is None or not lines:
+        return None
+    hit = max((n for n, x in enumerate(lines) if pattern.search(x)), default=None)
+    if hit is None or any(RECOVERED.search(x) for x in lines[hit:]):
+        return None
+    return " ".join(lines[hit].split())[:300]
+
+
 def unseen(host: str | None, screen: str) -> str | None:
     """The dialog at the bottom of the screen that herdr does not recognize as one, if any: never while the host
     shows its prompt box, and not text quoted higher up in the transcript (Codex trial, 11-25)."""

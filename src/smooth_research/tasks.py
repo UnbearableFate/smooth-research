@@ -793,6 +793,15 @@ def cleanup_waits(tx: Tx, project, task: dict) -> list[str]:
     return waits
 
 
+def removal_text(tid: str, path) -> str:
+    """How an accepted task's worktree is removed, when the records know of nothing left to do there."""
+    return (f"{tid}'s worktree {path}: the records know of no merge check, job or result handling left there. "
+            f"The acceptor decides whether to remove it: git worktree remove {path} (no --force; it removes "
+            f"ignored files such as .venv too; first make sure no session or background process still works "
+            f"there; the branch {gitops.branch_name(tid)} stays). If git refuses (submodules, changes, "
+            "untracked files), look at the worktree and its submodules and keep what is needed")
+
+
 def worktree_hint(store: Store, tid: str) -> list[str]:
     """The lines about an accepted task's worktree for its acceptor (009 design 2.3): what the records still have
     to do there, or the command that removes it with what to look at first; the registered results read from it.
@@ -814,11 +823,7 @@ def worktree_hint(store: Store, tid: str) -> list[str]:
         out.append(f"keep {tid}'s worktree {path} for now (the acceptor decides): still to do there: "
                    + "; ".join(waits))
     else:
-        out.append(f"{tid}'s worktree {path}: the records know of no merge check, job or result handling left there. "
-                   f"The acceptor decides whether to remove it: git worktree remove {path} (no --force; it removes "
-                   f"ignored files such as .venv too; first make sure no session or background process still works "
-                   f"there; the branch {gitops.branch_name(tid)} stays). If git refuses (submodules, changes, "
-                   "untracked files), look at the worktree and its submodules and keep what is needed")
+        out.append(removal_text(tid, path))
     if read_here:
         out.append(f"registered results read from {tid}'s worktree (keep a copy elsewhere or confirm they are not "
                    f"needed; all {len(read_here)}): " + "; ".join(read_here))

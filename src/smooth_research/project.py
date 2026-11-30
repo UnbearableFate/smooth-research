@@ -61,7 +61,8 @@ DEFAULT_CONFIG: dict = {
         "tree": ["claude:claude-opus-5-5@high", "codex:gpt-6.2-astra@xhigh"],
     },
     "agents": {"args": {"claude": ["--permission-mode", "auto"], "codex": [], "pi": []}, "beat_seconds": 60,
-               "user_quiet_minutes": 3, "heartbeat_minutes": 5, "page_minutes": 15, "deadlines": {"default": 20}},
+               "user_quiet_minutes": 3, "heartbeat_minutes": 5, "page_minutes": 15, "deadlines": {"default": 20},
+               "health_minutes": 5, "disk_min_gb": 20, "disk_min_percent": 5},
     "limits": {"envelope_lines": [0.8, 1.0, 1.5], "reviews_per_round": 2},
     "usage": {"switch_left_percent": 10},
     "compute": {"coordinator": "local", "default": "local", "repository": "none", "tests": "local",
@@ -214,7 +215,8 @@ def config_warnings(config: dict) -> list[str]:
             except RLError as exc:
                 out.append(f"{CONFIG_NAME}: models.{role}: {exc.message}; it is skipped")
     agents = config.get("agents") if isinstance(config.get("agents"), dict) else {}
-    for key in ("beat_seconds", "user_quiet_minutes", "heartbeat_minutes", "page_minutes"):
+    for key in ("beat_seconds", "user_quiet_minutes", "heartbeat_minutes", "page_minutes", "health_minutes",
+                "disk_min_gb", "disk_min_percent"):
         value = agents.get(key)
         if value is not None and not (_minutes(value) and value > 0):
             out.append(f"{CONFIG_NAME}: agents.{key} must be a positive number, not {value!r}; using "

@@ -249,6 +249,7 @@ def test_the_whole_way_to_the_phase_report(project, rl):
     flow.concluded(project, rl)
     c = "coordinator"
     assert types(project, c) == ["hypothesis-conclusion"]
+    assert types(project, c, reports=True) == ["hypothesis-conclusion", "cleanup-worktree"]  # T-0002's worktree
     out = ok(rl("inbox", "--item", "1", who=c))
     assert "decision D-0003 (final): supported" in out and "conclusion review RV-0002 passed" in out
     ok(rl("task", "accept", "T-0001", who=c))

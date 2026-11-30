@@ -13,8 +13,8 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, pack, page, refs, research,
-               reviews, runs, snapshot, tasks, upgrade, usage, verify, watch)
+from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, observe, pack, page, refs,
+               research, reviews, runs, snapshot, tasks, upgrade, usage, verify, watch)
 from .project import constraint_tiers, find_project
 from .roles import Actor, current, need
 from .schema import ENUMS, LINKABLE, PAPER_ASSESSMENTS, TASK_DONE
@@ -259,6 +259,14 @@ def status_lines(store: Store) -> list[str]:
         items = inbox.all_items(tx, store.project.config)
         lines = [f"project {store.project.root} · data_version {tx.meta().get('data_version')}"]
         lines += watch.status_lines(store)
+        stopped = observe.limit_lines(store, items)
+        if stopped:
+            lines.append("stopped by a usage limit (the observer saw it in the pane; it resumes by itself or when "
+                         "you continue it):")
+            lines += stopped
+        host = observe.health_line(store)
+        if host:
+            lines.append(host)
         work = [t for t in tx.all("Task") if t["kind"] in ("tree", "hypothesis", "phase") and t["state"]
                 not in TASK_DONE]
         lines.append("now:")
@@ -281,10 +289,10 @@ def status_lines(store: Store) -> list[str]:
             later = sorted({rec["id"] for rec, f in every if not any(f is g for _, g in flagged)})
             lines.append(f"  {len(every) - len(flagged)} settled later: rl show {' '.join(later[:6])}")
         opened = {x["name"]: x for x in tx.all("Session") if x["status"] == "open"}
-        idle = sorted({i.to for i in items if i.to not in opened and i.to != "user"})
+        idle = sorted({i.to for i in inbox.work(items) if i.to not in opened and i.to != "user"})
         lines.append(f"work but no open session ({len(idle)}):")
         lines += [f"  {n}: rl session open {n} (or rl resume)" for n in idle]
-        over = sorted(n for n in opened if n not in {i.to for i in items} and sessions.finished(tx, n))
+        over = sorted(n for n in opened if n not in {i.to for i in inbox.work(items)} and sessions.finished(tx, n))
         lines.append(f"work ended, session still open ({len(over)}):")
         lines += [f"  {n}: rl session close {n}" for n in over]
         missed = {n: c for n, c in sessions.not_taken_up_all(tx).items() if n in opened}
@@ -302,6 +310,10 @@ def status_lines(store: Store) -> list[str]:
             lines += [f"  {x['name']}: {x['needs_decision'][:200]}" + (" (yours to answer)" if x["name"] ==
                                                                        "coordinator" else "") for x in dialogs]
         lines += compute_lines(tx, store.project)
+        unused = compute.unused_stages(tx)
+        if unused:
+            lines.append(f"staged sources no attempt uses (by the records; {len(unused)}):")
+            lines += [f"  {src} on {res}: rl compute steps --cleanup {res}" for res, src in unused[:10]]
         reports = [a for a in tx.all("Ask", kind="report")]
         since = reports[-1]["created_at"] if reports else ""
         new = [t for t in tx.all("Task", kind="hypothesis") if t["state"] == "accepted"

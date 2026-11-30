@@ -857,6 +857,12 @@ def cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
     return out
 
 
+def unused_stages(tx) -> list[tuple[str, str]]:
+    """(resource, source) of the staged sources whose attempts are all ended and disposed of in the records."""
+    recorded = _recorded_tests(tx)
+    return sorted(key for key, group in _stages(tx).items() if all(_done(a, recorded) for a in group))
+
+
 def cleanup(store: Store, name: str | None = None) -> dict:
     """rl compute steps --cleanup [resource]: every staged source in the records, and how to remove the ones whose
     attempts are all ended and disposed of (read-only: it prints, the agent runs them on the host)."""

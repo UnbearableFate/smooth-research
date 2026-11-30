@@ -11,9 +11,16 @@ Each beat:
    beats, no session open and no live agent, not closed by hand (rl session close), not the user, the coordinator or
    the tree builder (design 2026-11-30 bugfix 010-012, 2.4). An opening that fails is not tried again for ten
    minutes. Items that only report (inbox.REPORT_TYPES) open nothing and are not typed.
+5. notes the sessions stopped by their host's usage limit (the pane says so; observer-limits.json), types nothing
+   else into them, and reminds one once of the work still waiting when the limit has passed (design 2026-11-30
+   bugfix 010-012, 5.1);
+6. every agents.health_minutes, samples this machine's disks and load (health.json) and tells the coordinator once
+   when a disk gets fuller (5.2). rl status and the page show both; a cleanup of an accepted task's worktree is a
+   report item of the to-do rules (5.3).
 It claims nothing, closes no session, finishes no merge, switches no model and clears no context. It writes only the
 sessions' told, reminded and needs_decision (with the bookkeeping that tells the user's typing in the coordinator's
-pane from ours), the sessions it opens, its state files and the research page. A beat that finds the lock taken is
+pane from ours), the sessions it opens, its state files (observer-limits.json and health.json among them) and the
+research page. A beat that finds the lock taken is
 skipped; the observer does not stop for it. When it stops, research goes on: commands tell the sessions themselves.
 
 Its state files have one writer each (design 2026-11-30, 4.2): observer.json, the identity of the resident observer
@@ -37,7 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from . import gitops, herdr, inbox, launch, sessions, upgrade
+from . import gitops, herdr, inbox, launch, observe, sessions, upgrade
 from .project import ENV_PROJECT, agents_value, deadline_minutes
 from .roles import TALKS_WITH_USER
 from .store import Store
@@ -306,18 +313,27 @@ def reopen(store: Store, by_to: dict[str, list[inbox.Item]]) -> list[str]:
 def beat(store: Store) -> dict:
     """One pass: tell, remind, note dialogs, redraw."""
     config = store.project.config
-    done = []
+    done: list[str] = []
+    opened: list[dict] = []
+    by_to: dict[str, list[inbox.Item]] = {}
+    stopped: set[str] = set()
     if herdr.problem() is None:
         gitops.warm(store)
         with store.read() as tx:
             items = inbox.all_items(tx, config)
             opened = [s for s in tx.all("Session") if s["status"] == "open"]
-        by_to: dict[str, list[inbox.Item]] = {}
         for it in inbox.work(items):  # what only reports is not typed (2.5)
             if it.to != "user":
                 by_to.setdefault(it.to, []).append(it)
         opened.sort(key=lambda s: s["name"] == "coordinator")  # what the others hear may be news to it
+        try:
+            seen, stopped = observe.limits(store, opened, by_to)
+            done += seen
+        except RLError as exc:
+            done.append(f"usage limits: {exc.message}")
         for s in opened:
+            if s["name"] in stopped:  # stopped by its usage limit: nothing typed until it has passed (5.1)
+                continue
             try:
                 out = look(store, s, by_to.get(s["name"], []))
             except RLError as exc:  # one session's trouble does not stop the beat for the others
@@ -325,6 +341,10 @@ def beat(store: Store) -> dict:
             if out:
                 done.append(out)
         done += reopen(store, by_to)
+    try:
+        done += observe.health(store, opened, by_to, stopped)
+    except RLError as exc:
+        done.append(f"host health: {exc.message}")
     _redraw(store)
     return {"actions": done, "summary": "\n".join(done) or "nothing to do"}
 

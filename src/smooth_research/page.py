@@ -167,13 +167,33 @@ def constraints_panel(store: Store) -> str:
             f"<pre class=\"gl\">{esc(text)}</pre>")
 
 
+def observer_banner(store: Store, items) -> str:
+    """What the observer saw that stops or threatens the work (design 2026-11-30 bugfix 010-012, 5.1-5.2): sessions
+    stopped by a usage limit and this machine's disks; nothing when all is well."""
+    from . import observe
+    stopped = observe.limit_lines(store, items)
+    host = observe.health_line(store)
+    rows = []
+    if stopped:
+        rows.append("<p><b>用量上限停住的会话</b>（观察者在 pane 上看到）：</p><ul>"
+                    + "".join(f"<li class=\"mono\">{esc(x.strip())}</li>" for x in stopped) + "</ul>")
+    if host and "low:" in host:
+        rows.append(f"<p><b>磁盘</b>：<span class=\"mono\">{esc(host)}</span></p>")
+    elif host:
+        rows.append(f"<p class=\"mono\" style=\"opacity:.7\">{esc(host)}</p>")
+    if not rows:
+        return ""
+    alert = " draft" if stopped or (host and "low:" in host) else ""
+    return f"<section class=\"panel{alert}\" aria-label=\"观察者\">{''.join(rows)}</section>\n"
+
+
 def render(store: Store) -> str:
     c = collect(store)
     hyps, exps, tasks = c["hyps"], c["exps"], c["tasks"]
     by_id = {t["id"]: t for t in tasks}
     now = datetime.now(timezone.utc)
     every = agents_value(store.project.config, "page_minutes")
-    draft = draft_panel(store)
+    draft = observer_banner(store, c["items"]) + draft_panel(store)
 
     # -- tree data for page-main.js ------------------------------------------------------------------------------
     def item(hid: str) -> list:

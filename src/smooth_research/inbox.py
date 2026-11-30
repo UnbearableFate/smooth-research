@@ -309,6 +309,27 @@ class Rules:
                  f"{m[:12]} has no passing test", cmd=f"rl task test {t['id']}", since=self.since([t["id"]]),
                  frm="cli", note=merge_check_steps(self.project, t, m))
 
+    def cleanup_worktree(self, t: dict) -> None:
+        """An accepted task's worktree that the records need nothing from any more (design 2026-11-30 bugfix
+        010-012, 5.3): reported to its acceptor (to the coordinator when the acceptor's session is closed); it
+        leaves once the directory is gone or a reason to keep it appears. It only reports (REPORT_TYPES)."""
+        from . import gitops
+        from .tasks import _results_in, cleanup_waits, decider, removal_text
+        if self.project is None or not t.get("worktree"):
+            return
+        path = gitops.worktree_path(self.project, t["id"])
+        if not path.is_dir() or cleanup_waits(self.tx, self.project, t):
+            return
+        here, maybe = _results_in(self.tx, self.project, t, path)
+        if here or maybe:  # the acceptance's own hint asks the acceptor to look at those
+            return
+        to = decider(t)
+        if to != "coordinator" and not any(s["name"] == to and s["status"] == "open" for s in self.sessions):
+            to = "coordinator"
+        self.add(type="cleanup-worktree", to=to, subject=t["id"], ask=f"remove {t['id']}'s worktree if nothing in "
+                 "it is needed", cmd=f"git worktree remove {path}", since=t.get("accepted_at") or self.since([t["id"]]),
+                 frm="cli", note=removal_text(t["id"], path))
+
     def researcher_tasks(self) -> None:
         for t in self.tasks:
             if t["kind"] not in ("execute", "prep"):
@@ -378,6 +399,7 @@ class Rules:
                                               or t.get("conclusion")))
             elif t["state"] == "accepted":
                 self.merge_check(t)
+                self.cleanup_worktree(t)
             elif t["state"] == "blocked":
                 self.add(type=f"{t.get('block_reason') or 'design'}-block", to=sci, subject=t["id"],
                          extra={"rev": t["revision"]},  # blocked again later: news again
@@ -866,7 +888,9 @@ def all_items(tx: Tx, config: dict) -> list[Item]:
 
 
 def for_recipient(tx: Tx, config: dict, who: str) -> list[Item]:
-    return [i for i in all_items(tx, config) if i.to == who]
+    """The recipient's items, the work first and what only reports after it."""
+    mine = [i for i in all_items(tx, config) if i.to == who]
+    return sorted(mine, key=lambda i: i.type in REPORT_TYPES)
 
 
 def recipients(tx: Tx, config: dict, types: tuple[str, ...]) -> list[str]:
@@ -988,7 +1012,7 @@ def unwatched(tx: Tx, config: dict) -> list[str]:
 
 
 ABOUT_SESSIONS = ("task-cancelled", "task-taken", "session-needs-decision")  # items about a session, not a record
-AFTER_ACCEPTANCE = ("merge-check", "merge-failed")  # items on an accepted task: its merge commit (1.3)
+AFTER_ACCEPTANCE = ("merge-check", "merge-failed", "cleanup-worktree")  # items on an accepted task (1.3; 010-012, 5.3)
 
 
 def leftovers(tx: Tx, config: dict) -> list[str]:
