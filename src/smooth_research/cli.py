@@ -32,12 +32,17 @@ READ_ONLY = {"status": None, "session": ("list",), "show": None, "history": None
              "run": ("show",)}
 
 
+def _writes(args) -> bool:
+    """The command may write records, files or caches (what --read-only refuses)."""
+    actions = READ_ONLY.get(args.command, ())
+    return actions is not None and getattr(args, "action", None) not in actions
+
+
 def _check_read_only(args) -> None:
     """rl --read-only refuses up front a command that would write records, files or caches; the ones it runs open
     the records without upgrading them or creating anything (Store.read_only)."""
-    actions = READ_ONLY.get(args.command, ())
     action = getattr(args, "action", None)
-    if actions is not None and action not in actions:
+    if _writes(args):
         what = " ".join(x for x in (args.command, action) if x)
         raise RLError("READ_ONLY", f"rl {what} writes (records, files or caches), and --read-only writes nothing. "
                                    "It reads with status, show, history, tree, doctor, inbox, pack, refs and the "
@@ -118,7 +123,7 @@ def _run_on(store: Store, focus: bool = False) -> list[str]:
     records, open the coordinator, tell every session with work what it was not told (opening the ones not open),
     start the observer. An interrupted acceptance is its acceptor's to-do (rl task accept finishes it)."""
     from . import sessions
-    done = [x for x in [watch.retire_older(store)] if x]
+    done = [x for x in [watch.retire_older(store), watch.replace_stale(store)] if x]
     try:
         if tasks.repair_candidates(store):
             done.append("candidate branches of older merge-test jobs brought back to the records")
@@ -153,6 +158,8 @@ def cmd_start(args):
     made = research.start_project(project, args.plan, args.title)  # its warnings include the configuration's
     store = Store(project, "user")
     done = [made["summary"]]
+    if launch.own_rl() and not launch.unusable(launch.own_rl()):  # the project runs on the rl that started it
+        launch.write_pin(project, launch.own_rl())
     if args.prompt is not None:
         from . import tree
         done.append(tree.ask(store, args.prompt, "user"))
@@ -247,8 +254,7 @@ def status_lines(store: Store) -> list[str]:
     with store.read() as tx:
         items = inbox.all_items(tx, store.project.config)
         lines = [f"project {store.project.root} · data_version {tx.meta().get('data_version')}"]
-        lines.append("observer: " + ("running" if watch.alive(store) else "not running (optional; rl resume starts "
-                                                                          "it, rl view redraws the page)"))
+        lines += watch.status_lines(store)
         work = [t for t in tx.all("Task") if t["kind"] in ("tree", "hypothesis", "phase") and t["state"]
                 not in TASK_DONE]
         lines.append("now:")
@@ -404,9 +410,32 @@ def cmd_digest(args):
 
 def cmd_upgrade(args):
     store = _store(args)
+    if args.use_this:
+        return _use_this(store)
     if args.move:
         return upgrade.move(store, *args.move)
     return upgrade.report(store, args.note)
+
+
+def _use_this(store: Store) -> dict:
+    """rl upgrade --use-this (design 2026-11-30, 4.2): the project runs on this rl from now on. Never forwarded
+    (bin/rl), so this rl also upgraded the records when it opened them."""
+    me = launch.own_rl()
+    if not me:
+        raise RLError("INVALID", "rl upgrade --use-this chooses the plugin bin/rl that runs it: run it as "
+                                 "<plugin>/bin/rl upgrade --use-this")
+    why = launch.unusable(me)
+    if why:
+        raise RLError("INVALID", f"{why}: rl upgrade --use-this chooses a plugin's bin/rl")
+    before, _ = launch.read_pin(store.project)
+    launch.write_pin(store.project, me)
+    was = f", was {before}" if before and before != me else ""
+    with store.write() as tx:
+        tx.event("project.rl", None, f"the project runs on {me} (build {upgrade.build()}){was}")
+    report = upgrade.report(store)
+    head = (f"the project runs on {me} (build {upgrade.build()}) from now on: every rl, hook and the observer "
+            f"forward to it{was}")
+    return {**report, "summary": head + "\n" + report["summary"]}
 
 
 def cmd_watch(args):
@@ -793,6 +822,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("upgrade", cmd_upgrade, "after a plugin update: the record format, what to adjust")
     sp.add_argument("--note")
     sp.add_argument("--move", nargs=2, metavar=("OLD", "NEW"))
+    sp.add_argument("--use-this", action="store_true",
+                    help="run the project on this plugin's rl from now on (research/state/rl): every rl, hook and "
+                         "the observer forward to it")
     sp = add("watch", cmd_watch, "the observer (optional, read-only): run (the loop), once (one beat), start (in "
                                  "its own herdr tab)")
     sp.add_argument("action", nargs="?", choices=["run", "once", "start"], default="run")
@@ -1148,6 +1180,7 @@ def _accept_global_options_everywhere(parser: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    launch.take_arrived()  # the bin/rl that forwarded here: read once, inherited by no child process
     args = build_parser().parse_args(argv)
     try:
         if args.read_only:
@@ -1163,6 +1196,11 @@ def main(argv: list[str] | None = None) -> int:
         return 3 if exc.code in CONFLICT_CODES else 1
     warnings = list(getattr(args, "config_warnings", None) or [])
     store = getattr(args, "store", None)
+    if store is not None and not store.read_only and _writes(args):
+        try:  # the first command that writes records chooses this rl when the project has no usable choice
+            launch.ensure_pin(store.project)
+        except Exception:
+            pass
     if store is not None and isinstance(result, dict) and (result.get("wake") or result.get("close")):
         result["notified"] = handoff(store, args, result)
     if args.command == "hook" or args.json:

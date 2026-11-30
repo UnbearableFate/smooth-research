@@ -15,6 +15,9 @@
 # with uv from the plugin's pinned package, one per plugin build, by the first command that needs it (the
 # session-start hook starts that in the background; `rl setup` rebuilds it). Builds run one at a time.
 # `rl setup --link` writes ~/.local/bin/rl, which runs the installed plugin's rl, so `rl` works in any terminal.
+#
+# A project runs on one rl: the one it chose in research/state/rl (rl start, rl upgrade --use-this, else the first
+# command that writes records). Every bin/rl and the link forward to it before doing anything (below).
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(dirname -- "$here")
@@ -52,6 +55,7 @@ need_uv() {
   exit 2
 }
 
+# >>> finding the project and its rl (copied as it is into the rl that rl setup --link writes)
 option() {  # the value of option $1 (--opt VALUE or --opt=VALUE) among the remaining arguments
   opt=$1
   shift
@@ -72,11 +76,6 @@ flag() {  # option $1 is among the remaining arguments
   return 1
 }
 
-at_least() {  # version $1 >= version $2 (major.minor)
-  awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, ".")
-    exit !(x[1] + 0 > y[1] + 0 || (x[1] + 0 == y[1] + 0 && x[2] + 0 >= y[2] + 0)) }'
-}
-
 find_project() {  # the research project of this command: --project, $SMOOTH_RESEARCH_PROJECT, else the nearest
   # directory with smooth-research.yaml above the working directory, looked up in the main checkout when the
   # working directory is in a linked git worktree (a researcher's)
@@ -95,6 +94,68 @@ find_project() {  # the research project of this command: --project, $SMOOTH_RES
     d=$(dirname -- "$d")
   done
 }
+
+subcommand() {  # the command word among the arguments (global options may come before it)
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --project|--as) shift ;;
+      -*) ;;
+      *) printf '%s\n' "$1"; return 0 ;;
+    esac
+    [ "$#" -gt 0 ] && shift
+  done
+  return 1
+}
+
+forwardable() {  # every command goes to the rl the project chose, except the ones that choose it or make it:
+  # rl start and rl upgrade --use-this run on the rl called (it also upgrades the records), init and setup too
+  case $(subcommand "$@" || true) in
+    start|init|setup) return 1 ;;
+    upgrade) if flag --use-this "$@"; then return 1; fi ;;
+  esac
+  return 0
+}
+
+pinned_rl() {  # the bin/rl the project of this command chose (research/state/rl), when it is a plugin's bin/rl:
+  # executable, with its package where bin/rl looks for it (the directory above bin/ holds pyproject.toml, else
+  # the one above that, as in a source checkout's plugin/)
+  pp=$(find_project "$@") || return 1
+  pin=$(sed -n 1p "$pp/research/state/rl" 2>/dev/null) || return 1
+  [ -n "$pin" ] && [ -f "$pin" ] && [ -x "$pin" ] || return 1
+  pr=$(dirname -- "$(dirname -- "$pin")")
+  pk=$pr
+  [ -f "$pk/pyproject.toml" ] || pk=$(dirname -- "$pr")
+  [ -f "$pk/src/smooth_research/cli.py" ] || return 1
+  printf '%s\n' "$pin"
+}
+# <<< finding the project and its rl
+
+at_least() {  # version $1 >= version $2 (major.minor)
+  awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, ".")
+    exit !(x[1] + 0 > y[1] + 0 || (x[1] + 0 == y[1] + 0 && x[2] + 0 >= y[2] + 0)) }'
+}
+
+# -- the rl the project chose (design 2026-11-30, 4.2) ------------------------------------------------------------
+# Before anything else (no environment is checked or built, stdin is not read): a command in a project that chose
+# another rl, of other code, goes to that rl with its arguments as they are. SMOOTH_RESEARCH_FORWARDED_FROM says it
+# came that way; it is read here and removed at once, so no child process inherits it, and a command that came that
+# way is never sent on again. The CLI reads where it came from once (SMOOTH_RESEARCH_ARRIVED_FROM).
+arrived_from=${SMOOTH_RESEARCH_FORWARDED_FROM-}
+unset SMOOTH_RESEARCH_FORWARDED_FROM
+SMOOTH_RESEARCH_ARRIVED_FROM=$arrived_from
+export SMOOTH_RESEARCH_ARRIVED_FROM
+self="$(CDPATH= cd -- "$here" && pwd -P)/rl"
+if [ -z "$arrived_from" ] && forwardable "$@" && pin=$(pinned_rl "$@"); then
+  pin_real="$(CDPATH= cd -- "$(dirname -- "$pin")" && pwd -P)/$(basename -- "$pin")"
+  pin_build=$(cat "$(dirname -- "$(dirname -- "$pin_real")")/.build-id" 2>/dev/null || echo dev)
+  # other code: another file that is not a build of the same source (two source checkouts always differ)
+  if [ "$pin_real" != "$self" ] &&
+     { { [ "$pin_build" = dev ] && [ "$build" = dev ]; } || [ "${pin_build%%-*}" != "${build%%-*}" ]; }; then
+    SMOOTH_RESEARCH_FORWARDED_FROM=$self
+    export SMOOTH_RESEARCH_FORWARDED_FROM
+    exec "$pin" "$@"
+  fi
+fi
 
 locked() {  # $1 lock directory, $2 readiness check, $3 build, $4 force|auto: one build at a time, then use it
   waited=0
@@ -207,9 +268,16 @@ link_rl() {  # write $bin_dir/rl: a small script that runs the installed plugin'
   cat > "$link.tmp.$$" <<LINK
 #!/bin/sh
 $link_mark
-# It runs the rl of the installed smooth-research plugin, looked up on every call, so a plugin update needs no new
-# link: Claude Code's (installed_plugins.json), else the newest Codex one, else the rl that wrote this file.
+# In a research project that chose its rl (research/state/rl), it runs that one, found as bin/rl finds it; else the
+# rl of the installed smooth-research plugin, looked up on every call, so a plugin update needs no new link: Claude
+# Code's (installed_plugins.json), else the newest Codex one, else the rl that wrote this file.
 set -eu
+LINK
+  sed -n '/^# >>> finding the project/,/^# <<< finding the project/p' "$here/rl" >> "$link.tmp.$$"
+  cat >> "$link.tmp.$$" <<LINK
+if [ -z "\${SMOOTH_RESEARCH_FORWARDED_FROM-}" ] && forwardable "\$@" && pin=\$(pinned_rl "\$@"); then
+  exec "\$pin" "\$@"
+fi
 claude="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/plugins/installed_plugins.json"
 if [ -f "\$claude" ]; then
   found=\$(sed -n 's/.*"installPath": *"\([^"]*\/smooth-research\/[^"]*\)".*/\1/p' "\$claude" | while IFS= read -r p; do
@@ -230,7 +298,8 @@ exit 2
 LINK
   chmod +x "$link.tmp.$$"
   mv -f "$link.tmp.$$" "$link"
-  echo "wrote $link: rl now runs the installed plugin's rl (also after plugin updates)"
+  echo "wrote $link: rl now runs the rl a project chose in its research/state/rl, else the installed plugin's rl" \
+       "(also after plugin updates)"
   case ":$PATH:" in
     *":$bin_dir:"*) ;;
     *) echo "note: $bin_dir is not on PATH: add it (export PATH=\"$bin_dir:\$PATH\" in your shell profile)" ;;
@@ -256,9 +325,9 @@ Rebuild this plugin's Python environment, and the research project's own .venv w
 
 options:
   -h, --help  show this help and do nothing
-  --link      write ~/.local/bin/rl ($SMOOTH_RESEARCH_BIN/rl), a small script that runs the installed plugin's
-              rl, looked up on every call, so a plugin update needs no new link; a file there not written by
-              rl setup --link is left as it is
+  --link      write ~/.local/bin/rl ($SMOOTH_RESEARCH_BIN/rl), a small script that runs the rl a research
+              project chose (research/state/rl), else the installed plugin's rl, looked up on every call, so a
+              plugin update needs no new link; a file there not written by rl setup --link is left as it is
 HELP
         exit 0
         ;;

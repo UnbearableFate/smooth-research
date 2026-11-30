@@ -94,6 +94,7 @@ the plugin's path and asks it to):
 
 ```bash
 <plugin>/bin/rl setup --link            # writes ~/.local/bin/rl, which runs the installed plugin's rl
+<plugin>/bin/rl upgrade --use-this      # in a project: run it on this plugin (research/state/rl)
 ```
 
 The link looks the plugin up on every call (Claude Code's install first, then the newest Codex one), so a plugin
