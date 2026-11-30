@@ -21,6 +21,7 @@ class FakeHerdr:
         self.tabs: dict[str, str] = {}  # tab id -> label
         self.agents: dict[str, dict] = {}  # pane id -> {name, status, seq}
         self.prompts: list[tuple[str, str]] = []
+        self.deaf: set[str] = set()  # panes whose agent takes up nothing typed
 
     def call(self, *args, timeout=90):
         self.calls.append(args)
@@ -65,6 +66,8 @@ class FakeHerdr:
             if self.agents.get(rest[0], {}).get("agent_status") == "blocked":
                 raise RLError("HERDR", "blocked", herdr_code="agent_blocked")
             self.prompts.append((rest[0], rest[1]))
+            if rest[0] in self.deaf and "--wait" in rest:  # typed; the agent shows no reaction
+                raise RLError("HERDR", "stalled", herdr_code="agent_prompt_stalled")
             return {}
         raise AssertionError(f"unexpected herdr call {args}")
 
@@ -302,3 +305,32 @@ def test_nothing_is_typed_into_a_dialog_herdr_reports_as_idle(project, rl, fake,
     watch.beat(project)  # its own transcript quotes another's dialog: it takes prompts
     assert opened(project)[S].get("needs_decision") is None
     assert len(mine()) == 2 and "which arm first?" in mine()[-1]
+
+
+def test_a_notice_typed_and_not_taken_up_is_not_told_and_is_typed_again_three_times(project, rl, fake):
+    """llm-opt bugfix design 2 (002): herdr accepted the text, the agent never saw it, and it counted as told."""
+    flow.approved(project, rl)
+    s = opened(project)[S]
+    pane = s["herdr_pane"]
+    fake.deaf.add(pane)
+    mine = lambda: [t for p, t in fake.prompts if p == pane]  # noqa: E731
+    before = len(mine())
+    out = flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "which arm first?", who="coordinator"))
+    assert "typed but not taken up" in out and len(mine()) == before + 1
+    assert not [k for k in opened(project)[S].get("told") or {} if k.startswith("question:")]
+    with project.read() as tx:
+        [key] = [k for k in sessions.not_taken_up(tx, S) if k.startswith("question:")]
+    watch.beat(project)  # typed again by the observer
+    watch.beat(project)  # and a third time
+    assert len(mine()) == before + 3
+    with project.read() as tx:
+        assert sessions.not_taken_up(tx, S)[key] == 3
+    watch.beat(project)  # not typed any more
+    assert len(mine()) == before + 3
+    assert "did not take up notices" in sessions.wake(project, S)
+    assert len(mine()) == before + 3
+    status = flow.ok(rl("status"))
+    assert f"{S} did not take up notices" in status and "look at its pane" in status
+    # the hooks still hand it over: it is not told
+    with project.read() as tx:
+        assert key in {i.key() for i in sessions.untold(tx, project.project.config, S, opened(project)[S])}

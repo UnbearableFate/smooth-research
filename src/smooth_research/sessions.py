@@ -371,15 +371,53 @@ def _status(store: Store, s: dict, pane: str, info: dict) -> tuple[str, dict]:
     return status, s
 
 
-def type_items(store: Store, s: dict, pane: str, items: list[inbox.Item], text: str | None = None) -> str | None:
-    """Type the items (or text) into the pane; None once typed (they are noted as told), else why not."""
-    why = herdr.prompt(pane, text or notice_text(items))
-    if why is None:
-        with store.write() as tx:
-            tx.update(s["id"], {"last_prompt_at": now_utc()})
-        if items:
-            mark_told(store, s["id"], items, "typed")
-    return why
+NOT_TAKEN = "typed, not taken up"
+TYPE_TRIES = 3  # notices of one item typed and not taken up before the commands and the observer stop typing it
+SUBMIT_MS = 8_000
+
+
+def type_items(store: Store, s: dict, pane: str, items: list[inbox.Item], text: str | None = None,
+               tell: bool = True) -> str | None:
+    """Type the items (or text) into the pane and wait until herdr sees the agent take it up; None then (the items
+    noted as told, unless tell is False: a reminder of items told already), else why not. Typed and not taken up
+    (llm-opt bugfix design 2): nothing is noted as told, a notice event names each item, and the next command or
+    observer beat types it again, up to TYPE_TRIES times; the hooks hand it over all the same."""
+    status, why = herdr.submit(pane, text or notice_text(items), timeout_ms=SUBMIT_MS)
+    if status == "refused":
+        return why
+    with store.write() as tx:
+        tx.update(s["id"], {"last_prompt_at": now_utc()})
+        if status == "unconfirmed":
+            for i in items:
+                tx.event("notice", i.subject, f"{i.key()} to {s['name']}: {NOT_TAKEN} ({why})")
+    if status == "unconfirmed":
+        return f"typed but not taken up ({why}); the observer or the next command types it again"
+    if items and tell:
+        mark_told(store, s["id"], items, "typed")
+    return None
+
+
+def not_taken_up(tx: Tx, name: str) -> dict[str, int]:
+    """Item key -> how often a notice of it was typed into the session and not taken up."""
+    counts: dict[str, int] = {}
+    tail = f" to {name}: {NOT_TAKEN}"
+    for e in tx.all("Event", type="notice"):
+        key, sep, _ = (e.get("summary") or "").partition(tail)
+        if sep:
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def still_typed(tx: Tx, name: str, items: list[inbox.Item]) -> list[inbox.Item]:
+    """The items whose notices are still typed: not those typed TYPE_TRIES times without being taken up."""
+    counts = not_taken_up(tx, name)
+    return [i for i in items if counts.get(i.key(), 0) < TYPE_TRIES]
+
+
+def stopped_typing(tx: Tx, config: dict, name: str) -> list[str]:
+    """The keys of the session's waiting items no longer typed into it (rl status)."""
+    counts = not_taken_up(tx, name)
+    return [i.key() for i in inbox.for_recipient(tx, config, name) if counts.get(i.key(), 0) >= TYPE_TRIES]
 
 
 def wake(store: Store, name: str, open_it: bool = True) -> str:
@@ -416,6 +454,7 @@ def wake(store: Store, name: str, open_it: bool = True) -> str:
         status, s = _status(store, s, pane, info)
         with store.read() as tx:
             items = untold(tx, store.project.config, name, s)
+            typed = still_typed(tx, name, items)
         if status == "blocked":
             if name == "coordinator":
                 return f"{name} waits at a dialog ({(s.get('needs_decision') or '')[:200]}): the user answers it"
@@ -430,8 +469,11 @@ def wake(store: Store, name: str, open_it: bool = True) -> str:
                                                                                       "user_quiet_minutes"):
             who = "the coordinator" if name == "coordinator" else "the tree builder"
             return f"the user is talking to {who}: it gets the news when the user speaks next or when it ends its turn"
-        why = type_items(store, s, pane, items)
-        return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in items[:SHOWN]) if why is None else \
+        if not typed:
+            return (f"{name}: did not take up notices typed {TYPE_TRIES} times; not typed again (its hooks hand them "
+                    f"over; look at its pane)")
+        why = type_items(store, s, pane, typed)
+        return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in typed[:SHOWN]) if why is None else \
             f"could not notify {name}: {why}; it sees the items in rl inbox"
     except RLError as exc:
         return f"could not notify {name}: {exc.message[:300]}; remedy: rl session open {name} or rl resume"

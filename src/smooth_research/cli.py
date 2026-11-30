@@ -277,6 +277,12 @@ def status_lines(store: Store) -> list[str]:
         over = sorted(n for n in opened if n not in {i.to for i in items} and sessions.finished(tx, n))
         lines.append(f"work ended, session still open ({len(over)}):")
         lines += [f"  {n}: rl session close {n}" for n in over]
+        deaf = {n: sessions.stopped_typing(tx, store.project.config, n) for n in opened}
+        deaf = {n: keys for n, keys in deaf.items() if keys}
+        if deaf:
+            lines.append("not typed any more (typed and not taken up):")
+            lines += [f"  {n} did not take up notices ({', '.join(keys[:3])}): look at its pane" for n, keys in
+                      deaf.items()]
         dialogs = [x for x in opened.values() if x.get("needs_decision")]
         if dialogs:
             lines.append("at a dialog:")

@@ -171,6 +171,8 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
                                                                                           "user_quiet_minutes"):
         return None
     told, reminded = s.get("told") or {}, s.get("reminded") or {}
+    with store.read() as tx:  # what was typed TYPE_TRIES times and not taken up is typed no more (bugfix design 2)
+        items = sessions.still_typed(tx, name, items)
     new = [i for i in items if i.key() not in told]
     late = [i for i in items if i.key() in told and i.key() not in reminded
             and sessions._minutes(i.since) >= deadline_minutes(config, i.type)]
@@ -180,7 +182,7 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     if late:
         text = sessions.notice_text(late, " — waiting a while: handle them, or say in rl inbox why not, then end "
                                           "your turn.")
-        why = sessions.type_items(store, s, pane, [], text)
+        why = sessions.type_items(store, s, pane, late, text, tell=False)
         if why is None:
             stamp = now_utc()
             with store.write() as tx:
