@@ -13,3 +13,5 @@ wheels/
 .codegraph/
 ms-demo
 demos
+.claude
+.agents
