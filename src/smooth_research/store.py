@@ -437,6 +437,11 @@ class Store:
         with self._lock(exclusive=True), self._open(write=True) as db, db.write() as txn:
             tx = Tx(txn, True, self.actor, self.project)
             meta = tx.meta()
+            found = meta.get("schema_version")
+            if isinstance(found, int) and found > SCHEMA_VERSION:  # upgraded by a newer plugin since this one looked
+                raise RLError("UNSUPPORTED", f"this project was upgraded by a newer smooth-research meanwhile (record "
+                                             f"format {found}; this CLI writes {SCHEMA_VERSION}): writes need the "
+                                             "newer plugin. Update the plugin; nothing was written")
             yield tx
             tx.set_meta(data_version=meta["data_version"] + 1, updated_at=now_utc())
             txn.commit()

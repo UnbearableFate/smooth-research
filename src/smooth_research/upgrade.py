@@ -80,9 +80,26 @@ def _v6(tx: "Tx") -> list[str]:
 # The migrations from schema 5 on, in order (schema 5 is the oldest format opened: design 10.4). A change of the
 # record format adds its migration here and freezes a fixture of the format it upgrades from
 # (tests/fixtures/projects/schema-<n>).
+def _v7(tx: "Tx") -> list[str]:
+    """Schema 7 (llm-opt bugfix design 8.2): acceptance only merges (no test at delivery or acceptance), flags carry
+    what they are about, a finding may be closed in a later round (closed_in), a test record names the mainline it
+    ran on. New keys are optional. A task merging under the old rules gets its revision raised, so an old
+    acceptance process still running cannot write it (its revision check fails); its acceptor finishes it with rl
+    task accept (an acceptance-unfinished item)."""
+    out = []
+    for t in tx.all("Task"):
+        if t.get("merge_state") == "merging":
+            tx.update(t["id"], {"revision": t["revision"] + 1})
+            tx.event("task.upgrade", t["id"], f"merging under the schema 6 rules: revision {t['revision']} -> "
+                                               f"{t['revision'] + 1}; rl task accept {t['id']} finishes it")
+            out.append(f"{t['id']} was merging: its acceptor finishes it with rl task accept {t['id']}")
+    return out
+
+
 MIGRATIONS: list[Migration] = [
     Migration(6, "the plugin guides and records: limits removed, review rounds of two reviews, approval choices",
               _v6),
+    Migration(7, "acceptance only merges; flags say what they are about; findings closed in later rounds", _v7),
 ]
 
 

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 # The record format. A change that older records do not already satisfy raises it and adds a migration to
 # upgrade.MIGRATIONS; tests open the frozen project of every supported earlier version (tests/fixtures/projects/).
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # Projects made before the 2026-11 redesign (schema < 5) are not opened: they continue with the plugin that made
 # them (design 10.4; a one-time exception, 2026-11-25). Schema 5 projects are upgraded in place (upgrade.py).
 MIN_SCHEMA_VERSION = 5

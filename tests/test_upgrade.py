@@ -98,3 +98,40 @@ def test_a_later_format_upgrades_the_frozen_project_in_place_with_a_copy(tmp_pat
     assert rl("upgrade")[0] == 0  # nothing more to do the second time
     with Store(find_project(), "test").read() as tx:
         assert len([e for e in tx.all("Event") if e["type"] == "project.upgrade"]) == 1
+
+
+def test_schema_7_fences_a_task_merging_under_the_old_rules(tmp_path, rl, monkeypatch):
+    """llm-opt bugfix design 8.2, 1.5: a schema 6 task left merging gets its revision raised (an old acceptance
+    process still running fails its revision check) and is its acceptor's to-do."""
+    root, _ = restored("schema-6", tmp_path, monkeypatch)
+    with Store(find_project(str(root)), "test").write() as tx:
+        t = next(t for t in tx.all("Task") if t["state"] == "accepted" and t["kind"] == "execute")
+        tx.update(t["id"], {"state": "delivered", "merge_state": "merging", "merge_commit": None})
+        tx.set_meta(schema_version=6)
+        tid, rev = t["id"], t["revision"]
+    code, out, err = rl("upgrade")
+    assert code == 0, err
+    with Store(find_project(str(root)), "test").read() as tx:
+        assert tx.meta()["schema_version"] == schema.SCHEMA_VERSION
+        assert tx.require(tid)["revision"] == rev + 1
+        assert [e for e in tx.all("Event", entity_id=tid) if e["type"] == "task.upgrade"]
+    from smooth_research import inbox
+    store = Store(find_project(str(root)), "test")
+    with store.read() as tx:
+        todo = [i for i in inbox.all_items(tx, store.project.config) if i.subject == tid]
+    assert [i.type for i in todo] == ["acceptance-unfinished"], [(i.type, i.to) for i in todo]
+
+
+def test_a_write_after_a_newer_plugin_upgraded_meanwhile_is_refused(tmp_path, rl, monkeypatch):
+    """llm-opt bugfix design 8.2: the store checks the format again under the write lock."""
+    from smooth_research.util import RLError
+    root, _ = restored(LATEST, tmp_path, monkeypatch)
+    old = Store(find_project(str(root)), "old")
+    with old.read() as tx:
+        assert tx.meta()["schema_version"] == schema.SCHEMA_VERSION
+    with Store(find_project(str(root)), "new").write() as tx:  # a newer plugin's upgrade, after old looked
+        tx.set_meta(schema_version=schema.SCHEMA_VERSION + 1)
+    with pytest.raises(RLError) as err:
+        with old.write() as tx:
+            tx.set_meta(updated_at="x")
+    assert err.value.code == "UNSUPPORTED" and "meanwhile" in err.value.message
