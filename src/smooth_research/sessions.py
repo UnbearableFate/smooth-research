@@ -242,7 +242,7 @@ def exec_coordinator(store: Store) -> None:
                               "conversations": 1 + sum(o.get("conversations") or 0 for o in rows)})
         tx.event("session.opened", "coordinator", f"{entry} in a terminal in {root}"
                  + (f", going on with {resume}" if resume else ""))
-    rl = launch.rl_command()
+    rl = launch.rl_command(store.project)
     with store.read() as tx:
         items = inbox.for_recipient(tx, store.project.config, "coordinator")
     first = (f"{NOTICE} You are coordinator. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
@@ -486,7 +486,7 @@ def open_session(store: Store, name: str, items: list[inbox.Item] | None = None)
         s = tx.require(sid, "Session")
     if started["waiting"]:
         return f"{name}: opened, waits at a dialog ({started['waiting'][:200]})"
-    rl = launch.rl_command()
+    rl = launch.rl_command(store.project)
     first = (f"{NOTICE} You are {name}. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
              "waits on you. ") + " | ".join(notice_line(i) for i in items[:3])
     why = type_items(store, s, started["pane"], items, first)
@@ -606,7 +606,7 @@ def print_command(store: Store, name: str) -> str:
            **({"SMOOTH_RESEARCH_CHECKOUT": cwd} if cwd != str(store.project.root) else {})}
     return (f"cd {shlex.quote(cwd)} && " + " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()) + " "
             + " ".join(shlex.quote(a) for a in [adapters.EXECUTABLES[entry.entry], *[a for a in args if a]])
-            + f"   # then tell it: run `{launch.rl_command()} pack`")
+            + f"   # then tell it: run `{launch.rl_command(store.project)} pack`")
 
 
 def rows(store: Store) -> list[str]:

@@ -11,6 +11,12 @@ It opens no session, claims nothing, closes no session, finishes no merge, switc
 It writes only the sessions' told, reminded and needs_decision (with the bookkeeping that tells the user's typing in
 the coordinator's pane from ours), its heartbeat file and the research page. A beat that finds the lock taken is
 skipped; the observer does not stop for it. When it stops, research goes on: commands tell the sessions themselves.
+
+Its state files have one writer each (design 2026-11-30, 4.2): observer.json, the identity of the resident observer
+(rl watch run) with the code it runs; observer-launch.json, written by whoever launched it; page.json, when the page
+was drawn. The resident observer follows the rl the project chose (research/state/rl): after two beats that find
+it changed, it execs that rl with its own arguments. rl resume replaces an observer that cannot follow (one from
+before this, or one that did not follow within two beats).
 """
 
 from __future__ import annotations
@@ -20,13 +26,14 @@ import json
 import os
 import shlex
 import signal
+import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from . import herdr, inbox, launch, sessions
+from . import herdr, inbox, launch, sessions, upgrade
 from .project import ENV_PROJECT, agents_value, deadline_minutes
 from .roles import TALKS_WITH_USER
 from .store import Store
@@ -35,18 +42,59 @@ from .util import RLError, atomic_write, now_utc, parse_time
 LABEL = "rl watch"
 HEARTBEAT = "observer.json"  # this observer's own: a watcher from before schema 6 rewrites watch.json, keeping
 LEGACY_HEARTBEAT = "watch.json"  # whatever else it held, so the two never share one file
+LAUNCH = "observer-launch.json"  # written by whoever launched the observer: tab, pane, when, which rl
+PAGE = "page.json"  # when the research page was last drawn, and at which data_version
 GENERATION = 6  # the schema from which `rl watch` is this read-only observer; earlier watchers scheduled work
+LAUNCH_GRACE = 120  # seconds a launched observer has to write its first heartbeat before another is launched
+STOP_WAIT = 10  # seconds rl resume waits for an observer it replaces to exit
 
 
 def heartbeat_path(store: Store):
     return store.project.state_dir / HEARTBEAT
 
 
-def heartbeat(store: Store) -> dict | None:
+def _read(store: Store, name: str) -> dict | None:
     try:
-        return json.loads(heartbeat_path(store).read_text())
+        value = json.loads((store.project.state_dir / name).read_text())
     except (OSError, ValueError):
         return None
+    return value if isinstance(value, dict) else None
+
+
+def heartbeat(store: Store) -> dict | None:
+    return _read(store, HEARTBEAT)
+
+
+def launched(store: Store) -> dict | None:
+    return _read(store, LAUNCH)
+
+
+def proc_start(pid: int) -> str | None:
+    """When the process started (field 22 of /proc/<pid>/stat, in clock ticks since boot): with the pid, it names
+    one process (a pid is reused, its start time is not)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _proc_env(pid: int) -> dict[str, str]:
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return {}
+    pairs = (e.decode(errors="replace").split("=", 1) for e in raw.split(b"\0") if b"=" in e)
+    return {k: v for k, v in pairs}
+
+
+def _running(pid: int) -> bool:
+    """The process exists and is not a zombie waiting for its parent."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
 def alive(store: Store) -> bool:
@@ -216,28 +264,29 @@ def beat(store: Store) -> dict:
     return {"actions": done, "summary": "\n".join(done) or "nothing to do"}
 
 
-def write_heartbeat(store: Store, **values) -> None:
-    """The one writer of the heartbeat file: what it held, updated with values and the time of this beat."""
-    beat_info = {**(heartbeat(store) or {}), **values, "at": now_utc(), "pid": os.getpid(), "generation": GENERATION}
+def write_heartbeat(store: Store) -> None:
+    """The one writer of the heartbeat file, the resident observer (rl watch run): who it is (pid and start time),
+    the code it runs (build, rl), how it was started (argv) and where (pane), and the time of this beat."""
+    pid = os.getpid()
+    beat_info = {"pid": pid, "proc_start": proc_start(pid), "build": upgrade.build(), "rl": launch.own_rl(),
+                 "argv": sys.argv[1:], "pane": os.environ.get("HERDR_PANE_ID"), "at": now_utc(),
+                 "generation": GENERATION}
     atomic_write(heartbeat_path(store), json.dumps(beat_info).encode())
 
 
 def _redraw(store: Store) -> None:
-    """The page again when the records changed since it was drawn, or every agents.page_minutes; then the
-    heartbeat."""
+    """The page again when the records changed since it was drawn, or every agents.page_minutes (page.json)."""
     from . import page
-    beat_info = heartbeat(store) or {}
+    drawn = _read(store, PAGE) or {}
     with store.read() as tx:
         seq = tx.meta().get("data_version")
     every = agents_value(store.project.config, "page_minutes")
-    drawn = {}
-    if seq != beat_info.get("page_seq") or sessions._minutes(beat_info.get("page_at")) >= every:
+    if seq != drawn.get("page_seq") or sessions._minutes(drawn.get("page_at")) >= every:
         try:
             page.write(store)
-            drawn = {"page_seq": seq, "page_at": now_utc()}
         except RLError:
-            pass
-    write_heartbeat(store, **drawn)
+            return
+        atomic_write(store.project.state_dir / PAGE, json.dumps({"page_seq": seq, "page_at": now_utc()}).encode())
 
 
 # -- running it -----------------------------------------------------------------------------------------------
@@ -252,16 +301,37 @@ def _fresh(store: Store) -> Store:
         return store  # a configuration that does not read now: the last one that did
 
 
+def _follow(store: Store, mine: tuple[str | None, str], behind: int) -> int:
+    """The resident observer and the rl the project chose: how many beats in a row it found that rl different from
+    its own code; on the second, it execs that rl with its own arguments (a failed exec is said, and it goes on)."""
+    rl, build = mine
+    pin, _ = launch.read_pin(store.project)
+    if not rl or not pin or not launch.differs(rl, build, pin, launch.rl_build(pin)):
+        return 0
+    if behind + 1 < 2:
+        return behind + 1
+    print(f"{now_utc()} the project runs on {pin} (build {launch.rl_build(pin)}), this observer on {rl} (build "
+          f"{build}): starting it again on {pin}", flush=True)
+    try:
+        os.execv(pin, [pin, *sys.argv[1:]])
+    except OSError as exc:
+        print(f"{now_utc()} could not start {pin} ({exc}); going on with this code", flush=True)
+    return 0
+
+
 def run(store: Store, once: bool = False) -> dict:
     problem = herdr.problem()
     every = agents_value(store.project.config, "beat_seconds")
     print(f"{now_utc()} observing {store.project.root}: a beat every {every:g} s"
           + (f" (only the research page: {problem})" if problem else ""), flush=True)
     out: dict = {"summary": "nothing to do"}
+    mine, behind = (launch.own_rl(), upgrade.build()), 0
     while True:
         store = _fresh(store)  # the configuration as it is now: deadlines, quiet time, the beat itself
-        with beat_lock(store) as mine:
-            if mine:
+        if not once:
+            write_heartbeat(store)
+        with beat_lock(store) as mine_lock:
+            if mine_lock:
                 try:
                     out = beat(store)
                     if out["actions"]:
@@ -272,6 +342,8 @@ def run(store: Store, once: bool = False) -> dict:
                 return {"summary": "another beat runs now; this one is skipped"}
         if once:
             return out
+        write_heartbeat(store)
+        behind = _follow(store, mine, behind)
         try:
             time.sleep(agents_value(store.project.config, "beat_seconds"))
         except KeyboardInterrupt:  # the user stops it in its tab: no traceback
@@ -279,17 +351,163 @@ def run(store: Store, once: bool = False) -> dict:
             return {"summary": "stopped"}
 
 
+def _age(stamp: str | None) -> float:
+    try:
+        return (datetime.now(timezone.utc) - parse_time(stamp)).total_seconds()
+    except (TypeError, ValueError):
+        return float("inf")
+
+
 def start(store: Store) -> str:
-    """Run the observer in its own herdr tab, unless one runs (its heartbeat is fresh)."""
+    """Run the observer in its own herdr tab, unless one runs (its heartbeat is fresh) or one was launched less
+    than two minutes ago and has not written its first heartbeat yet."""
     problem = herdr.problem()
     if problem:
         return f"the observer was not started: {problem} (rl watch run in any terminal runs it)"
     if alive(store):
         return "the observer runs"
+    last, beat_info = launched(store), heartbeat(store) or {}
+    if last and _age(last.get("launched_at")) < LAUNCH_GRACE and (beat_info.get("at") or "") < last["launched_at"]:
+        return f"the observer is starting (launched at {last['launched_at'][11:19]} in tab {last.get('tab')})"
+    return _launch(store)
+
+
+def _launch(store: Store, pane: str | None = None) -> str:
+    """The observer, on the rl the project chose: in pane when it is still there (where the one it replaces ran),
+    else in a new tab of its own. Records the launch (observer-launch.json)."""
     root = store.project.root
-    made = herdr.new_tab("--cwd", str(root), "--label", LABEL, "--no-focus", "--env", f"{ENV_PROJECT}={root}",
-                         "--env", f"SMOOTH_RESEARCH_RL={launch.rl_command()}")
-    pane = made["root_pane"]["pane_id"]
-    herdr.call("pane", "run", pane, f"{shlex.quote(launch.rl_command())} watch run")
-    write_heartbeat(store, tab=made["tab"]["tab_id"])
-    return f"the observer started in tab {made['tab']['tab_id']}"
+    rl = launch.rl_command(store.project)
+    command = f"{shlex.quote(rl)} watch run"
+    info = herdr.get("pane", pane) if pane else None
+    if info is not None:
+        herdr.call("pane", "run", pane, command)
+        tab, where = info.get("tab_id"), f"pane {pane}"
+    else:
+        made = herdr.new_tab("--cwd", str(root), "--label", LABEL, "--no-focus", "--env", f"{ENV_PROJECT}={root}",
+                             "--env", f"{launch.ENV_RL}={rl}")
+        tab, pane = made["tab"]["tab_id"], made["root_pane"]["pane_id"]
+        herdr.call("pane", "run", pane, command)
+        where = f"tab {tab}"
+    atomic_write(store.project.state_dir / LAUNCH,
+                 json.dumps({"tab": tab, "pane": pane, "launched_at": now_utc(), "rl": rl}).encode())
+    return f"the observer started in {where}"
+
+
+def _ours(store: Store, pid) -> bool:
+    """pid is an `rl watch run` of this project (not this process)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    argv = _argv(pid)
+    return pid != os.getpid() and bool(argv) and _an_rl_watcher(argv) and _of_project(store, pid)
+
+
+def _scan(store: Store) -> list[int]:
+    """Every `rl watch run` of this project on this host."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit() and _running(int(entry.name)) and _ours(store, int(entry.name)):
+            found.append(int(entry.name))
+    return sorted(found)
+
+
+def _behind(store: Store, beat_info: dict, pin: str) -> tuple[int, str, str | None] | str | None:
+    """The running observer that does not run the project's rl and will not follow it by itself: (pid, what it
+    runs, its pane); a line when it cannot be told which process that is; None when there is none."""
+    if beat_info.get("proc_start"):  # this observer's heartbeat: the code it runs is in its environment
+        pid = beat_info.get("pid")
+        if not _ours(store, pid) or proc_start(int(pid)) != beat_info["proc_start"]:
+            return None  # gone, or the pid names another process now: start() launches one when it is stale
+        env = _proc_env(int(pid))
+        rl, build = env.get(launch.ENV_RL), env.get(upgrade.ENV_BUILD) or "dev"
+        if not rl or not launch.differs(rl, build, pin, launch.rl_build(pin)):
+            return None  # it runs the project's rl (also after it execed into it)
+        beat_s = agents_value(store.project.config, "beat_seconds")
+        if time.time() - launch.pin_changed_at(store.project) < 2 * beat_s + 30:
+            return None  # it follows by itself within two beats
+        return int(pid), f"{rl} (build {build})", beat_info.get("pane")
+    # a heartbeat from before (no build in it): that code does not follow; find its process
+    pid = beat_info.get("pid")
+    found = [int(pid)] if _ours(store, pid) else _scan(store)
+    if not found:
+        return None
+    if len(found) > 1:
+        return (f"several observers of this project run (pids {', '.join(map(str, found))}), none of them on the "
+                f"project's rl {pin}: stop them (kill <pid>), then rl resume starts one")
+    tab, pane = beat_info.get("tab"), None
+    if tab:
+        try:
+            pane = next((p["pane_id"] for p in herdr.call("pane", "list").get("panes") or []
+                         if p.get("tab_id") == tab), None)
+        except RLError:
+            pane = None
+    return found[0], "code from before the project chose its rl", pane
+
+
+def replace_stale(store: Store) -> str | None:
+    """rl resume (design 2026-11-30, 4.2): an observer that runs other code than the rl the project chose, and does
+    not follow it by itself, is stopped (SIGTERM, up to ten seconds) and started again on that rl, in its pane when
+    the pane is still there. Whatever fails is said; nothing else waits on it."""
+    pin, _ = launch.read_pin(store.project)
+    beat_info = heartbeat(store)
+    if not pin or not beat_info or not alive(store):
+        return None
+    try:
+        found = _behind(store, beat_info, pin)
+    except OSError:
+        return None
+    if found is None or isinstance(found, str):
+        return found
+    pid, runs, pane = found
+    problem = herdr.problem()
+    if problem:
+        return (f"the observer (pid {pid}) runs {runs}, not the project's rl {pin}; it was not replaced ({problem}): "
+                f"stop it (kill {pid}) and run `{pin} watch run`")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as exc:
+        return f"the observer (pid {pid}) runs {runs}, not the project's rl {pin}; could not stop it ({exc})"
+    deadline = time.monotonic() + STOP_WAIT
+    while _running(pid) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if _running(pid):
+        return (f"asked the observer (pid {pid}, running {runs}) to stop; it still runs after {STOP_WAIT} s: stop it "
+                f"(kill -9 {pid}), then rl resume starts it on {pin}")
+    if (heartbeat(store) or {}).get("pid") == pid:
+        heartbeat_path(store).unlink(missing_ok=True)  # its writer is gone
+    try:
+        started = _launch(store, pane)
+    except RLError as exc:
+        return f"stopped the observer (pid {pid}, running {runs}); starting it on {pin} failed: {exc.message}"
+    return f"stopped the observer (pid {pid}, running {runs}); {started} on {pin}"
+
+
+def status_lines(store: Store) -> list[str]:
+    """rl status: the observer (only as information) and the code it runs, and the rl the project runs on."""
+    beat_info = heartbeat(store) or {}
+    pin, why = launch.read_pin(store.project)
+    lines = []
+    if alive(store):
+        runs = (f" (build {beat_info.get('build')}, {beat_info.get('rl') or 'rl'})" if beat_info.get("proc_start")
+                else " (code from before the project chose its rl)")
+        lines.append("observer: running" + runs)
+    else:
+        last = launched(store)
+        if last and _age(last.get("launched_at")) < LAUNCH_GRACE and \
+                (beat_info.get("at") or "") < (last.get("launched_at") or ""):
+            lines.append(f"observer: starting (launched at {last['launched_at'][11:19]})")
+        else:
+            lines.append("observer: not running (optional; rl resume starts it, rl view redraws the page)")
+    if pin:
+        lines.append(f"project rl: {pin} (build {launch.rl_build(pin)})")
+        if alive(store) and beat_info.get("rl") and launch.differs(beat_info["rl"], beat_info.get("build") or "dev",
+                                                                  pin, launch.rl_build(pin)):
+            lines.append("  the observer runs other code: it starts again on the project's rl within two beats; "
+                         "rl resume replaces it when it does not")
+        elif alive(store) and not beat_info.get("proc_start"):
+            lines.append("  the observer runs code from before the project chose its rl: rl resume replaces it")
+    elif why:
+        lines.append(f"project rl: unusable ({why}): every rl runs its own code; <plugin>/bin/rl upgrade --use-this "
+                     "chooses one")
+    return lines

@@ -90,9 +90,118 @@ def unseen(host: str | None, screen: str) -> str | None:
     return next((d for d in UNSEEN.get(host or "", ()) if d in bottom), None)
 
 
-def rl_command() -> str:
-    """How sessions call rl: the plugin's bin/rl when the plugin started this process, else rl on PATH."""
-    return os.environ.get("SMOOTH_RESEARCH_RL") or "rl"
+# -- which rl the project uses (design 2026-11-30, 4.2) -----------------------------------------------------------
+# research/state/rl holds one line: the bin/rl of the plugin the project chose. Every bin/rl forwards to it before
+# doing anything (plugin/bin/rl); rl start and rl upgrade --use-this write it, and the first command that writes
+# records writes it when it is missing or unusable. A state file, not a record: no schema.
+PIN = "rl"
+ENV_RL = "SMOOTH_RESEARCH_RL"  # set by bin/rl to itself
+ENV_ARRIVED = "SMOOTH_RESEARCH_ARRIVED_FROM"  # set by bin/rl to the bin/rl that forwarded to it, read once
+ARRIVED_FROM: str | None = None  # the bin/rl that forwarded this command here (cli.main takes it from the env)
+
+
+def take_arrived() -> None:
+    """Read and remove the forwarding source from the environment, so no child process inherits it."""
+    global ARRIVED_FROM
+    ARRIVED_FROM = os.environ.pop(ENV_ARRIVED, None) or None
+
+
+def own_rl() -> str | None:
+    """The bin/rl that started this process, when a plugin's bin/rl did."""
+    return os.environ.get(ENV_RL) or None
+
+
+def pin_path(project) -> Path:
+    return project.state_dir / PIN
+
+
+def rl_build(rl: str) -> str:
+    """The build id of the plugin a bin/rl belongs to (its .build-id; 'dev' in a source checkout)."""
+    try:
+        return (Path(rl).resolve().parent.parent / ".build-id").read_text().strip() or "dev"
+    except OSError:
+        return "dev"
+
+
+def unusable(rl: str) -> str | None:
+    """Why rl is not a plugin's bin/rl (None when it is): executable, and its package found by the wrapper's own
+    rule (the directory above bin/ holds pyproject.toml, else the one above that: a source checkout's plugin/)."""
+    path = Path(rl)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return f"{rl} is not an executable file"
+    root = path.resolve().parent.parent
+    package = root if (root / "pyproject.toml").is_file() else root.parent
+    if not (package / "src" / "smooth_research" / "cli.py").is_file():
+        return f"{rl} is not the bin/rl of a smooth-research plugin (no src/smooth_research/cli.py beside it)"
+    return None
+
+
+def read_pin(project) -> tuple[str | None, str | None]:
+    """(the rl the project chose, None) when usable; (None, why not) when the file is there but unusable; (None,
+    None) when there is none."""
+    try:
+        rl = pin_path(project).read_text().splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None, None
+    if not rl:
+        return None, None
+    why = unusable(rl)
+    return (None, why) if why else (rl, None)
+
+
+def write_pin(project, rl: str) -> None:
+    from .util import atomic_write
+    atomic_write(pin_path(project), (rl + "\n").encode())
+
+
+def ensure_pin(project) -> str | None:
+    """A command that writes records: when the project has no usable choice yet, this rl becomes it."""
+    rl = own_rl()
+    if rl is None or unusable(rl) or read_pin(project)[0]:
+        return None
+    try:
+        write_pin(project, rl)
+    except OSError:
+        return None
+    return rl
+
+
+def differs(rl_a: str, build_a: str, rl_b: str, build_b: str) -> bool:
+    """Whether two bin/rl run different code, by the forwarding rule of bin/rl: the same file differs only when
+    rebuilt in place (its build id changed); two files differ unless they are builds of one source (the Claude and
+    Codex builds of one tree), and two source checkouts (both 'dev') always differ."""
+    from .upgrade import same_source
+    try:
+        same = Path(rl_a).resolve() == Path(rl_b).resolve()
+    except OSError:
+        same = rl_a == rl_b
+    if same:
+        return build_a != build_b
+    if build_a == "dev" and build_b == "dev":
+        return True
+    return not same_source(build_a, build_b)
+
+
+def pin_changed_at(project) -> float:
+    """When what the project's rl choice points at last changed: the choice itself, or the chosen plugin's build."""
+    rl, _ = read_pin(project)
+    times = []
+    for path in [pin_path(project)] + ([Path(rl).resolve().parent.parent / ".build-id"] if rl else []):
+        try:
+            times.append(path.stat().st_mtime)
+        except OSError:
+            pass
+    return max(times, default=0.0)
+
+
+def rl_command(project=None) -> str:
+    """How sessions call rl: the rl the project chose (research/state/rl) when it is usable, else the plugin's
+    bin/rl when the plugin started this process, else rl on PATH."""
+    if project is not None:
+        rl, _ = read_pin(project)
+        if rl:
+            return rl
+    return own_rl() or "rl"
 
 
 def decide(name: str) -> str:
@@ -112,7 +221,7 @@ def launch_args(store: Store, entry: adapters.Entry, kind: str, name: str, host_
         args = ["--model", entry.model, "--resume" if resume else "--session-id", host_session, "-n", name]
         args += ["--effort", entry.effort] if entry.effort else []
         args += ["--disallowedTools", "Edit,Write,NotebookEdit"] if kind == "reviewer" else []
-        args += ["--settings", json.dumps({"statusLine": usage.statusline_setting(rl_command())})]
+        args += ["--settings", json.dumps({"statusLine": usage.statusline_setting(rl_command(store.project))})]
     elif entry.entry == "codex":
         args = (["resume", host_session] if resume and host_session else []) + ["-m", entry.model]
         args += ["-c", f'model_reasoning_effort="{entry.effort}"'] if entry.effort else []
@@ -176,7 +285,7 @@ def own_tab(store: Store, s: dict) -> str | None:
 
 def new_tab(store: Store, s: dict) -> dict:
     """A herdr tab for a session, in its folder, with the environment that names its project, session and checkout."""
-    env = {ENV_PROJECT: str(store.project.root), "SMOOTH_RESEARCH_RL": rl_command(), ENV_SESSION: s["name"],
+    env = {ENV_PROJECT: str(store.project.root), ENV_RL: rl_command(store.project), ENV_SESSION: s["name"],
            **({ENV_CHECKOUT: s["cwd"]} if s.get("cwd") and Path(s["cwd"]) != store.project.root else {})}
     return herdr.new_tab("--cwd", s["cwd"], "--label", herdr_name(store, s["name"]), "--no-focus",
                          *[a for k, v in env.items() for a in ("--env", f"{k}={v}")])

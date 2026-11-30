@@ -240,6 +240,16 @@ hook 也走这一步，所以 Claude 和 Codex 的 hook 都按选定那份代码
 
 防的损失：观察者、Codex 评审者和 Claude 会话按不同版本的规则工作（reviews_per_round），用户只能手动 kill 再重启；旧副本碰到新 schema 的项目会写不进去。一个状态文件、包装脚本开头的一次 exec、`rl upgrade` 的一个选项，就能让所有入口跑同一份代码。哪份代码是对的，插件判断不了（同一版本号下内容可能不同），所以切换交给用户的明确动作，不自动选。
 
+### 4.6 实现时的调整（2026-11-30）
+
+- **不转交的命令**：除了 `start` 和 `upgrade --use-this`，`init` 和 `setup` 也不转交。`init` 时还没有项目；`setup` 重建的是被调用的那份插件自己的环境、写的是它自己的链接，转交没有意义。命令词按跳过全局选项（`--project X`、`--as X`、`--json` 等）后的第一个词判断。
+- **来源怎么交给 CLI**：包装脚本读出 `SMOOTH_RESEARCH_FORWARDED_FROM` 后立即 unset，再导出 `SMOOTH_RESEARCH_ARRIVED_FROM` 给 Python；`cli.main` 一开始就把它从 `os.environ` 里取走（`launch.take_arrived`），子进程都不会继承。
+- **共用的找项目代码**：`option`、`flag`、`find_project`、`subcommand`、`forwardable`、`pinned_rl` 放在包装脚本里一段有标记的代码中，`rl setup --link` 写链接时把这一段原样复制进去，所以链接和包装脚本按同一套规则找项目和选定的 rl。链接在项目里直接 exec 选定的 rl（被选定的那份不会再转交给自己），找不到再用已安装的插件；`start`、`upgrade --use-this` 照旧走已安装的插件。
+- **“第一个会写记录的命令”**：按 `--read-only` 会拒绝的那些命令算（`cli._writes`），在命令成功之后写；`rl status`、`rl show` 这类只读命令即使不加 `--read-only` 也不写。
+- **`rl resume` 的“超过两拍”**：按选定记录和选定插件 `.build-id` 两个文件的修改时间算，距现在超过 `2 × beat_seconds + 30` 秒才替换新式心跳的观察者；旧式心跳（没有 build）的代码不会自己跟上，确认进程后直接替换。旧式心跳只有 `tab`，原窗格按 `pane list` 里该 tab 的窗格找。
+- **心跳文件**：`watch once` 和 `beat()` 不再写 `observer.json`，所以 `rl watch once` 之后 `alive()` 为假（原来为真，测试相应改了）。`page.json` 由重画页面的那一步写，`run` 和 `once` 都经过它，但只写页面的两个字段。
+- 测试在 `tests/test_pin.py`：包装脚本的测试用真实的 `plugin/bin/rl` 副本，每份的 Python 环境换成一个打印启动参数和环境的替身（放在 `bin/rl` 会 exec 的位置并标记 ready），不构建环境。
+
 ## 5. 005/006 已满足的标记不再列为未完成
 
 ### 5.1 做法：显示时现算，不改记录

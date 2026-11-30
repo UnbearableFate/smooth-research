@@ -19,6 +19,8 @@ opens its session. A notice is only a pointer; the facts are in the records, so 
 {{cli_note}}
 - In a project it runs on the project's `.venv` (made by `init`); elsewhere on its own (`{{rl}} setup` rebuilds).
 - `{{rl}} setup --link` (once) puts `rl` on PATH for terminals: `~/.local/bin/rl` runs the installed plugin's rl.
+- A project runs on one rl, the one in `research/state/rl`: every rl and hook forwards to it. `<plugin>/bin/rl
+  upgrade --use-this` switches the project to that plugin (the user's choice).
 - Commands print a short summary; `--json` the full records; `{{rl}} <command> --help` every flag.
 - After a plugin update the records are upgraded on first use (a copy of the old database is kept); `{{rl}}
   upgrade` lists what to adjust. Projects made before the 2026-11 redesign (record format below 5) are not

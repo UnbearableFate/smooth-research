@@ -14,7 +14,8 @@ from smooth_research.store import Store
 def outside_herdr(monkeypatch):
     """Tests never reach a real herdr session: the ones that need herdr use a fake one (test_watch.py)."""
     for key in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "SMOOTH_RESEARCH_SESSION",
-                "SMOOTH_RESEARCH_CHECKOUT", "SMOOTH_RESEARCH_BUILD", "SMOOTH_RESEARCH_PROJECT"):
+                "SMOOTH_RESEARCH_CHECKOUT", "SMOOTH_RESEARCH_BUILD", "SMOOTH_RESEARCH_PROJECT", "SMOOTH_RESEARCH_RL",
+                "SMOOTH_RESEARCH_FORWARDED_FROM", "SMOOTH_RESEARCH_ARRIVED_FROM"):
         monkeypatch.delenv(key, raising=False)
     for key, value in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.org"),
                        ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.org")):

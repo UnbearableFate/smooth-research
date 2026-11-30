@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 
+from . import launch
 from .launch import rl_command
 from .project import find_project
 from .roles import ENV_SESSION, TALKS_WITH_USER
@@ -46,17 +47,35 @@ def session_start(host: str, raw: str) -> dict:
             return _out("SessionStart", f"Smooth Research project found, but `{rl} status` fails: {exc.message}")
         return _out("SessionStart", f"Smooth Research is available (CLI: {rl}); use its skill to start or resume an "
                                     "ML research project." + _link_hint(rl))
+    rl = rl_command(project)
     name = os.environ.get(ENV_SESSION)
     if name:
         _note_host_session(project, name, event)
         return _out("SessionStart", f"Smooth Research project at {project.root} (CLI: {rl}). You are the session "
                                     f"{name}. Run `{rl} pack` first and work from what it prints; `{rl} inbox` lists "
                                     "what waits on you. When nothing waits on you, end your turn: the command that "
-                                    "hands you work tells you.")
+                                    "hands you work tells you." + _which_rl(project))
     return _out("SessionStart", f"Smooth Research project at {project.root} (CLI: {rl}). Use the smooth-research "
                                 f"skill: `{rl} status` shows the project; `{rl} resume` runs it (the coordinator's "
-                                "pane, the sessions with work, the observer)." + _link_hint(rl)
+                                "pane, the sessions with work, the observer)." + _link_hint(rl) + _which_rl(project)
                 + "".join(f"\n- configuration: {w}" for w in project.warnings))
+
+
+def _which_rl(project) -> str:
+    """When this host's plugin is not the code the project runs: which is which, and how to switch (the user's
+    choice, design 2026-11-30, 4.2)."""
+    pin, why = launch.read_pin(project)
+    host = launch.ARRIVED_FROM or launch.own_rl()
+    if not host:
+        return ""
+    if why:
+        return (f" The project's choice of rl (research/state/rl) is unusable: {why}; this host's plugin runs. To "
+                f"choose it: `{host} upgrade --use-this`.")
+    if pin and launch.ARRIVED_FROM:
+        return (f" This host's plugin is {host} (build {launch.rl_build(host)}); the project uses {pin} (build "
+                f"{launch.rl_build(pin)}), which runs every command. To use this host's version instead, run "
+                f"`{host} upgrade --use-this` (the user's choice).")
+    return ""
 
 
 def _link_hint(rl: str) -> str:

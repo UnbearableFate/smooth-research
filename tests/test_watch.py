@@ -213,7 +213,8 @@ def test_without_herdr_the_observer_still_draws_the_page(project, rl, monkeypatc
     drawn = []
     monkeypatch.setattr(page, "write", lambda store: drawn.append(1))
     assert watch.run(project, once=True)["summary"] == "nothing to do" and drawn
-    assert watch.alive(project)
+    # one beat is not the resident observer: only rl watch run writes the observer's heartbeat (design 11-30, 4.2)
+    assert not watch.alive(project) and watch.heartbeat(project) is None
 
 
 def test_an_observer_that_stopped_is_no_warning(project, rl):

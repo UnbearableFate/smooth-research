@@ -196,7 +196,8 @@ compute:
 1. 记录变了（`data_version` 变了）或者距上次超过 `page_minutes` 时，重画 `docs/research.html`。没有观察者时用 `rl view` 生成；页面写明生成于何时。
 2. 对每个开着、空闲的会话，把还没告诉过它的事项打给它：命令没送到的，给协调者暂缓的，以及到点才出现的（例如作业过了预计结束时间还没有结果，`job-overdue`）；等得超过 `agents.deadlines` 的再提醒一次。往协调者 pane 里打字的规则同上面的“交接和通知”。接收方没开会话的，不替它打开，只在 `rl status` 里列出。
 3. 记下停在对话框的会话（`needs_decision`）。
-4. 写心跳 `research/state/observer.json`。
+4. 写心跳 `research/state/observer.json`：进程号和启动时间、跑的代码（build、rl）、启动参数和窗格。只有常驻的 `rl watch run` 写它；启动观察者的命令写 `observer-launch.json`，重画页面的写 `page.json`。
+5. 项目选定的 rl（`research/state/rl`，见第 6 节）变了，连续两拍都不同，就用选定的 rl 按原来的参数重新执行自己。跟不上的旧观察者由 `rl resume` 停掉、在原窗格里用选定的 rl 重新启动。
 
 同一时刻只走一拍：每一拍持有 `research/state/watch.lock`，抢不到锁就跳过这一拍，不退出。每一拍都重读配置。
 
@@ -347,7 +348,7 @@ compute:
 - `rl agent dialog <名字>`、`rl agent answer <名字> <选项> --reason ..`：见第 1 节“对话框”。
 - `rl usage statusline`：Claude Code 的状态栏命令，从标准输入读状态栏的 JSON，任何输入都不会让它失败。
 - `rl compute [show|steps|sync] [<资源>] [--commit <sha>] [--attempt ATT]`、`rl run register ... --resource <资源>`、`rl run ended`：见第 1 节“计算资源”。
-- `rl upgrade [--note ..] [--move <旧> <新>]`：见第 6 节。
+- `rl upgrade [--note ..] [--move <旧> <新>] [--use-this]`：见第 6 节。
 - `<plugin>/bin/rl setup`：由启动器自己处理，不经过 Python 的 CLI。重建插件自己的环境，在项目里还更新项目的环境（见第 6 节）。
 
 ## 5. 写死的常量（不能配置）
@@ -374,4 +375,5 @@ compute:
 - 更新的项目只读。项目由更新的插件写过（记录格式比 CLI 新）时，CLI 照常读取，但拒绝写入（UNSUPPORTED），提示更新插件。
 - `rl upgrade` 显示项目的记录格式和插件 build、Python 环境、最近的升级和调整、配置警告、找不到的文档和记录问题，补建新布局要的目录，并说明 agent 可以自己调整什么；运行后记下当前 build。`--note "<改了什么>"` 记下 agent 手工做的调整（`project.adjusted` 事件）。`--move <旧> <新>` 移动文件或目录，并在同一个事务里改写记录里的路径；事务失败时文件移回原处。数据库和封存对象（`research/state/`、`research/documents/`）不能移动。
 - agent 自己调整旧资产，不用问用户：可以改配置文件、只是格式变了的约束文档措辞、旧布局里的文件位置、任务工作目录里未封存的草稿、worktree 和分支，也可以用 `rl` 命令补上新版本需要的记录。只有会改变研究目标、结论范围、数据或预算的调整才问用户。记录下来的事实（观测、结果、证据、决定、审查）和封存的文档不改：新版本要求另一种形式时，新增一条引用旧记录的记录或修订。改完用 `rl upgrade --note` 记下来并提交。
+- 一个项目只跑一份 rl：`research/state/rl` 写着项目选定的插件 `bin/rl`。`rl start` 写成启动项目的那份，`<plugin>/bin/rl upgrade --use-this` 改成执行它的那份（插件更新后、或在 dist 和安装版之间切换时用）；没有可用的选择时，第一个写记录的命令写成自己。每个 `bin/rl`、hook 和 `~/.local/bin/rl` 在做任何事之前都转到选定的那份（同一源码的两份构建不转）；`rl start`、`rl upgrade --use-this`、`init` 和 `setup` 不转。`rl status` 显示项目用的 rl 和观察者跑的代码。
 - 开发规则。改记录格式时提高 `SCHEMA_VERSION`，在 `upgrade.MIGRATIONS` 里加迁移，并在 `tests/fixtures/projects/schema-<n>` 冻结一份旧格式的项目；已有的冻结项目都保留，测试用每一份恢复项目、运行命令。不要删除读取格式 5 及以后项目的能力，也不要用一次性脚本代替迁移。
