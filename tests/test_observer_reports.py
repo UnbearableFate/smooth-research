@@ -66,7 +66,7 @@ def test_a_session_working_again_ends_its_episode_without_a_reminder(project, rl
     fake.set(opened(project)[S]["herdr_pane"], "working")
     assert any("working again" in o for o in watch.beat(project)["actions"])
     assert len(mine(fake, project)) == typed
-    assert json.loads((project.project.state_dir / observe.LIMITS).read_text()) == {}
+    assert set(json.loads((project.project.state_dir / observe.LIMITS).read_text())) <= {observe.RECOVERED}
 
 
 def test_a_passed_reset_with_the_text_still_shown_waits_for_a_reading_with_room(project, rl, fake, screen,

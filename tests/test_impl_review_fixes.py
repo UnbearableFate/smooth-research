@@ -138,7 +138,8 @@ def test_an_accepted_merge_whose_only_pass_loses_its_credit_is_owed_a_check(proj
     (run_dir / "source_check.start").write_text("mismatch: HEAD is abc\n")
     out = ok(rl("task", "test", "T-0002", "--record", "pass", "--attempt", a, who=R))
     assert "no result counts" in out
-    assert "merge-check" in flow.types(project, SCI)
+    [item] = [i for i in flow.items(project, SCI) if i.type == "merge-check"]
+    assert item.key().endswith(f"@{a}")  # due again because of that withdrawal: news even to one told before
 
 
 def test_a_local_shell_job_starts_in_the_checkout_and_writes_its_end_there(project, rl, tmp_path):
@@ -155,11 +156,21 @@ def test_a_local_shell_job_starts_in_the_checkout_and_writes_its_end_there(proje
     script = "\n".join(x[3:] for x in body.splitlines()) + "\npwd > where; cd /\n"
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    done = subprocess.run(["sh", "-s"], input=script, text=True, capture_output=True, cwd=elsewhere,
-                          env={"PATH": "/usr/bin:/bin"})
+    run_dir = project.project.root / "research" / "artifacts" / c
+
+    def run() -> subprocess.CompletedProcess:
+        return subprocess.run(["sh", "-s"], input=script, text=True, capture_output=True, cwd=elsewhere,
+                              env={"PATH": "/usr/bin:/bin"})
+    refused = run()  # the checkout is not at the commit the attempt was registered for: not run, and said so
+    assert refused.returncode == 1 and "not run" in refused.stderr
+    assert json.loads((run_dir / "end.observation.json").read_text())["outcome"] == "failed"
+    from conftest import git
+    with project.read() as tx:
+        sha = tx.require(tx.require(c, "Attempt")["run_id"], "Run")["code_commit"]
+    git(project.project.root, "checkout", "-q", "--detach", sha)
+    done = run()
     assert done.returncode == 0, done.stderr
     assert "not recorded: rl run record --observation" in done.stderr  # no rl here: it says how
-    run_dir = project.project.root / "research" / "artifacts" / c
     assert (run_dir / "end.observation.json").is_file() and not (elsewhere / "research").exists()
     assert not (elsewhere / "where").exists()
 
@@ -230,3 +241,89 @@ def test_a_session_bound_again_while_it_was_judged_gone_is_the_one_returned(proj
     assert pane == "w1:p2" and s["status"] == "open"
     with project.read() as tx:
         assert tx.require(sid, "Session")["status"] == "open"
+
+
+# -- round 3 (39fbcbc) ---------------------------------------------------------------------------------------------
+
+def _box(project, **res) -> None:
+    path = project.project.root / "smooth-research.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["compute"] = {"default": "box", "resources": {"box": {
+        "kind": "remote", "host": "login", "jobs": "shell", "workspace": "/ws", **res}}}
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+
+
+def _attempt(rl, rid: str) -> str:
+    return json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", rid, "--trial",
+                            "--resource", "box", "--minutes", "5", who=R)))["attempt"]
+
+
+def test_the_default_mcp_server_is_a_place_like_any_other(project, rl):
+    flow.dispatched(project, rl)
+    _box(project, connect="pi-env-mcp", code="archive")
+    a = _attempt(rl, "a")
+    _box(project, connect="pi-env-mcp:pi-env-mcp", code="archive")  # the same place, spelt out
+    assert "names another place" not in ok(rl("compute", "steps", "--attempt", a, who=R))
+    _box(project, connect="pi-env-mcp:replacement", code="archive")
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    assert "names another place" in text and "replacement" not in text
+
+
+def test_a_changed_git_remote_keeps_the_recorded_one_and_no_credential_is_recorded(project, rl):
+    flow.dispatched(project, rl)
+    _box(project, connect="ssh", code="git", git_remote="jobsrepo",
+         git_url="https://user:pw@example.invalid/r.git?access_token=SECRET#x")
+    a = _attempt(rl, "a")
+    with project.read() as tx:
+        res = tx.require(a, "Attempt")["resource"]
+    assert res["git_url"] == "https://example.invalid/r.git" and "SECRET" not in json.dumps(res)
+    _box(project, connect="ssh", code="git", git_remote="other", git_url="https://example.invalid/other.git")
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    assert "names another place" in text and "git push jobsrepo" in text and "other.git" not in text
+
+
+def test_an_empty_reason_mismatch_is_not_a_conclusion():
+    from smooth_research.tasks import conclusive, refuted
+    assert refuted("mismatch: HEAD is abc") and not refuted("mismatch: ") and not refuted("mismatch:")
+    assert conclusive("ok") and not conclusive("mismatch: ") and not conclusive("unverified")
+
+
+def test_a_migration_with_an_observation_it_cannot_place_infers_no_start(tmp_path):
+    import shutil
+    from smooth_research import snapshot
+    from smooth_research.project import find_project
+    from smooth_research.store import Store
+    from test_upgrade import FROZEN
+    src = tmp_path / "schema-7"
+    shutil.copytree(FROZEN / "schema-7", src)
+    data = json.loads((src / "snapshot.json").read_text())
+    nodes = data["nodes"]
+    stamp = {"created_at": "2026-11-30T04:50:00+00:00", "updated_at": "2026-11-30T04:50:00+00:00"}
+    for i, (oid, at, logged) in enumerate([("x" * 600 + "1", "10:01", False), ("x" * 600 + "2", "10:02", False),
+                                           ("short", "10:03", True)]):
+        nodes["Observation"].append({**stamp, "id": oid, "attempt_id": "ATT-0001-1", "source": "pbs",
+                                     "observed_at": f"2026-11-30T{at}:00+00:00", "execution_state": "running",
+                                     "outcome": "unknown", "received_at": "2026-11-30T10:05:00+00:00",
+                                     "content_digest": str(i), "effect": "applied"})
+        nodes["Event"].append({**stamp, "id": f"EVT-{70 + i:06d}", "seq": 70 + i, "type": "run.record",
+                               "entity_id": "ATT-0001-1", "actor": R,
+                               "summary": f"{oid} running/unknown -> applied"[:500]})
+    (src / "snapshot.json").write_text(json.dumps(data))
+    assert snapshot.restore(str(src), str(tmp_path / "project"))["problems"] == []
+    with Store(find_project(str(tmp_path / "project")), "test").read() as tx:
+        assert not tx.require("ATT-0001-1", "Attempt").get("started_at")
+
+
+def test_work_seen_first_ends_an_episode_and_its_banner_is_no_new_one(project, rl, monkeypatch):
+    from smooth_research import herdr, launch
+    flow.approved(project, rl)
+    s = {"id": "SE-0009", "name": "scientist-H1", "host": "claude", "status": "open", "herdr_pane": "w1:p1"}
+    state = {"scientist-H1": {"host": "claude", "excerpt": "You've hit your session limit", "zero": [],
+                              "seen_since": "2026-11-30T00:00:00+00:00"}}
+    recovered: dict = {}
+    monkeypatch.setattr(launch, "bound", lambda store, rec: ("w1:p1", {"agent_status": "working"}))
+    assert "working again" in observe._limit_one(project, s, state, recovered, [])
+    monkeypatch.setattr(launch, "bound", lambda store, rec: ("w1:p1", {"agent_status": "idle"}))
+    monkeypatch.setattr(herdr, "read", lambda pane: "You've hit your session limit")
+    monkeypatch.setattr(launch, "limited", lambda host, screen: "You've hit your session limit")
+    assert observe._limit_one(project, s, state, recovered, []) is None and "scientist-H1" not in state

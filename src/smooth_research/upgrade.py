@@ -127,13 +127,14 @@ def _v8(tx: "Tx") -> list[str]:
             span = (parse_time(a["expected_end"]) - parse_time(a["created_at"])).total_seconds() / 60
             if span > 0:
                 changes["minutes"] = round(span, 2)
-        taken = sorted((o for o in obs.get(a["id"], []) if o["effect"] in ("applied", "correction")
-                        and o["id"] in record_seq), key=lambda o: record_seq[o["id"]])
+        applied = [o for o in obs.get(a["id"], []) if o["effect"] in ("applied", "correction")]
+        taken = sorted((o for o in applied if o["id"] in record_seq), key=lambda o: record_seq[o["id"]])
+        placed = len(taken) == len(applied)  # every taken observation in its order, or nothing is inferred from it
         runs = [o for o in taken if o["execution_state"] == "running"]
-        if runs and not a.get("started_at"):  # the first taken, in the order rl took them
+        if runs and placed and not a.get("started_at"):  # the first taken, in the order rl took them
             changes["started_at"] = runs[0]["observed_at"]
         handled = handled_seq.get(a["id"])
-        if a["execution_state"] == "ended" and handled and not a.get("disposed_of"):
+        if a["execution_state"] == "ended" and handled and placed and not a.get("disposed_of"):
             # the end the attempt had when it was handled; disposed of only if no other observation was taken since
             before = [o for o in taken if record_seq[o["id"]] < handled]
             later = [o for o in taken if record_seq[o["id"]] > handled]
@@ -193,11 +194,12 @@ def same_source(last: str | None, current: str) -> bool:
     return bool(last) and last.split("-", 1)[0] == current.split("-", 1)[0]
 
 
-def migrate(store: "Store") -> dict | None:
+def migrate(store: "Store", timeout: float | None = None) -> dict | None:
     """Bring an older store up to SCHEMA_VERSION; None when it already is (or is newer). Holds the write lock
-    throughout, so concurrent CLIs wait and then find it upgraded."""
+    throughout, so concurrent CLIs wait and then find it upgraded. timeout: the wait for that lock (a hook's
+    budget: when it runs out, the next ordinary command upgrades)."""
     from .store import Tx
-    with store._lock(exclusive=True):
+    with store._lock(exclusive=True, timeout=timeout):
         with store._open(write=False) as db, db.read() as txn:
             version = Tx(txn, False, "upgrade").meta().get("schema_version")
         if not isinstance(version, int) or version >= SCHEMA_VERSION:

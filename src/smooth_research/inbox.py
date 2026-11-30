@@ -296,7 +296,7 @@ class Rules:
     def merge_check(self, t: dict) -> None:
         """An accepted task whose merge commit nobody tested (llm-opt bugfix design 1.3): its acceptor tests the
         mainline (merge-check), or, when the mainline failed its tests, repairs or reverts it (merge-failed)."""
-        from .tasks import acceptance_made_merge, decider, merge_flag, merge_state
+        from .tasks import acceptance_made_merge, decider, merge_flag, merge_state, refuted
         if self.project is None:
             return
         state = merge_state(self.tx, self.project, t)
@@ -312,7 +312,11 @@ class Rules:
                      since=self.since([t["id"]]), frm=(state.record or {}).get("by") or "cli",
                      note=f"{state.text()}: {(state.record or {}).get('detail') or ''}"[:300])
             return
-        self.add(type="merge-check", to=to, subject=t["id"], ask=f"test the mainline: {t['id']}'s merge commit "
+        # a check due again because a source check took back a result's credit is news again (010-012, 4.4)
+        withdrawn = [x["attempt"] for x in t.get("tests") or [] if x.get("attempt")
+                     and refuted(x.get("source_check"))]
+        self.add(type="merge-check", to=to, subject=t["id"], extra={"rev": withdrawn[-1]} if withdrawn else {},
+                 ask=f"test the mainline: {t['id']}'s merge commit "
                  f"{m[:12]} has no passing test", cmd=f"rl task test {t['id']}", since=self.since([t["id"]]),
                  frm="cli", note=merge_check_steps(self.project, t, m))
 

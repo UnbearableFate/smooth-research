@@ -441,7 +441,7 @@ class Store:
                                            f"{SCHEMA_VERSION}, after upgrading them in place, which --read-only does "
                                            "not do. Run rl upgrade without --read-only (it keeps a copy of the old "
                                            "database), or read them with the plugin version that wrote them")
-            self.upgraded = migrate(self)
+            self.upgraded = migrate(self, timeout)
         elif version > SCHEMA_VERSION:
             self.newer = version
         self._checked = True

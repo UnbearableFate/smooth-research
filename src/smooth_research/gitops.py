@@ -388,6 +388,8 @@ def warm(store, passes: int = 3, deadline: float | None = None) -> None:
         if not wanted:
             return
         for key, ask in wanted.items():
+            if deadline is not None and time.monotonic() >= deadline:
+                return  # what is left is asked under the lock by the reader itself, or by the next command
             try:
                 value = ask()
             except Exception:  # noqa: BLE001

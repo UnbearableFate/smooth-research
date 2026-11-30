@@ -185,6 +185,12 @@ def locations(project: Project, res: Resource, commit: str | None, attempt: str 
 
 
 WHERE = ("kind", "host", "connect", "server", "workspace", "code")  # what places an attempt's code and outputs
+GIT_WHERE = ("git_remote", "git_url")  # and, for code: git, where its commit is pushed and fetched from
+
+
+def _server(rec: dict) -> str | None:
+    """The MCP server of a placement, the default one by its name (pi-env-mcp and pi-env-mcp:pi-env-mcp are one)."""
+    return rec.get("server") or ("pi-env-mcp" if rec.get("connect") == "pi-env-mcp" else None)
 
 
 def placed_resource(project: Project, rec: dict) -> tuple[Resource | None, str | None]:
@@ -193,17 +199,20 @@ def placed_resource(project: Project, rec: dict) -> tuple[Resource | None, str |
     if not rec.get("name"):
         return None, None
     kept = _recorded_resource(rec)
+    unknown = ("; the record does not say which git remote and URL it used: the push and clone below are today's "
+               "configuration, check them before you run them") if (
+        rec.get("code") == "git" and rec.get("kind") == "remote" and "git_remote" not in rec) else ""
     try:
         now = resource(project, rec["name"])
     except RLError:
-        return kept, f"{rec['name']} is no longer in compute.resources"
-    if kept is None or all(getattr(now, k) == getattr(kept, k) for k in WHERE if rec.get(k) is not None):
-        return now, None
-    why = f"{rec['name']} names another place in compute.resources now; this uses the recorded one"
-    if kept.remote and kept.code == "git" and "git_remote" not in rec:
-        why += (" (the record does not say which git remote and URL it used: check them before you push, and set "
-                "them in the commands below)")
-    return kept, why
+        return kept, f"{rec['name']} is no longer in compute.resources" + unknown
+    cur = now.record()
+    keys = [*WHERE, *(GIT_WHERE if rec.get("code") == "git" else ())]
+    same = _server(cur) == _server(rec) and all(cur.get(k) == rec.get(k) for k in keys
+                                                if k != "server" and rec.get(k) is not None)
+    if kept is None or same:
+        return now, (unknown[2:] if unknown else None)
+    return kept, f"{rec['name']} names another place in compute.resources now; this uses the recorded one" + unknown
 
 
 def _recorded_resource(rec: dict) -> Resource | None:
@@ -285,16 +294,19 @@ def _local_steps(project: Project, res: Resource, commit: str | None, facts: dic
     run_dir = Path(where["run_dir"])  # absolute: the job may be submitted, and its program move, anywhere
     where = {**where, "project": where["checkout"],
              "run_dir": str(run_dir if run_dir.is_absolute() else project.root / run_dir)}
+    manifest = _sh("@" + where["run_dir"] + "/manifest.json")
+    end_file = _sh("@" + where["run_dir"] + "/end.observation.json")
     lines = [f"1. Code: your checkout {where['checkout']}"
              + (f" at {head[:12]}" if head else "") + "; nothing to copy."]
     if facts.get("dirty"):
         lines.append("   The checkout has uncommitted changes to tracked files: commit them; a run uses "
                      "committed code.")
-    if head and facts.get("commit") and facts["commit"] != _git(project.checkout, "rev-parse", "HEAD", check=False):
+    if head and facts.get("commit") and facts["commit"] != _git(Path(where["checkout"]), "rev-parse", "HEAD",
+                                                                check=False):
         lines.append(f"   HEAD is not {head[:12]}: check it out (or use a worktree of it) before running.")
     if res.jobs != "shell":
         lines += _run_steps(res, env, att, where, head or "<commit>", str(project.root))
-        lines.append(f"4. rl run import-result --attempt {att} --manifest @{where['run_dir']}/manifest.json "
+        lines.append(f"4. rl run import-result --attempt {att} --manifest {manifest} "
                      "--request-id <unique>")
         return lines
     start = "with Bash run_in_background (or nohup ... &)"
@@ -304,8 +316,8 @@ def _local_steps(project: Project, res: Resource, commit: str | None, facts: dic
               _indent(job_wrapper(res, att, where, head or "<commit>", str(project.root), "local-shell")),
               f"3. Record its start: rl run record --attempt {att} --source local-shell --state running --exec-kind "
               "local_process --exec-namespace host:$(hostname) --exec-id <pid>; the wrapper records the end (or "
-              f"rl run record --observation @{where['run_dir']}/end.observation.json when it could not).",
-              f"4. rl run import-result --attempt {att} --manifest @{where['run_dir']}/manifest.json "
+              f"rl run record --observation {end_file} when it could not).",
+              f"4. rl run import-result --attempt {att} --manifest {manifest} "
               "--request-id <unique>"]
     return lines
 
@@ -394,7 +406,10 @@ def stage_script(where: dict, sha: str, att: str | None) -> str:
               '  chmod -R a-w "$src"\n'
               '  check || { echo "staging $src did not pass its check: left marked for the next run to redo" >&2; '
               'exit 1; }\n'
-              '  mkdir -p "$users"; : > "$ready"; rm -f "$mark"  # its claims directory before it is ready\n'
+              '  mkdir -p "$users"  # its claims directory before it is ready, and its own\n'
+              '  if [ -L "$users" ] || [ ! -d "$users" ]; then echo "$users is not a directory: left marked" >&2; '
+              'exit 1; fi\n'
+              '  : > "$ready"; rm -f "$mark"\n'
               'fi\n'
               ': > "$users/$att"\n'
               'echo "staged: $src (used by $att; released by rm -f $users/$att)"')
@@ -432,16 +447,23 @@ def end_wrapper(att: str, run_dir: str, source: str, deliver: str | None = None,
                 f'said=$({_sh(rl)} --project {_sh(deliver)} run record --observation "@$f" 2>&1) && {{ sent=1; '
                 'break; }; case "$said" in *"error[LOCKED]"*) ;; *) break;; esac; done; '
                 'echo "$said" >&2; fi\n'
-                '  [ -n "$sent" ] || echo "the end is in $f but not recorded: rl run record --observation @$f" '
+                '  [ -n "$sent" ] || echo "the end is in $f but not recorded: rl run record --observation \'@$f\'" '
                 '>&2\n')
+    else:
+        send = '  echo "the end of $att is in $f (it comes back with the results)" >&2\n'
+    send = "".join("  " + line + "\n" for line in send.splitlines())
     return ("set -u\n" + f"run_dir={_sh(run_dir)}; att={_sh(att)}; mkdir -p \"$run_dir\"\n"
             + "finish() {\n  rc=$?\n  trap - EXIT TERM INT HUP\n" + after
             + '  [ "$rc" = 0 ] && outcome=success || outcome=failed\n'
               '  f="$run_dir/end.observation.json"\n'
-              '  printf \'{"attempt_id": "%s", "record_id": "end-%s", "source": "%s", "observed_at": "%s", '
+              '  if printf \'{"attempt_id": "%s", "record_id": "end-%s", "source": "%s", "observed_at": "%s", '
               '"execution_state": "ended", "outcome": "%s", "raw_state": "exit %s"}\\n\' "$att" "$att" '
-            + f'{_sh(source)} "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$outcome" "$rc" > "$f"\n'
-            + send + "  exit \"$rc\"\n}\ntrap finish EXIT\ntrap 'exit 143' TERM\ntrap 'exit 130' INT\n"
+            + f'{_sh(source)} "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$outcome" "$rc" > "$f.part" && mv "$f.part" "$f"; '
+              'then\n'
+            + send + '  else  # no end file (a full disk): what to record by hand\n'
+              '    echo "could not write $f: record the end of $att (exit $rc): rl run record --attempt $att --state '
+              'ended --outcome $outcome" >&2\n  fi\n'
+            + "  exit \"$rc\"\n}\ntrap finish EXIT\ntrap 'exit 143' TERM\ntrap 'exit 130' INT\n"
               "trap 'exit 129' HUP\n" + before + "<your program>")
 
 
@@ -474,6 +496,13 @@ def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | N
         return end_wrapper(att, where["run_dir"], source, deliver, before,
                            '  sc > "$run_dir/source_check.end.part" && mv "$run_dir/source_check.end.part" '
                            '"$run_dir/source_check.end"\n')
+    if where.get("layout") == "checkout" and FULL_COMMIT.match(sha):  # the checkout must be the commit it is for
+        into = (f"src={_sh(where.get('checkout') or workdir)}; sha={sha}\n"
+                'h=$(git -C "$src" rev-parse HEAD) && [ "$h" = "$sha" ] || '
+                '{ echo "$src is not at $sha (HEAD ${h:-unknown}): not run" >&2; exit 1; }\n'
+                '[ -z "$(git -C "$src" status --porcelain --untracked-files=no)" ] || '
+                'echo "warning: $src has uncommitted changes to tracked files: the run is of $sha with them" >&2\n'
+                + into)
     return end_wrapper(att, where["run_dir"], source, deliver, into)
 
 
@@ -634,6 +663,7 @@ def _run_steps(res: Resource, env: str, att: str, where: dict, sha: str | None =
 def _fetch_steps(project: Project, res: Resource, att: str, where: dict) -> list[str]:
     run_dir = where["run_dir"]
     local = project.research_root / "artifacts" / att
+    end_file, manifest = _sh(f"@{local}/end.observation.json"), _sh(f"@{local}/manifest.json")
     if res.connect == "local":
         return [f"3. After the end, check {run_dir}/manifest.json and the files it lists on the shared "
                 "filesystem (exit 0 is not application success); no download is needed.",
@@ -646,9 +676,9 @@ def _fetch_steps(project: Project, res: Resource, att: str, where: dict) -> list
         fetch = (f"mkdir -p {_sh(str(local))} && scp -q -o BatchMode=yes {_sh(res.host)}:{run_dir}/manifest.json "
                  f"{_sh(str(local))}/ (and the small files it lists)")
     return [f"3. After the end (exit 0 is not application success): {fetch}, and {run_dir}/end.observation.json "
-            f"(then rl run record --observation @{local}/end.observation.json); list checkpoints and other large "
+            f"(then rl run record --observation {end_file}); list checkpoints and other large "
             f"files as {{\"uri\": \"{res.name}:<absolute path>\"}} (recorded as not read).",
-            f"4. rl run import-result --attempt {att} --manifest @{local}/manifest.json --request-id <unique>"]
+            f"4. rl run import-result --attempt {att} --manifest {manifest} --request-id <unique>"]
 
 
 # -- sync: the git side of the resources that fetch code by git -----------------------------------------------
@@ -865,7 +895,7 @@ def _stages(tx) -> dict[tuple[str, str, str, str], list[dict]]:
     for att in tx.all("Attempt"):
         res = att.get("resource") or {}
         if res.get("layout") in ("worktree", "snapshot") and res.get("source") and "<" not in res["source"]:
-            key = (res.get("connect") or "", res.get("server") or "", res.get("host") or "", res["source"])
+            key = (res.get("connect") or "", _server(res) or "", res.get("host") or "", res["source"])
             out.setdefault(key, []).append(att)
     return out
 
@@ -886,8 +916,11 @@ def _removal(project: Project, rec: dict, group: list[dict], releases: bool) -> 
     if res is None:
         return [f"{src} ({ids}): its resource {rec.get('name')} is not configured; remove it by hand"]
     if rec.get("layout") == "snapshot":
+        on = res.host or "the shared filesystem"
+        if res.connect == "pi-env-mcp":
+            on += f" (pi-env-mcp server {_server(rec)})"
         return [f"{src} ({ids}; a snapshot, no record of its users): once you have made sure no job uses it, "
-                f"remove it on {res.host or 'the shared filesystem'}: chmod -R u+w {_sh(src)} && rm -rf {_sh(src)}"]
+                f"remove it on {on}: chmod -R u+w {_sh(src)} && rm -rf {_sh(src)}"]
     where = {k: rec[k] for k in PLACED if rec.get(k)}
     sha = src.rsplit("/", 1)[1]
     lines = [f"{src} is used by no attempt the records have open ({ids}); remove it (the script keeps it if a use "

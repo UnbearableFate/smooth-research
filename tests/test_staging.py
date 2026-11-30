@@ -354,3 +354,28 @@ def test_a_checkout_path_with_a_quote_does_not_break_the_wrapper(project, rl, sh
                                None)
     out = sh(gone.replace("<your program>", "true"))
     assert out.returncode == 1 and "cannot enter" in out.stderr and "syntax" not in out.stderr
+
+
+def test_a_first_staging_whose_claims_path_is_a_link_is_not_made_ready(project, rl, shared, tmp_path):
+    a = register(rl, "a")
+    src = Path(placed(project, a)["source"])
+    elsewhere = tmp_path / "claims-elsewhere"
+    elsewhere.mkdir()
+    src.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(elsewhere, f"{src}.users")
+    done = stage(rl, a)
+    assert done.returncode != 0 and not Path(f"{src}.ready").exists() and not os.listdir(elsewhere)
+
+
+def test_an_end_file_that_cannot_be_written_says_what_to_record(project, rl, shared):
+    a = register(rl, "a")
+    rec = placed(project, a)
+    res = compute.resource(shared[0].project, "shared")
+    wrapper = compute.job_wrapper(res, a, {**rec, "layout": "snapshot", "project": "/"}, "x", None)
+    run_dir = Path(rec["run_dir"])
+    run_dir.mkdir(parents=True)
+    out = sh(wrapper.replace("<your program>", f"chmod a-w {run_dir}"))
+    os.chmod(run_dir, 0o755)
+    if os.geteuid() != 0:
+        assert out.returncode == 0 and "could not write" in out.stderr and f"--attempt {a}" in out.stderr
+        assert not (run_dir / "end.observation.json").exists()

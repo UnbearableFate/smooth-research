@@ -111,8 +111,9 @@ def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[
     status = info.get("agent_status") or "unknown"
     rec = state.get(name)
     if status == "working":  # a banner seen after its limit passed is remembered until the pane stops showing it
-        if rec:  # someone woke it: the episode ended without us
+        if rec:  # someone woke it: the episode ended without us; its banner on the screen is no new one
             state.pop(name)
+            recovered[name] = {"text": rec.get("excerpt"), "at": now_utc()}
             return f"{name}: working again after its usage limit"
         return None
     if status not in ("idle", "done", "unknown"):
@@ -122,7 +123,9 @@ def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[
         return None  # unknown: the last judgment stands
     text = launch.limited(host, screen)
     seen = recovered.get(name)
-    seen = seen if isinstance(seen, dict) else {"text": seen, "at": None}
+    if seen is not None and not isinstance(seen, dict):  # an earlier build kept the text alone: judged from now on
+        seen = recovered[name] = {"text": seen, "at": now_utc()}
+    seen = seen or {"text": None, "at": None}
     if not text or seen["text"] != text or _exhausted_since(host, seen["at"]):
         recovered.pop(name, None)  # that banner is gone, another one shows, or a newer reading has no room again
     if text and rec:
@@ -157,7 +160,9 @@ def _remind(store: Store, s: dict, pane: str, status: str, screen: str, items: l
         return f"{name}: its usage limit has passed; not reminded (the user talks to it)"
     text = sessions.notice_text(items, " — your usage limit has passed: these still wait on you.")
     why = sessions.type_items(store, s, pane, items, text, tell=False, count=False)
-    return f"{name}: its usage limit has passed; reminded of {len(items)} item(s)" if why is None else \
+    if why is None:
+        return f"{name}: its usage limit has passed; reminded of {len(items)} item(s)"
+    return f"{name}: its usage limit has passed; reminder {why}" if sessions.delivered(why) else \
         f"{name}: its usage limit has passed; not reminded ({why})"
 
 
@@ -253,7 +258,9 @@ def health(store: Store, opened: list[dict], by_to: dict[str, list[inbox.Item]],
         return [line + " (the user talks to the coordinator; rl status shows it)"]
     why = sessions.type_items(store, coord, pane, [], f"[rl observer] {line}. Free space before jobs fail (rl "
                               "status shows the disks).", tell=False, count=False)
-    return [line + (" (told the coordinator)" if why is None else f" (not told: {why})")]
+    if why is None:
+        return [line + " (told the coordinator)"]
+    return [line + (f" (the coordinator was {why})" if sessions.delivered(why) else f" (not told: {why})")]
 
 
 def _disk(d: dict) -> str:

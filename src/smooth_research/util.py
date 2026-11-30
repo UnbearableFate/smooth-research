@@ -163,6 +163,16 @@ def load_json_records(value: str) -> list[dict]:
 CREDENTIALS = re.compile(r"(https?://)[^/@\s]+@")
 
 
+def repository_identity(url: str) -> str:
+    """A repository URL as a record may keep it: no user or token (https://user:token@host), no query or fragment
+    (where a token may also be passed); an scp-style ssh address (git@host:path) as it is."""
+    from urllib.parse import urlsplit, urlunsplit
+    if "://" not in (url or ""):
+        return url or ""
+    parts = urlsplit(redact(url))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
 def redact(text: str) -> str:
     """Text with the user and token of any http(s) URL in it left out (https://user:token@host -> https://host):
     what rl prints or records never carries a credential a remote URL holds. A host fetching code authenticates by

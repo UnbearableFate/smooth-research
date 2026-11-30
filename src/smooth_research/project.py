@@ -13,7 +13,7 @@ from pathlib import Path
 import yaml
 
 from .adapters import Entry
-from .util import RLError, atomic_write, redact
+from .util import RLError, atomic_write, redact, repository_identity
 
 CONFIG_NAME = "smooth-research.yaml"
 ENV_PROJECT = "SMOOTH_RESEARCH_PROJECT"
@@ -493,10 +493,12 @@ class Resource:
         keys = ("kind", "jobs") if not self.remote else ("kind", "host", "connect", "server", "jobs", "workspace",
                                                           "code")
         out = {"name": self.name, **{k: getattr(self, k) for k in keys if getattr(self, k) is not None}}
+        if self.remote and self.connect == "pi-env-mcp":
+            out["server"] = self.server or "pi-env-mcp"  # the default server by its name: one spelling of a place
         if self.remote and self.code == "git":  # where its commit is pushed and fetched from (no credentials)
             out["git_remote"] = self.git_remote
             if self.git_url:
-                out["git_url"] = redact(self.git_url)
+                out["git_url"] = repository_identity(self.git_url)
         return out
 
 

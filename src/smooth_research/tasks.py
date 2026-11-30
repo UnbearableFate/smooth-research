@@ -446,7 +446,8 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
         if same:  # one job, one result: a repeated report changes nothing, but fills in a check not read before
             if same[0]["outcome"] != outcome:
                 raise RLError("CONFLICT", f"{attempt}'s result is recorded as {same[0]['outcome']} already")
-            if not (same[0].get("source_check") == "unverified" and checked and checked != "unverified"):
+            stored = same[0].get("source_check")
+            if not (stored is not None and not conclusive(stored) and conclusive(checked)):
                 return {"id": tid, "passed": ok, "duplicate": True,
                         "summary": f"{tid}: {attempt}'s result ({outcome}) is recorded already"}
             # the check was not known when it was recorded; filling it in is not changing a fact (4.4)
@@ -501,6 +502,18 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
     return out
 
 
+def refuted(check) -> bool:
+    """A source check that says, with a reason, that the job ran other code than the commit (it never counts)."""
+    text = str(check or "").strip()
+    return text.startswith("mismatch:") and bool(text[len("mismatch:"):].strip())
+
+
+def conclusive(check) -> bool:
+    """ok, or a mismatch with its reason; anything else (unverified, or the empty-reason mismatch an earlier build
+    wrote for a cut-off file) may still be filled in by a later report of the same job."""
+    return check == "ok" or refuted(check)
+
+
 def source_check(att: dict) -> str | None:
     """What the start and end checks of a test job run in the task worktree say (design 2026-11-30 bugfix 010-012,
     4.4): ok, mismatch: <why>, or unverified when either file is missing or unreadable. None for other layouts."""
@@ -514,7 +527,7 @@ def source_check(att: dict) -> str | None:
         except (OSError, UnicodeDecodeError):
             text = ""
         # only what the check writes is a conclusion; anything else (a cut-off file) says nothing yet
-        said.append(text if text == "ok" or (text.startswith("mismatch: ") and len(text) > 10) else None)
+        said.append(text if conclusive(text) else None)
     bad = [s for s in said if s is not None and s != "ok"]
     if bad:
         return bad[0][:200]
@@ -594,7 +607,7 @@ def _matching(tx: Tx, task: dict, target: tuple[str | None, str | None] | None =
     # a test job whose task worktree was not the commit it tested is recorded, and counts for no commit (4.4)
     return [t for t in task.get("tests") or [] if t.get("command") == command
             and (design is None or t.get("design") == design)
-            and not str(t.get("source_check") or "").startswith("mismatch")]
+            and not refuted(t.get("source_check"))]
 
 
 def test_state(tx: Tx, project, task: dict, commit: str | None,
@@ -647,7 +660,7 @@ def merge_state(tx: Tx, project, task: dict) -> TestState | None:
     else:  # accepted on a pass inferred from the delivery's tree: owed nothing, unless M itself failed since or
         # a source check took back the credit of a result (010-012, 4.4) and nothing covers M now
         m = task.get("merge_commit") if task.get("merge_state") == "merged" else None
-        withdrawn = any(str(t.get("source_check") or "").startswith("mismatch") for t in task.get("tests") or [])
+        withdrawn = any(refuted(t.get("source_check")) for t in task.get("tests") or [])
         if not m or not (withdrawn or any(t["commit"] == m and t["outcome"] != "pass" for t in _matching(tx, task))):
             return None
     first = test_state(tx, project, task, m)
