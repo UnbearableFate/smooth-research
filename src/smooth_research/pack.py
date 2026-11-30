@@ -382,6 +382,14 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], 
             material += [f"recheck: diff with `git diff {(prev or '')[:12]} {(commit or '')[:12]}`"]
         tests = [x for x in t.get("tests") or [] if x["commit"] == commit]
         material += [f"tests at this commit: {', '.join(x['outcome'] for x in tests) or 'none recorded'}"]
+        # findings ended rounds of this task left open: this round's verdict may close them (llm-opt bugfix design 6)
+        from .reviews import open_findings, task_rounds
+        left = [(o, f) for o in task_rounds(tx, t["id"]) if o.get("review_kind") == "design" and o["id"] != r["id"]
+                and o["status"] in ("passed", "closed") for f in open_findings(o)]
+        if left:
+            material += ["open findings of earlier rounds of this task (close one you checked with --close "
+                         "'[{\"ref\": \"RV-x#Fn\", \"status\": \"fixed\"}]'):"]
+            material += [f"  {o['id']}#F{f['n']} {f['category']}/{f['severity']}: {f['text'][:200]}" for o, f in left]
     elif kind == "conclusion":
         d = tx.require(r["target_id"], "Decision")
         material += [brief(d), f"did: {d.get('did')}", f"means: {d.get('means')}",

@@ -995,7 +995,9 @@ def build_parser() -> argparse.ArgumentParser:
                                 "draft D-x; a verdict on anything but the round's current target is refused")
     s.add_argument("--findings", help="JSON list of {category, severity, text, loc[, engineering_reason]}")
     s.add_argument("--close", help="JSON list of {n, status: fixed|constrained|withdrawn, conditions}; withdrawn "
-                                   "accepts the author's reason for a rejected finding, leaving it open disputes it")
+                                   "accepts the author's reason for a rejected finding, leaving it open disputes it; "
+                                   "{\"ref\": \"RV-x#Fn\", \"status\": ..} closes a finding an ended design round "
+                                   "of the same task left open (rl pack lists them)")
     s.add_argument("--doc", help="the answer document file")
     s = ss.add_parser("reject", help="the author declines a finding with its reason (no consent needed)")
     s.add_argument("id", help="RV-x#Fn")

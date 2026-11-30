@@ -449,3 +449,58 @@ def test_advice_is_asked_for_and_answered(project, rl, tmp_path):
     out = res(rl("--json", "advise", "answer", "AD-0001", "--doc", "advice.md", who="advisor-AD-0001"))
     assert out["wake"] == [S]
     refused(rl("advise", "answer", "AD-0001", "--doc", "advice.md", who="advisor-AD-0001"), code=3)
+
+
+def test_a_later_design_round_closes_what_an_ended_round_left_open(project, rl):
+    """llm-opt bugfix design 6: RV-0002 closes RV-0001#F1 (ended, open) by ref; both tickets are written, the task is
+    no longer flagged for it, and the old open-findings flag reads as settled."""
+    c1 = setup(project)
+    reviews_per_round(project, 1)
+    ok(rl("review", "request", "T-0002", who=S))
+    out = res(rl("--json", "review", "answer", "RV-0001", "--verdict", "fail", "--at", c1, "--findings", FAIL_METHOD,
+                 who="reviewer-RV-0001"))
+    assert out["status"] == "closed" and "open-findings" in codes(ticket(project, "RV-0001"))
+    c2 = commit(project, "src/sim.py", SIM + "\n# fixed\n")
+    out = res(rl("--json", "review", "request", "T-0002", who=S))
+    assert out["id"] == "RV-0002"
+    pack = ok(rl("pack", who="reviewer-RV-0002"))
+    assert "RV-0001#F1 method/high" in pack and '"ref": "RV-x#Fn"' in pack
+    # refused: not a ref of this task's ended design rounds, or closed already
+    refused(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, "--close",
+               json.dumps([{"ref": "RV-0002#F1"}]), who="reviewer-RV-0002"))
+    refused(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, "--close",
+               json.dumps([{"ref": "RV-0001#F9"}]), who="reviewer-RV-0002"))
+    refused(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, "--close",
+               json.dumps([{"ref": "RV-0001F1"}]), who="reviewer-RV-0002"))
+    assert ticket(project, "RV-0002")["status"] != "passed"
+    out = res(rl("--json", "review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, "--close",
+                 json.dumps([{"ref": "RV-0001#F1", "status": "fixed"}]), who="reviewer-RV-0002"))
+    assert out["status"] == "passed"
+    f = ticket(project, "RV-0001")["findings"][0]
+    assert f["status"] == "fixed" and f["closed_in"] == "RV-0002" and f["closed_by"] == "reviewer-RV-0002"
+    with project.read() as tx:
+        assert not [c for c, _ in reviews.review_flags(tx, "T-0002", c2, for_evidence=False)]
+        events = [e for e in tx.all("Event") if e["type"] == "finding.closed"]
+    assert events and "RV-0001#F1 fixed in RV-0002" in events[0]["summary"]
+    shown = ok(rl("show", "RV-0001"))
+    assert "RV-0001#F1 fixed by reviewer-RV-0002 in RV-0002" in shown
+
+
+def test_an_unfinished_or_other_task_round_is_not_closed_by_ref(project, rl):
+    c1 = setup(project)
+    reviews_per_round(project, 1)
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", c1, "--findings", FAIL_METHOD,
+          who="reviewer-RV-0001"))
+    c2 = commit(project, "src/sim.py", SIM + "\n# fixed\n")
+    ok(rl("review", "request", "T-0002", who=S))
+    close = ("--close", json.dumps([{"ref": "RV-0001#F1"}]))
+    with project.write() as tx:  # as if RV-0001 had not ended
+        tx.update("RV-0001", {"status": "answered"})
+    err = refused(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, *close, who="reviewer-RV-0002"))
+    assert "not ended" in err
+    with project.write() as tx:  # as if RV-0001 were a round of another task
+        tx.update("RV-0001", {"status": "closed", "task_id": "T-0001"})
+    err = refused(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, *close, who="reviewer-RV-0002"))
+    assert "not a finding of an earlier design round of T-0002" in err
+    assert ticket(project, "RV-0001")["findings"][0]["status"] == "open"

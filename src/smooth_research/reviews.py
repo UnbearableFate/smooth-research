@@ -502,7 +502,8 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
     """The reviewer's verdict on the waiting review, given with the target it reviewed (--at): new findings
     (category, severity, text, loc; a finding located in the protected scope is a method finding unless
     engineering_reason says why not) and the earlier findings it closes (n, status fixed|constrained|withdrawn,
-    conditions). A finding the author rejected and the reviewer leaves open becomes disputed. The first review ends the
+    conditions; or ref RV-x#Fn for a finding left open by an ended design round of the same task, llm-opt bugfix
+    design 6: closed there with closed_in naming this round). A finding the author rejected and the reviewer leaves open becomes disputed. The first review ends the
     round when it passes with nothing open; the last the round holds (limits.reviews_per_round) ends it whatever
     remains. The author is told (result wake)."""
     fl = Flags(actor.name if actor else "?")
@@ -522,19 +523,32 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
         units = _protected(tx, t)
         items = [dict(f) for f in t.get("findings") or []]
         closed_ns = set()
+        earlier: dict[str, list[dict]] = {}  # an ended round of the task -> its findings as this answer leaves them
         for c in close:
-            if not isinstance(c, dict) or "n" not in c:
-                raise RLError("INVALID", "each --close item is {n, status: fixed|constrained|withdrawn, conditions}")
-            f = next((x for x in items if x["n"] == int(c["n"])), None)
-            if f is None:
-                raise RLError("NOT_FOUND", f"{rv}#F{c['n']} does not exist")
+            if not isinstance(c, dict) or ("n" not in c and "ref" not in c):
+                raise RLError("INVALID", "each --close item is {n, status: fixed|constrained|withdrawn, conditions}, "
+                                         "or {ref: RV-x#Fn, status, ..} for a finding an ended round left open")
             status = c.get("status", "fixed")
+            name = c.get("ref") or f"{rv}#F{c['n']}"
             if status not in ("fixed", "constrained", "withdrawn"):
                 raise RLError("INVALID", "a closed finding is fixed, constrained or withdrawn")
             if status == "constrained" and not c.get("conditions"):
-                raise RLError("INVALID", f"{rv}#F{c['n']} closed by constraint needs its conditions")
+                raise RLError("INVALID", f"{name} closed by constraint needs its conditions")
+            if "ref" in c:
+                f = _earlier_finding(tx, t, str(c["ref"]), earlier)
+                f.update(status=status, conditions=c.get("conditions"), closed_at=now_utc(), closed_by=actor.name,
+                         closed_in=rv)
+                continue
+            f = next((x for x in items if x["n"] == int(c["n"])), None)
+            if f is None:
+                raise RLError("NOT_FOUND", f"{rv}#F{c['n']} does not exist")
             f.update(status=status, conditions=c.get("conditions"), closed_at=now_utc(), closed_by=actor.name)
             closed_ns.add(f["n"])
+        for other, its in earlier.items():  # in this write, with this round's answer
+            tx.update(other, {"findings": its})
+            for f in its:
+                if f.get("closed_in") == rv and f.get("closed_by") == actor.name:
+                    tx.event("finding.closed", other, f"{other}#F{f['n']} {f['status']} in {rv} by {actor.name}")
         for f in items:  # the author's reason was read and the finding kept
             if f["status"] == "rejected" and f["n"] not in closed_ns:
                 f.update(status="disputed", disputed_at=now_utc(), disputed_by=actor.name)
@@ -576,12 +590,38 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
         written = fl.write(tx, rv)
         author = round_author(tx, t)
         tx.event("review.answered", rv, f"{verdict} at {target_text(passes[-1])}; {len(findings)} new finding(s), "
-                                        f"{len(closed_ns)} closed -> {status}")
+                                        f"{len(closed_ns)} closed" + (f", {sum(1 for c in close if 'ref' in c)} of "
+                                                                      f"earlier rounds" if earlier else "")
+                 + f" -> {status}")
     end = "" if status == "answered" else f"; the round has ended ({len(left)} finding(s) open)" if left else \
         "; the round has ended"
     return {"id": rv, "status": status, "flags": written, "warnings": warnings, "wake": [author],
             "summary": f"{rv} {verdict} at {target_text(passes[-1])} -> {status} (review {done} of "
                        f"{limit}){end}; {author} is told"}
+
+
+def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]]) -> dict:
+    """The finding ref (RV-x#Fn) of an ended design round of the same task as the design round t, still open, as a
+    dict this answer may change (kept in earlier for the write). Anything else cannot be recorded: refused."""
+    other, sep, n = ref.partition("#F")
+    if not sep or not n.strip().isdigit():
+        raise RLError("INVALID", f"--close ref {ref!r}: name the finding as RV-x#Fn")
+    if t.get("review_kind") != "design":
+        raise RLError("INVALID", f"{t['id']} is a {t.get('review_kind')} review: only a design round closes findings "
+                                 "of earlier design rounds of its task")
+    o = tx.get(other, "Ticket")
+    if not o or o["kind"] != "review" or o.get("review_kind") != "design" or o.get("task_id") != t.get("task_id") \
+            or other == t["id"]:
+        raise RLError("INVALID", f"{ref} is not a finding of an earlier design round of {t.get('task_id')}")
+    if o["status"] not in ("passed", "closed"):
+        raise RLError("INVALID", f"{other} is {o['status']}, not ended: its own reviewer closes its findings")
+    its = earlier.setdefault(other, [dict(f) for f in o.get("findings") or []])
+    f = next((x for x in its if x["n"] == int(n)), None)
+    if f is None:
+        raise RLError("NOT_FOUND", f"{ref} does not exist")
+    if f["status"] in FINDING_CLOSED and f.get("closed_in") != t["id"]:
+        raise RLError("INVALID", f"{ref} is {f['status']} already")
+    return f
 
 
 def reject(store: Store, actor: Actor, ref: str, reason: str) -> dict:
