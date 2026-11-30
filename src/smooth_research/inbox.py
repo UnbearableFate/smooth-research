@@ -53,7 +53,8 @@ class Item:
         base = f"{base}@{self.extra['rev']}" if self.extra.get("rev") is not None else base
         came = self.extra.get("prerequisites")  # the prerequisites that came in while it was held: news once
         base += "" if not came else "+prerequisites" if came == "in" else f"+prerequisites:{came}"
-        return base + (f"+gone:{self.extra['gone']}" if self.extra.get("gone") else "")  # one cancelled: news too
+        base += f"+gone:{self.extra['gone']}" if self.extra.get("gone") else ""  # one cancelled: news too
+        return base + (f"!{self.extra['msg']}" if self.extra.get("msg") else "")  # each message its own item
 
 
 TEST_PURPOSES = ("merge-test", "design-test", "review-test")  # runs that are not the task's evidence
@@ -288,17 +289,17 @@ class Rules:
         """An accepted task whose merge commit nobody tested (llm-opt bugfix design 1.3): its acceptor tests the
         mainline (merge-check), or, when the mainline failed its tests, repairs or reverts it (merge-failed)."""
         from .tasks import decider, merge_flag, merge_state
-        if self.project is None or not merge_flag(t):
+        if self.project is None:
             return
         state = merge_state(self.tx, self.project, t)
         if state is None or state.outcome in ("pass", "unknown"):
             return
         to = decider(t)
-        m = merge_flag(t)["about"]["commit"]
+        m = merge_flag(t)["about"]["commit"] if merge_flag(t) else t["merge_commit"]
         if state.outcome == "fail":
             self.add(type="merge-failed", to=to, subject=t["id"], extra={"rev": state.key},
                      ask=f"the mainline at {state.commit[:12]} fails {t['id']}'s tests: open a repair task, or revert "
-                         "the merge", cmd=f"rl task create .. | git revert -m 1 {m[:12]}",
+                         "the merge", cmd=f"rl task create .. | {revert_command(self.project, m)}",
                      since=self.since([t["id"]]), frm=(state.record or {}).get("by") or "cli",
                      note=f"{state.text()}: {(state.record or {}).get('detail') or ''}"[:300])
             return
@@ -733,7 +734,7 @@ class Rules:
                 if not m.get("closed_at"):
                     self.add(type="answer", to=m["to_role"], subject=m["subject"], ask="read the answer, then close "
                              "the question", cmd=f"rl question --close {m['in_reply_to']}", since=m["created_at"],
-                             frm=m["from_role"], note=m["text"][:300])
+                             frm=m["from_role"], note=m["text"][:300], extra={"msg": m["id"]})
                 continue
             if m.get("closed_at"):
                 continue
@@ -744,7 +745,7 @@ class Rules:
                            "consult": "consultation"}[m["kind"]], to=m["to_role"],
                      subject=m["subject"] + (m.get("finding") or ""), ask="reply",
                      cmd=f"rl reply {m['id']} --text ..", since=m["created_at"], frm=m["from_role"],
-                     note=m["text"][:300])
+                     note=m["text"][:300], extra={"msg": m["id"]})
 
     def sessions_blocked(self) -> None:
         for s in self.sessions:
@@ -859,6 +860,20 @@ def recipients(tx: Tx, config: dict, types: tuple[str, ...]) -> list[str]:
     return sorted({i.to for i in all_items(tx, config) if i.type in types and i.to != "user"})
 
 
+def revert_command(project, m: str) -> str:
+    """How to take a task's changes back off the mainline: a merge commit made at acceptance or by the researcher
+    has the delivery first and the mainline it merged second, so it is reverted to its second parent (-m 2: the
+    mainline's own work stays); a commit the mainline fast-forwarded to is reverted down to where it was."""
+    from . import gitops
+    try:
+        parents = gitops.git(gitops.top(project), "rev-list", "--parents", "-n", "1", m, check=False).split()[1:]
+    except RLError:
+        parents = []
+    if len(parents) == 2:
+        return f"git revert -m 2 {m[:12]}"
+    return f"git revert --no-edit <the mainline before the acceptance>..{m[:12]}"
+
+
 def merge_check_steps(project, task: dict, m: str) -> str:
     """How the acceptor tests the mainline for a task's merge check (1.3; 009 design 2.3 when the worktree is gone):
     in its worktree when tests run here, else as a design-test job at the mainline's commit."""
@@ -892,13 +907,6 @@ def merge_check_steps(project, task: dict, m: str) -> str:
                 + (f"; git -C {path} submodule update --init --recursive" if gitops.gitlinks(project, tip) else "")
                 + f", then rl task test {tid}")
     return f"its worktree is at the mainline ({tip[:12]}): rl task test {tid}"
-
-
-def _with_flags(rec: dict, note: str | None) -> str | None:
-    """A to-do note with the record's process flags after it (5.1: the receiver sees them)."""
-    from .flags import short
-    found = short(rec)
-    return " · ".join(x for x in (note, found) if x) or None
 
 
 def age(minutes: float) -> str:

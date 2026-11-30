@@ -129,7 +129,7 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        merge_state=F(enum="merge_state"), merge_note=F(), merge_commit=F(), requirement=F(), done_check=F(),
        mandate_ref=F(), estimate=F(), released_at=F(), delivered_at=F(), outputs=F("json"), tests=F("json"),
        fast_lane=F("bool"), scientist_session=F(), dispatch_note=F(), state_note=F(), sealed_design=F("json"),
-       flags=F("json"), merge_proc=F("json")),
+       flags=F("json"), merge_proc=F("json"), merge_contained=F("bool")),
     # scientist_limit: older records only (schema 6 removes it)
     _e("Phase", "PH", graph=True, title=F(required=True), budget=F(), scientist_limit=F("int")),
     # an ask is on a task, or (the user's approval of a recorded tree) on a decision

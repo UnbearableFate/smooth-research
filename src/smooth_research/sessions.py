@@ -403,8 +403,8 @@ def type_items(store: Store, s: dict, pane: str, items: list[inbox.Item], text: 
     with store.write() as tx:
         tx.update(s["id"], {"last_prompt_at": now_utc()})
         if status == "unconfirmed":
-            for i in items:
-                tx.event("notice", i.subject, f"{i.key()} to {s['name']}: {NOT_TAKEN} ({why})")
+            for key, i in {i.key(): i for i in items}.items():  # once per item per submission
+                tx.event("notice", i.subject, f"{key} to {s['name']}: {NOT_TAKEN} ({why})")
     if status == "unconfirmed":
         return f"typed but not taken up ({why}); the observer or the next command types it again"
     if items and tell:
@@ -427,12 +427,6 @@ def still_typed(tx: Tx, name: str, items: list[inbox.Item]) -> list[inbox.Item]:
     """The items whose notices are still typed: not those typed TYPE_TRIES times without being taken up."""
     counts = not_taken_up(tx, name)
     return [i for i in items if counts.get(i.key(), 0) < TYPE_TRIES]
-
-
-def stopped_typing(tx: Tx, config: dict, name: str) -> list[str]:
-    """The keys of the session's waiting items no longer typed into it (rl status)."""
-    counts = not_taken_up(tx, name)
-    return [i.key() for i in inbox.for_recipient(tx, config, name) if counts.get(i.key(), 0) >= TYPE_TRIES]
 
 
 def wake(store: Store, name: str, open_it: bool = True) -> str:

@@ -335,3 +335,37 @@ def test_a_notice_typed_and_not_taken_up_is_not_told_and_is_typed_again_three_ti
     # the hooks still hand it over: it is not told
     with project.read() as tx:
         assert key in {i.key() for i in sessions.untold(tx, project.project.config, S, opened(project)[S])}
+
+
+def test_misses_on_one_question_do_not_stop_notices_of_the_next(project, rl, fake):
+    """Code review of 186314d, finding 8: each question is its own item; a submission counts a miss once."""
+    flow.approved(project, rl)
+    pane = opened(project)[S]["herdr_pane"]
+    fake.deaf.add(pane)
+    flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "first?", who="coordinator"))
+    flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "second?", who="coordinator"))
+    with project.read() as tx:
+        counts = sessions.not_taken_up(tx, S)
+    assert counts and max(counts.values()) <= 2 and len([k for k in counts if k.startswith("question:")]) == 2
+    fake.deaf.discard(pane)
+    flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "third?", who="coordinator"))
+    assert "third?" in fake.prompts[-1][1]
+
+
+def test_an_observer_started_here_for_another_project_is_not_this_ones(project, tmp_path):
+    """Code review of 186314d, finding 6: --project names the process's project, not its folder."""
+    import subprocess
+    other = tmp_path / "other"
+    other.mkdir()
+    proc = subprocess.Popen(["sh", "-c", "sleep 30; :", "rl", "--project", str(other), "watch", "run"],
+                            cwd=project.project.root)
+    try:
+        assert watch._project_of(proc.pid) == other.resolve()
+        assert not watch._of_project(project, proc.pid)
+        same = subprocess.Popen(["sh", "-c", "sleep 30"], cwd=project.project.root)
+        try:
+            assert watch._of_project(project, same.pid)
+        finally:
+            same.kill()
+    finally:
+        proc.kill()

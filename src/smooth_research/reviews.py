@@ -524,6 +524,7 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
         items = [dict(f) for f in t.get("findings") or []]
         closed_ns = set()
         earlier: dict[str, list[dict]] = {}  # an ended round of the task -> its findings as this answer leaves them
+        closed_earlier: list[tuple[str, dict]] = []
         for c in close:
             if not isinstance(c, dict) or ("n" not in c and "ref" not in c):
                 raise RLError("INVALID", "each --close item is {n, status: fixed|constrained|withdrawn, conditions}, "
@@ -535,9 +536,10 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
             if status == "constrained" and not c.get("conditions"):
                 raise RLError("INVALID", f"{name} closed by constraint needs its conditions")
             if "ref" in c:
-                f = _earlier_finding(tx, t, str(c["ref"]), earlier)
+                other, f = _earlier_finding(tx, t, str(c["ref"]), earlier)
                 f.update(status=status, conditions=c.get("conditions"), closed_at=now_utc(), closed_by=actor.name,
                          closed_in=rv)
+                closed_earlier.append((other, f))
                 continue
             f = next((x for x in items if x["n"] == int(c["n"])), None)
             if f is None:
@@ -546,9 +548,8 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
             closed_ns.add(f["n"])
         for other, its in earlier.items():  # in this write, with this round's answer
             tx.update(other, {"findings": its})
-            for f in its:
-                if f.get("closed_in") == rv and f.get("closed_by") == actor.name:
-                    tx.event("finding.closed", other, f"{other}#F{f['n']} {f['status']} in {rv} by {actor.name}")
+        for other, f in closed_earlier:
+            tx.event("finding.closed", other, f"{other}#F{f['n']} {f['status']} in {rv} by {actor.name}")
         for f in items:  # the author's reason was read and the finding kept
             if f["status"] == "rejected" and f["n"] not in closed_ns:
                 f.update(status="disputed", disputed_at=now_utc(), disputed_by=actor.name)
@@ -600,9 +601,10 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
                        f"{limit}){end}; {author} is told"}
 
 
-def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]]) -> dict:
-    """The finding ref (RV-x#Fn) of an ended design round of the same task as the design round t, still open, as a
-    dict this answer may change (kept in earlier for the write). Anything else cannot be recorded: refused."""
+def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]]) -> tuple[str, dict]:
+    """The finding ref (RV-x#Fn) of an ended design round of the same task opened before the design round t, still
+    open, as (its round, a dict this answer may change, kept in earlier for the write). Anything else cannot be
+    recorded: refused (a later round's finding is about a later commit; a closed one was disposed of already)."""
     other, sep, n = ref.partition("#F")
     if not sep or not n.strip().isdigit():
         raise RLError("INVALID", f"--close ref {ref!r}: name the finding as RV-x#Fn")
@@ -615,13 +617,23 @@ def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]]) 
         raise RLError("INVALID", f"{ref} is not a finding of an earlier design round of {t.get('task_id')}")
     if o["status"] not in ("passed", "closed"):
         raise RLError("INVALID", f"{other} is {o['status']}, not ended: its own reviewer closes its findings")
+    if not earlier_round(o, t):
+        raise RLError("INVALID", f"{other} was opened after {t['id']}: its findings are about a later target")
     its = earlier.setdefault(other, [dict(f) for f in o.get("findings") or []])
     f = next((x for x in its if x["n"] == int(n)), None)
     if f is None:
         raise RLError("NOT_FOUND", f"{ref} does not exist")
-    if f["status"] in FINDING_CLOSED and f.get("closed_in") != t["id"]:
+    if f["status"] in FINDING_CLOSED:
         raise RLError("INVALID", f"{ref} is {f['status']} already")
-    return f
+    return other, f
+
+
+def earlier_round(o: dict, t: dict) -> bool:
+    """Round o was opened before round t (ticket numbers grow)."""
+    def number(rid: str) -> int:
+        tail = rid.rsplit("-", 1)[-1]
+        return int(tail) if tail.isdigit() else 0
+    return number(o["id"]) < number(t["id"])
 
 
 def reject(store: Store, actor: Actor, ref: str, reason: str) -> dict:

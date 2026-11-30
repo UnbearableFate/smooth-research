@@ -484,14 +484,6 @@ def _manifest_note(store: Store, tid: str, commit: str) -> str:
     return f"\nWARNING: {why}" if why else ""
 
 
-def test_runs(task: dict, commit: str, command: str | None, design: str | None = None) -> list[dict]:
-    """The recorded runs of this test command at this commit (for this experiment revision, when given), in the
-    order they ended."""
-    runs = [t for t in task.get("tests") or [] if t["commit"] == commit and t.get("command") == command
-            and (design is None or t.get("design") == design)]
-    return sorted(runs, key=_instant)
-
-
 def _instant(t: dict) -> float:
     """A test result's time as an instant (results come with any UTC offset)."""
     try:
@@ -541,21 +533,23 @@ class TestState:
                                                                      f" at {(self.commit or '')[:12]}"))
 
 
-def _matching(tx: Tx, task: dict) -> list[dict]:
-    command, design = test_target(tx, task)
+def _matching(tx: Tx, task: dict, target: tuple[str | None, str | None] | None = None) -> list[dict]:
+    command, design = target or test_target(tx, task)
     if not command:
         return []
     return [t for t in task.get("tests") or [] if t.get("command") == command
             and (design is None or t.get("design") == design)]
 
 
-def test_state(tx: Tx, project, task: dict, commit: str | None) -> TestState:
+def test_state(tx: Tx, project, task: dict, commit: str | None,
+               target: tuple[str | None, str | None] | None = None) -> TestState:
     """The one rule for which result counts (1.2): the latest result of the task's test command (an execute task's
     for its design revision) at the commit itself, a failure as late as the latest pass winning; only when the
     commit itself has none, the latest at a commit with the same tree, marked inferred (the tree says nothing of
     submodules, untracked files or parents, so a failure at the commit is never covered by a pass elsewhere).
-    unknown when git cannot say (a snapshot of records only)."""
-    mine = _matching(tx, task)
+    unknown when git cannot say (a snapshot of records only). target: the (command, design key) to judge, when it
+    is not the task's own yet (a dispatch judges the design it is about to seal)."""
+    mine = _matching(tx, task, target)
     if not commit or not mine:
         return TestState("none")
     exact = _latest(sorted([t for t in mine if t["commit"] == commit], key=_instant))
@@ -590,9 +584,14 @@ def merge_state(tx: Tx, project, task: dict) -> TestState | None:
     mainline was at that very commit). A repair branch's commits become ancestors of the mainline without having
     been it, so their results do not count, before the repair is merged or after. The latest of these decides."""
     f = merge_flag(task)
-    if not f or task.get("state") != "accepted":
+    if task.get("state") != "accepted":
         return None
-    m = f["about"]["commit"]
+    if f:
+        m = f["about"]["commit"]
+    else:  # accepted on a pass inferred from the delivery's tree: owed nothing, unless M itself failed since
+        m = task.get("merge_commit") if task.get("merge_state") == "merged" else None
+        if not m or not any(t["commit"] == m and t["outcome"] != "pass" for t in _matching(tx, task)):
+            return None
     first = test_state(tx, project, task, m)
     found = [(first.record, first)] if first.record else []
     tips = {t["merge_commit"] for t in tx.all("Task") if t["id"] != task["id"] and t.get("merge_commit")
@@ -767,7 +766,7 @@ def worktree_hint(store: Store, tid: str) -> list[str]:
     out = []
     if waits:
         out.append(f"keep {tid}'s worktree {path} for now (the acceptor decides): still to do there: "
-                   + "; ".join(waits[:6]))
+                   + "; ".join(waits))
     else:
         out.append(f"{tid}'s worktree {path}: the records know of no merge check, job or result handling left there. "
                    f"The acceptor decides whether to remove it: git worktree remove {path} (no --force; it removes "
@@ -776,10 +775,10 @@ def worktree_hint(store: Store, tid: str) -> list[str]:
                    "untracked files), look at the worktree and its submodules and keep what is needed")
     if read_here:
         out.append(f"registered results read from {tid}'s worktree (keep a copy elsewhere or confirm they are not "
-                   "needed): " + "; ".join(read_here[:8]))
+                   f"needed; all {len(read_here)}): " + "; ".join(read_here))
     if maybe:
-        out.append("results whose file may have been read from it at import (the record kept no checkout): "
-                   + "; ".join(maybe[:8]))
+        out.append(f"results whose file may have been read from it at import (the record kept no checkout; all "
+                   f"{len(maybe)}): " + "; ".join(maybe))
     return out
 
 
@@ -876,7 +875,7 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
             if exp.get("design_commit") and exp.get("manifest_digest") != digest:
                 raise RLError("INVALID", f"{exp['id']}@{exp['revision']} was sealed with another manifest: a changed "
                                          f"manifest is a new revision (rl experiment set {exp['id']} --reason ..)")
-            if test_state(tx, store.project, task, commit).outcome != "pass":
+            if test_state(tx, store.project, task, commit, (exp["semantic_tests"], design_key(exp))).outcome != "pass":
                 fl.add("untested", f"no passing test of `{exp['semantic_tests']}` at {commit[:12]} is recorded",
                        about={"kind": "dispatch", "commit": commit})
             review_flags(store, tx, tid, commit, fl)
@@ -1144,7 +1143,14 @@ def _merge(store: Store, tid: str, seen: int, by: str, how: str) -> str:
     earlier = task.get("merge_commit") if task.get("merge_state") == "merging" else None
     if earlier and gitops.exists(store.project, earlier) \
             and gitops.is_ancestor(store.project, earlier, gitops.mainline(store.project)):
-        return _record_accept(store, tid, earlier, delivered, seen, by, "finished after an interruption")
+        if task.get("merge_contained") is not None:  # decided when the merge commit was recorded
+            contained = bool(task["merge_contained"])
+        else:  # an older record: a merge commit made for it has the delivery as its first parent of two
+            parents = gitops.git(gitops.top(store.project), "rev-list", "--parents", "-n", "1", earlier,
+                                 check=False).split()[1:]
+            contained = not (len(parents) == 2 and parents[0] == delivered)
+        return _record_accept(store, tid, earlier, delivered, seen, by, "finished after an interruption",
+                              contained=contained)
     head = gitops.head(store.project, tid)
     if head != delivered:
         raise RLError("CONFLICT", f"{tid}'s branch is at {head[:12]}, not at its delivery {delivered[:12]}: what is "
@@ -1161,7 +1167,8 @@ def _merge(store: Store, tid: str, seen: int, by: str, how: str) -> str:
             tx.event("task.merge_conflict", tid, why)
             return _conflict_text(why, public)
         rnd = task["revision"] + 1
-        tx.update(tid, {"merge_commit": commit, "merge_state": "merging", "merge_proc": None, "revision": rnd})
+        tx.update(tid, {"merge_commit": commit, "merge_state": "merging", "merge_contained": contained,
+                        "merge_proc": None, "revision": rnd})
         tx.event("task.merging", tid, f"merge commit {commit[:12]} of delivery {delivered[:12]}"
                                       + (" (the mainline holds the delivery)" if contained else ""))
     return _record_accept(store, tid, commit, delivered, rnd, by, how, contained=contained)

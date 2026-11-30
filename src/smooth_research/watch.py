@@ -126,20 +126,38 @@ def _an_rl_watcher(argv: list[str]) -> bool:
 
 
 def _of_project(store: Store, pid: int) -> bool:
-    """The process works on this project: started in its folder, or with its path as SMOOTH_RESEARCH_PROJECT (as
-    rl starts the watcher, in a tab of its own)."""
-    root = store.project.root.resolve()
+    """The process works on this project, by the rule the CLI uses to find it: --project in its arguments (relative
+    to its folder), else its SMOOTH_RESEARCH_PROJECT, else the project above its folder. A process started in this
+    folder with --project naming another project is that project's."""
+    found = _project_of(pid)
+    return found is not None and found == store.project.root.resolve()
+
+
+def _project_of(pid: int) -> Path | None:
+    from .project import CONFIG_NAME, _in_main
+    argv = _argv(pid) or []
     try:
-        if Path(os.readlink(f"/proc/{pid}/cwd")).resolve() == root:
-            return True
+        cwd = Path(os.readlink(f"/proc/{pid}/cwd"))
     except OSError:
-        pass
+        return None
+    for i, a in enumerate(argv):
+        if a == "--project" and i + 1 < len(argv):
+            return (cwd / Path(argv[i + 1]).expanduser()).resolve()
+        if a.startswith("--project="):
+            return (cwd / Path(a.split("=", 1)[1]).expanduser()).resolve()
     try:
         env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
     except OSError:
-        return False
-    return any(e.startswith(f"{ENV_PROJECT}=".encode()) and Path(e.split(b"=", 1)[1].decode(errors="replace"))
-               .resolve() == root for e in env)
+        env = []
+    for e in env:
+        if e.startswith(f"{ENV_PROJECT}=".encode()) and len(e) > len(ENV_PROJECT) + 1:
+            return (cwd / e.split(b"=", 1)[1].decode(errors="replace")).resolve()
+    here = cwd.resolve()
+    for candidate in (here, *here.parents):
+        if (candidate / CONFIG_NAME).is_file():
+            main = _in_main(candidate)
+            return (main[0] if main else candidate).resolve()
+    return None
 
 
 def older(store: Store) -> dict | None:

@@ -283,8 +283,11 @@ def status_lines(store: Store) -> list[str]:
         over = sorted(n for n in opened if n not in {i.to for i in items} and sessions.finished(tx, n))
         lines.append(f"work ended, session still open ({len(over)}):")
         lines += [f"  {n}: rl session close {n}" for n in over]
-        deaf = {n: sessions.stopped_typing(tx, store.project.config, n) for n in opened}
-        deaf = {n: keys for n, keys in deaf.items() if keys}
+        missed = {n: sessions.not_taken_up(tx, n) for n in opened}
+        deaf: dict[str, list[str]] = {}
+        for i in items:
+            if i.to in missed and missed[i.to].get(i.key(), 0) >= sessions.TYPE_TRIES:
+                deaf.setdefault(i.to, []).append(i.key())
         if deaf:
             lines.append("not typed any more (typed and not taken up):")
             lines += [f"  {n} did not take up notices ({', '.join(keys[:3])}): look at its pane" for n, keys in
@@ -427,11 +430,25 @@ def _use_this(store: Store) -> dict:
     why = launch.unusable(me)
     if why:
         raise RLError("INVALID", f"{why}: rl upgrade --use-this chooses a plugin's bin/rl")
-    before, _ = launch.read_pin(store.project)
-    launch.write_pin(store.project, me)
-    was = f", was {before}" if before and before != me else ""
-    with store.write() as tx:
-        tx.event("project.rl", None, f"the project runs on {me} (build {upgrade.build()}){was}")
+    # under the records' write lock, after the store found it can write this project: a switch refused there
+    # (a project upgraded by a newer plugin) leaves the earlier choice; two switches do not interleave
+    path, earlier, wrote = launch.pin_path(store.project), None, False
+    try:
+        with store.write() as tx:
+            earlier = path.read_bytes() if path.exists() else None
+            before, _ = launch.read_pin(store.project)
+            was = f", was {before}" if before and before != me else ""
+            launch.write_pin(store.project, me)
+            wrote = True
+            tx.event("project.rl", None, f"the project runs on {me} (build {upgrade.build()}){was}")
+    except BaseException:
+        if wrote:  # the record of the switch was not written: the earlier choice stands
+            if earlier is None:
+                path.unlink(missing_ok=True)
+            else:
+                from .util import atomic_write
+                atomic_write(path, earlier)
+        raise
     report = upgrade.report(store)
     head = (f"the project runs on {me} (build {upgrade.build()}) from now on: every rl, hook and the observer "
             f"forward to it{was}")

@@ -208,4 +208,3 @@ def legacy_merge_test(store, tid: str, commit: str, who: str = "scientist-H1", r
                               "issues": [], "submitted_by": who})
         tx.link("of_run", att, rid)
     return att
-

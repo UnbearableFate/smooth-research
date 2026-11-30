@@ -504,3 +504,27 @@ def test_an_unfinished_or_other_task_round_is_not_closed_by_ref(project, rl):
     err = refused(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, *close, who="reviewer-RV-0002"))
     assert "not a finding of an earlier design round of T-0002" in err
     assert ticket(project, "RV-0001")["findings"][0]["status"] == "open"
+
+
+def test_a_later_round_or_a_closed_finding_is_not_closed_by_ref(project, rl):
+    """Code review of 186314d, finding 7: a round answers for rounds opened before it, and only for findings
+    still open (a recheck does not rewrite what an earlier pass closed)."""
+    from smooth_research.util import RLError
+    c1 = setup(project)
+    reviews_per_round(project, 1)
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", c1, "--findings", FAIL_METHOD,
+          who="reviewer-RV-0001"))
+    commit(project, "src/sim.py", SIM + "\n# fixed\n")
+    ok(rl("review", "request", "T-0002", who=S))  # RV-0002
+    with project.read() as tx:
+        rv1, rv2 = tx.require("RV-0001"), tx.require("RV-0002")
+        with pytest.raises(RLError) as err:
+            reviews._earlier_finding(tx, rv1, "RV-0002#F1", {})
+        assert "opened after" in err.value.message or "not ended" in err.value.message
+    with project.write() as tx:  # as if RV-0002 had closed RV-0001#F1 in an earlier pass
+        f = dict(rv1["findings"][0], status="fixed", closed_in="RV-0002")
+        tx.update("RV-0001", {"findings": [f]})
+    with project.read() as tx, pytest.raises(RLError) as err:
+        reviews._earlier_finding(tx, rv2, "RV-0001#F1", {})
+    assert "fixed already" in err.value.message

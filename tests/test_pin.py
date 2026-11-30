@@ -474,3 +474,17 @@ def test_a_replaced_observer_whose_pane_is_gone_starts_in_a_new_tab(project, pan
         assert panes.runs() == [("w1:p11", f"{new} watch run")]
     finally:
         proc.kill()
+
+
+def test_a_refused_switch_keeps_the_earlier_choice(project, rl, tmp_path, monkeypatch):
+    """Code review of 186314d, finding 2: a switch the store refuses (upgraded by a newer plugin) leaves the pin."""
+    from smooth_research import schema
+    from smooth_research.store import Store
+    a, b = _fake_plugin(tmp_path / "a", "aaaa-1"), _fake_plugin(tmp_path / "b", "bbbb-1")
+    launch.write_pin(project.project, a)
+    with Store(project.project, "newer").write() as tx:
+        tx.set_meta(schema_version=schema.SCHEMA_VERSION + 1)
+    monkeypatch.setenv("SMOOTH_RESEARCH_RL", b)
+    code, _, err = rl("upgrade", "--use-this")
+    assert code == 1 and "newer smooth-research" in err
+    assert launch.read_pin(project.project) == (a, None)

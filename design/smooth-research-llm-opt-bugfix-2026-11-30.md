@@ -431,3 +431,20 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
 | High：上线要求关掉会话，正在工作的会话关不了；正在跑的 v6 测试和交付会在迁移后写入 | 修。切换不要求关会话，选安静时刻，旧路径的会话在空闲时重开；残余风险写明（4.3） |
 | Medium：dist 原地重建后再 exec，命令行不变，按命令行判断会误杀已跟上的观察者 | 修。按 `/proc/<pid>/environ` 里的 `SMOOTH_RESEARCH_BUILD` 判断（4.2） |
 
+
+## 12. 代码评审处理
+
+第一轮：`reports/DOING/code_review/gpt-6.2-astra_186314d_261130-0511.md`（gpt-6.2-astra high），结论 request changes。
+
+| 发现 | 处理 |
+|---|---|
+| 高：merge-failed 建议的 `git revert -m 1` 保留任务改动、删掉主线的工作 | 修。验收的合并提交第一父是交付、第二父是旧主线，改为 `-m 2`；快进得到的单父提交给出按范围 revert 的写法（`inbox.revert_command`） |
+| 高：被拒的 `upgrade --use-this` 仍改写了选定的 rl | 修。在写锁之内、schema 复查之后写选定记录，事件没写成就恢复原来的文件内容 |
+| 高：清理提示只列前 8 个结果文件 | 修。全部列出，并写总数 |
+| 高：验收时按同 tree 推断通过、没打 untested 的合并，之后 M 本身失败不会通知验收人 | 修。没有标记时，若 M 本身有失败记录，`merge_state` 照样计算，给出 merge-failed、挡住清理提示 |
+| 高：重新派发按旧的 `sealed_design` 判断测试 | 修。`test_state` 接受要封存的（命令、设计键） |
+| 高：观察者替换可能认错项目（在 A 目录带 `--project B` 启动） | 修。按 CLI 的顺序判断进程的项目：参数里的 `--project`（相对进程目录）、环境变量、目录 |
+| 高：跨轮关闭能关后开的轮的 finding、能改写已关闭的 finding | 修。只关比当前轮先开的、已结束的设计轮里仍 open 的 finding；事件只记这次真正关闭的 |
+| 中：同一任务上的多个问题共用 key，次数被重复计算、挡住新问题的通知 | 修。问题和回答的 key 带消息 id；一次提交里同一 key 只计一次。升级后仍开着的问题会被当作新事项再通知一次 |
+| 中：中断恢复丢了 contained 的判断 | 修。记合并提交时同时记 `merge_contained`（schema 7 的可选字段）；旧记录按提交的父提交判断 |
+| 其他：status 重复计算 inbox、死代码、`tests/flow.py` 末尾空行 | 修。status 复用已算的事项；删 `inbox._with_flags`、`tasks.test_runs`、`sessions.stopped_typing` |

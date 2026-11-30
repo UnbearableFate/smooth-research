@@ -152,3 +152,81 @@ def test_a_snapshot_of_records_only_still_shows_the_task(project, rl, tmp_path, 
     ok(rl("task", "check", "T-0002", who=S))
     ok(rl("inbox", "--for", S))
     assert json.loads(ok(rl("--json", "status")))
+
+
+# -- code review of 186314d -----------------------------------------------------------------------------------
+
+
+def test_the_suggested_revert_keeps_the_mainlines_own_work(project, rl):
+    """Finding 1: the merge commit has the delivery first and the mainline second; reverting it to its second
+    parent takes the task's changes off and keeps what the mainline had."""
+    prep(project, rl, check="test ! -f f.txt")  # the task's file breaks the check
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
+    move_mainline(project)
+    ok(rl("task", "accept", "T-0002", who=S))
+    with project.read() as tx:
+        m = tx.require("T-0002")["merge_commit"]
+    code, out, err = rl("task", "test", "T-0002", who=S)
+    from smooth_research import inbox
+    with project.read() as tx:
+        [item] = [i for i in inbox.for_recipient(tx, project.project.config, S) if i.type == "merge-failed"]
+    assert f"git revert -m 2 {m[:12]}" in item.cmd
+    root = project.project.root
+    git(root, "revert", "--no-edit", "-m", "2", m)
+    assert (root / "main.txt").exists() and not (root / "f.txt").exists()
+
+
+def test_an_exact_failure_at_an_unflagged_merge_reaches_its_acceptor(project, rl):
+    """Finding 4: accepted on a pass (no untested flag), the merge commit itself failing later is merge-failed and
+    holds the worktree."""
+    prep(project, rl)
+    ok(rl("task", "test", "T-0002", who=R))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert not untested(project, "T-0002") and "git worktree remove" in out
+    with project.write() as tx:
+        t = tx.require("T-0002")
+        fail = {**t["tests"][-1], "commit": t["merge_commit"], "outcome": "fail", "at": "2099-01-01T00:00:00Z"}
+        tx.update("T-0002", {"tests": [*t["tests"], fail]})
+    assert "merge-failed" in types(project, S)
+    assert "git worktree remove" not in "\n".join(tasks.worktree_hint(project, "T-0002"))
+
+
+def test_every_result_read_from_the_worktree_is_listed(project, rl, monkeypatch):
+    """Finding 3: no file is left out of the cleanup hint."""
+    prep(project, rl)
+    ok(rl("task", "test", "T-0002", who=R))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
+    ok(rl("task", "accept", "T-0002", who=S))
+    files = [f"out/{n}.bin (RES-{n:04d}, blake2b:{n})" for n in range(12)]
+    monkeypatch.setattr(tasks, "_results_in", lambda *a: (files, files[:10]))
+    text = "\n".join(tasks.worktree_hint(project, "T-0002"))
+    assert all(f in text for f in files) and "all 12" in text and "all 10" in text
+
+
+def test_redispatch_after_a_new_revision_judges_the_new_tests(project, rl):
+    """Finding 5: a test of revision 1's command does not clear revision 2 sealed at the same commit."""
+    flow.dispatched(project, rl)
+    with project.read() as tx:
+        assert not [f for f in tx.require("T-0002").get("flags") or [] if f["code"] == "untested"]
+    ok(rl("task", "claim", "T-0002", who=S))
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", "false", "--reason", "stricter", who=S))
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    assert [f["about"]["kind"] for f in untested(project, "T-0002")] == ["dispatch"]
+
+
+@pytest.mark.parametrize("recorded", [True, None])
+def test_an_interrupted_contained_acceptance_finishes_as_contained(project, rl, recorded):
+    """Finding 9: the mainline held the delivery; finishing after an interruption moves nothing and owes nothing
+    (recorded: the decision kept with the merge commit; None: an older record, judged from the commit)."""
+    prep(project, rl)
+    root = project.project.root
+    tip = gitops.head(project.project, "T-0002")
+    git(root, "merge", "-q", "--ff-only", tip)  # the mainline holds the delivery already
+    ok(rl("task", "test", "T-0002", who=R))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
+    with project.write() as tx:  # interrupted after the merge commit was recorded
+        tx.update("T-0002", {"merge_state": "merging", "merge_commit": tip, "merge_contained": recorded})
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "holds the delivery already" in out and not untested(project, "T-0002")
+    assert "merge-check" not in types(project, S) and git(root, "rev-parse", "HEAD") == tip
