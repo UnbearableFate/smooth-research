@@ -1,109 +1,133 @@
 # Smooth Research：llm-opt 问题记录 007、009 的修复设计
 
-2026-11-30 · 草案，未评审，未实现
+2026-11-30 · 草案，第一轮评审后修订，未实现
 
-来源是 llm-opt 的 `docs/bug-report/007-no-predispatch-check-of-test-arms.md` 和 `009-worktree-not-removed-after-merge.md`。它们在 001–006 的修复设计（`design/smooth-research-llm-opt-bugfix-2026-11-30.md`，下称“修复设计”）写完之后才出现，用户 11-30 要求另写一份。009 和修复设计 1.3 的合并后补测有关（补测在原任务的工作树里跑），本文按修复设计已经实现来写。按 AGENTS.md 第 4 条，本文是事前的参考，实现时按实际情况调整，再回写本文。
+来源是 llm-opt 的 `docs/bug-report/007-no-predispatch-check-of-test-arms.md` 和 `009-worktree-not-removed-after-merge.md`。这两份在 001–006 的修复设计（`design/smooth-research-llm-opt-bugfix-2026-11-30.md`，下称“修复设计”）写完之后才出现，用户 11-30 要求另写一份。009 和修复设计 1.3 的合并后补测有关：补测在原任务的工作树里跑，清理提示用的是那里的合并状态。本文按修复设计已经实现来写（见第 4 节的发布顺序）。按 AGENTS.md 第 4 条，本文是事前的参考，实现时按实际情况调整，改完再回写本文。
 
 ## 0. 结论一览
 
 | # | 根因（已核实） | 修法 | 新增 |
 |---|---|---|---|
-| 007 | 派发前只检查科学家选定的语义测试；manifest 的臂是项目自己的格式，插件认不出哪个臂是在跑测试。E-0009 的语义测试只含 `tests/e2`，而 `cpu_contracts` 臂跑的是 optim、moe、driver、e2 四组，环境里 TMPDIR 在 NFS 上 | 不加命令、不加 manifest 约定。语义测试本来就是派发前的设计期检查（记录在任务的 tests 里，派发时没通过就打 `untested`，不算证据）；缺的是“语义测试该覆盖什么、在什么环境里跑”的说明。改科学家卡、`--semantic-tests` 的帮助和评审者卡 | 无 |
-| 009 | `gitops.remove_worktree` 定义了，没有调用方；含已初始化子模块的工作树 `git worktree remove` 一律拒绝 | 按用户在 llm-opt 定下的规则（`docs/constraints.md:12`），由结束任务工作的命令删除工作树：验收时（合并不需要补测时），或结束补测的那次 `rl task test`。只删干净的；子模块干净时用 `rm -rf` + `git worktree prune`；分支保留 | 一种事件 `task.worktree_removed`；`rl task accept` 对已验收的任务改为只做清理 |
+| 007 | 派发前只检查科学家选定的语义测试；manifest 的臂是项目自己的格式，插件认不出哪个臂是在跑测试。E-0009@1 的语义测试只跑 `tests/e2`，`cpu_contracts` 臂跑的是四组测试，后来又在 NFS 的 TMPDIR 下跑 | 不加命令、不加 manifest 约定。在科学家卡和评审者卡里说明：设计评审前，在设计提交上按正式运行的环境跑 manifest 自己的测试臂（或等价的命令），核对实际执行、取消选择、跳过、失败的个数，结果写进评审请求；评审者按这些个数判断覆盖够不够 | 无 |
+| 009 | 验收之后没有任何引导提到工作树；`gitops.remove_worktree` 定义了却没有调用方；带已初始化子模块的工作树 `git worktree remove` 一律拒绝 | 插件不删，只给提示：验收（以及结束补测的 `rl task test`）的输出写明工作树能不能删、还在等什么、用哪条命令删，以及只存在于这个工作树的已登记结果；`rl doctor` 列出还留着的。由验收者照 llm-opt 已在用的规则自己删。另外两处让删掉的工作树不卡住研究：已结束任务的会话改在项目根目录打开；补测待办在工作树缺失时先给重建命令 | 无记录、无事件、无命令 |
 
 ## 1. 007 派发前的测试范围
 
 ### 1.1 核实
 
-- 派发时的检查：`tasks.dispatch` 只看实验的 `semantic_tests` 在设计提交上有没有通过记录，没有就打 `untested`（`tasks.py:643`）。
-- manifest 的臂是自由格式：插件只要求 `name`、`seeds`、`split`、`config`，`config` 的内容由项目决定（`manifest.py:1-30`）。E-0009 的 `cpu_contracts` 臂写的是 `config: {kind: pytest, tests: "tests/optim tests/moe tests/driver tests/e2"}`，`kind: pytest` 是 llm-opt 自己的约定，插件不认识。
-- E-0009@1（T-0023）的语义测试是 `OMP_NUM_THREADS=2 uv run --frozen pytest -q tests/e2`，在 014bb3e 上 204 passed。正式运行时 C1（即 `cpu_contracts`）550 个测试里失败 2 个：`e2_m2.py` 直接 import emerging_optimizers，违反 T-0005 的契约；ddp-2 的测试在读 `cost.json` 前没有屏障，TMPDIR 在 NFS 上时必现。两者都是设计缺陷，语义测试的范围和环境都没覆盖到。
-- 代价：一次约 2.5 小时的正式运行、一轮评审、一条 pass=false 的证据（EV-0009）和一次修订（E-0009@2）。
-- 现在的绕过：科学家派发前在设计提交上手动跑完整的 `cpu_contracts` 范围（E-0009@2 / T-0024：2337e06 上 581 passed），把计数写进评审请求。
+- 派发时的检查：`tasks.dispatch` 只看实验的 `semantic_tests` 在设计提交上有没有通过记录，按提交、命令和设计修订查，没有就打 `untested`（`tasks.py:643`）。
+- manifest 的臂是自由格式：`manifest.parse` 只要求每个臂有 `name`，`seeds`、`split`、`config` 都可以省略，`config` 的内容由项目决定（`manifest.py:32-54`）。E-0009 的 `cpu_contracts` 臂写的是 `config: {kind: pytest, tests: "tests/optim tests/moe tests/driver tests/e2"}`，`kind: pytest` 是 llm-opt 自己的约定，插件不认识。
+- E-0009@1（T-0023）的语义测试是 `OMP_NUM_THREADS=2 uv run --frozen pytest -q tests/e2`，在 014bb3e 上 204 passed。正式运行时 C1（即 `cpu_contracts`）550 个测试里失败 2 个：`e2_m2.py` 直接 import emerging_optimizers，违反 T-0005 的契约；ddp-2 的测试在读 `cost.json` 前没有屏障，TMPDIR 在 NFS 上时必现。原 brief 并没有规定 NFS 的 TMPDIR，是第一次运行把磁盘写满之后才改的。
+- 代价：C1 实测 1,888 秒，正式运行约 2.5 小时，加上一轮评审、一次修订（E-0009@2）。EV-0009 的负结果里还有一个和 C1 无关的 C10 失败，所以预检只能提前发现 C1 的两个缺陷，不能把整条负结果和整轮复验都算成 007 的损失。
+- E-0009@2（T-0024）的 `semantic_tests` 也只跑 `tests/e2` 和两个 `tests/optim` 文件。2337e06 上 NFS 环境里 581 项、零失败、零跳过的结果，是科学家另外跑完整的臂、写在 RV-0028 评审请求里的。
+- 同一轮 RV-0028 的 F1 观察到假通过：环境里继承的 `PYTEST_ADDOPTS=-k test_registered_names` 让同一个臂只执行 2 项、取消选择 579 项，C1 仍然报告通过。`run_check` 继承环境、只看退出码（`tasks.py:347-362`），014bb3e 的 `run-arm` 产出结果后也返回 0。所以只核对命令里写了哪些目录，识别不了这种情况。
 
 ### 1.2 判断（原则 5）
 
-007 建议两种做法：派发时要求 pytest 类臂在设计提交上通过过一次，或者加 `rl task preflight T-x --arm <name>`。两种都要插件先认出“哪个臂是在跑测试”，而 manifest 的臂是项目自己的格式；靠 `kind: pytest` 这类写法去猜，猜错了就会打出假的标记，或者漏掉。
+007 建议两种做法：派发时要求 pytest 类的臂在设计提交上通过过一次，或者加 `rl task preflight T-x --arm <name>`。两种做法都要插件先认出“哪个臂是在跑测试”，而臂是项目自己的格式。靠 `kind: pytest` 这类写法去猜，猜错了会打出假标记，或者漏掉。就算认出来了，退出码为 0 也不等于测试真的跑了（RV-0028 F1）。
 
-现有机制其实已经是 007 要的“设计期检查”：语义测试由科学家在设计提交上跑（`rl task test`），结果记在任务的 `tests` 里、不算证据，派发时没通过就打 `untested`，评审者也看得到。缺的只是一句话：语义测试应该覆盖什么、在什么环境里跑。E-0009@2 的做法（语义测试覆盖整个 `cpu_contracts` 范围）在现有机制里就能记录和检查，只要把它写成 `semantic_tests`。
+现有机制够用：语义测试由科学家在设计提交上跑（`rl task test`），结果记在任务的 `tests` 里、不算证据；评审请求是自由文本，RV-0028 就是这样附上 581 项结果的。缺的是两条说明：一是该跑什么、在什么环境里跑；二是要看实际执行的个数，不能只看退出码。覆盖得够不够，交给评审者判断。
 
 所以只改说明，不加命令、不加 manifest 约定、不加记录。
 
 ### 1.3 修法
 
-- **科学家卡**（`cards.py:118` 那一段）加一句：语义测试至少覆盖 manifest 里那些本身就是在跑测试的臂的全部范围；环境按 brief 给正式运行定的环境来跑，需要的环境变量（如 `TMPDIR`）直接写进命令里，这样 `rl task test`、测试 job 和正式运行用的是同一个环境。
-- **`rl experiment set --semantic-tests` 的帮助**（`cli.py:850`）写同样的意思：“the command that runs the semantic tests: at least everything the manifest's own test arms run, in the environment the brief sets for the run”。
-- **评审者卡**（`cards.py` 的 REVIEWER，`:180` 一带）加一句：设计评审时核对语义测试是否覆盖了 manifest 里的测试臂、是否用了 brief 的环境；没有覆盖是 method finding。
-- 语义测试因此会变长（E-0009@2 的 581 个测试要几分钟）。长的照现有方式跑：在后台跑 `rl task test`，或者 `compute.tests: job` 时作为 `design-test` job 跑。`rl task test` 本身的超时是 30 分钟（`tasks.py:351`）。
+- **科学家卡**（`cards.py:118` 那一段）加一段：请求设计评审之前，在设计提交上运行 manifest 里那些本身就是在跑测试的臂（或者范围相同的命令），环境照正式运行来，需要的环境变量（如 `TMPDIR`）直接写进命令。看实际执行、取消选择、跳过、失败各多少，只看退出码不够；有取消选择或跳过，要先查清原因。在评审请求里写明提交、命令、环境和这些个数。能放进语义测试的就放进去；本地 `rl task test` 有 30 分钟上限（`tasks.py:351`），预计超时的用测试 job（`compute.tests: job`），或者像 RV-0028 那样另外跑，再贴出结果。
+- **`rl experiment set --semantic-tests` 的帮助**（`cli.py:850`）加一句指向上面这段：“the design-time checks; the manifest's own test arms belong here when they fit the local time limit (see the scientist card)”。
+- **评审者卡**（`cards.py` 的 REVIEWER，`:180` 一带）加一句：设计评审时，对照评审请求里的个数，核对 manifest 自己的测试臂是不是真的照正式运行的环境全跑了；没有给出个数、范围比臂窄、个数和臂对不上，都是 method finding。
 
 ### 1.4 不做
 
-- `rl task preflight` 命令，manifest 里的 `preflight: true` 一类约定，派发时按臂的内容猜测试臂并打标记。理由见 1.2。
+- `rl task preflight` 命令，manifest 里的 `preflight: true` 一类约定，派发时按臂的内容猜哪个是测试臂再打标记。理由见 1.2。
+- 启动包里 “tests at this commit” 那一行只列结果、不列命令（`pack.py:381`），同一提交上一条范围窄的旧命令也会显示 pass。评审者卡已经要求按评审请求里的个数核对，不看这一行；这一行被误读还没有观察到，先不改。
 
 ### 1.5 原则 5
 
-防的损失：一次 2.5 小时的正式运行、一轮评审、一条无效证据和一次修订，都是因为语义测试的范围和环境比正式运行窄。三处说明就够，不需要新的规则或记录；覆盖得够不够交给科学家和评审者判断。
+防的损失：C1 的两个缺陷要等 1,888 秒的正式运行才暴露，而且还可能出现 RV-0028 那样的假通过。两张卡和一段帮助就够了，不需要新的规则或记录；覆盖够不够，由科学家和评审者判断。
 
-## 2. 009 验收后删除任务工作树
+## 2. 009 验收后清理工作树
 
 ### 2.1 核实
 
-- `gitops.remove_worktree`（`gitops.py:284`）只调用 `git worktree remove`，整个代码里没有调用方。`rl task accept` 之后工作树一直留着；llm-opt 到 11-30 累计 30 个，每个带一个 `.venv`，都在 NFS 上。
-- 已初始化子模块的工作树，`git worktree remove` 会以 “working trees containing submodules cannot be moved or removed” 拒绝，`git submodule deinit -f` 之后仍然拒绝（llm-opt 009）。
-- 用户 11-30 给 llm-opt 定了规则（`docs/constraints.md:12`）：任务验收合并后，验收者用 `git worktree remove`（不加 `--force`）删除工作树；被拒就先确认那些文件不需要保留；分支 `sr/T-x` 保留；进行中、被退回、被取消的任务不删；hypothesis 任务的工作树在它的子任务都结束、它本身被接受之后删。按这条规则，llm-opt 已经手动删掉了大部分，现在剩 8 个（T-0001 进行中，T-0012 已取消，其余进行中）。
-- 工作树在验收之后还有人用的地方：`gitops.follow` 把它快进到合并提交；修复设计 1.3 的合并后补测在里面跑 `rl task test`；`rl doctor` 核对结果文件时先找任务工作树里的文件，找不到再找主 checkout（`snapshot.py:122-130`，注释已经写着“until it is merged and removed”）；启动包的 `_worktree` 打印路径（`pack.py:194`）。
+- `gitops.remove_worktree`（`gitops.py:284`）只调用 `git worktree remove`，用 `check=False`，不返回结果，整个代码里没有调用方。`rl task accept` 之后的输出、待办和角色卡都没有提到工作树。llm-opt 到 11-30 累计了 30 个工作树，每个带一个 `.venv`，都在 NFS 上。
+- 已初始化子模块的工作树，`git worktree remove` 会以 “working trees containing submodules cannot be moved or removed” 拒绝，`git submodule deinit -f` 之后照样拒绝（llm-opt 009）。Git 先看有没有子模块，再查工作树干不干净，所以这条拒绝说明不了别的检查已经通过。子模块的仓库放在主仓库的 `.git/worktrees/<T>/modules/...` 下（llm-opt 的 T-0024 就是这样），子模块里另一个本地分支或 stash 上的工作只存在那里，`git worktree prune` 会连同管理目录一起清掉。
+- 用户 11-30 给 llm-opt 定的规则（`docs/constraints.md:12`）是：任务验收合并后，验收者用 `git worktree remove`（不加 `--force`）删工作树，被拒就先确认那些文件不需要保留；分支 `sr/T-x` 保留；进行中、被退回、被取消的任务不删；hypothesis 任务的工作树要等它的子任务都结束、它本身被接受之后才删。llm-opt 按这条规则手动删掉了大部分，现在剩 8 个。
+- 会话不一定在自己的启动目录里工作：`scientist-H1` 的会话目录是 T-0001，它却在 T-0024 上跑并登记了本地测试（`inbox.elsewhere` 会提示会话去另一个工作树，`inbox.py:130-141`）。llm-opt 008 还记录过，后台测试和编辑同时在用 T-0024。所以“没有会话的 cwd 在里面”证明不了工作树没人在用。
+- 验收之后还会用到工作树的地方：
+  - `gitops.follow` 把它快进到合并提交。
+  - 修复设计 1.3 的合并后补测在里面跑；合并状态取最近一次结果，所以先通过、后来又有别的 job 登记失败时，会重新出现 `merge-failed`，还要回到这个工作树。
+  - hypothesis 的科学家会话从 hypothesis 任务的工作树启动（`sessions.folder`，`sessions.py:136-148`）。工作树不在时会拒绝打开（`NOT_FOUND`），连只需要处理记录的唤醒也被挡住，比如子任务补测失败、作业在验收后才结束这类事项。llm-opt 照用户的规则手动删了树之后，这已经是会发生的事。
+  - `rl doctor` 核对结果文件时，先找任务工作树里的文件，找不到再找主 checkout（`snapshot.py:118-132`）。两处都没有时就跳过摘要校验；绝对路径连这一步回退也没有。
+  - 结果导入可以读工作树里被忽略的文件（`runs.py:527-576`），交付时只要求 `outputs` 里列的文件已提交（`tasks.py:754-759`）。所以一个已登记、只存在于工作树里的被忽略文件，会被不加 `--force` 的删除一起带走。
 
-### 2.2 修法：由结束任务工作的命令删除
+### 2.2 判断（原则 1、3、5）
 
-**什么时候删。** 插件把用户在 llm-opt 的规则变成命令自己的一步：
+初稿让命令自动删除，第一轮评审指出这样做不安全（第 5 节）：命令判断不了工作树还有没有人在用，判断不了子模块里有没有只存在本地的历史，也判断不了被忽略的已登记结果有没有别的副本。这几件事验收者看得到，插件看不到。llm-opt 的做法，也就是由验收者在验收后自己删，已经实际跑通了。插件缺的是引导：没人提醒，所以堆了 30 个。
 
-- `rl task accept` 记下 accepted 之后，合并不需要补测时（主线已经包含交付，或者 `test_state(M)` 是通过；hypothesis、tree、phase 任务本来就不需要），删这个任务的工作树。
-- 合并需要补测时（修复设计 1.3 的 `merge-check`），验收时不删；由结束 `merge-check` 的那次 `rl task test`（主线上包含 M 的提交通过）删。
-- hypothesis 任务：只在所有 `part_of` 它的任务都已结束时删。验收时还有子任务没结束（会带 `open-children` 标记），就不删，`rl doctor` 列出来。
-- 被取消、被退回、进行中的任务不删。
+所以插件只做引导：说清楚这个工作树能不能删、还在等什么、用哪条命令删、删之前要另存什么。删由验收者做。工作树被删掉之后，插件自己的命令也不能因此卡住。
 
-**删之前的检查。** 任何一条不满足就不删，命令输出写明原因，`rl doctor` 也列出来：
+### 2.3 修法
 
-1. 没有打开的会话的 `cwd` 在这个工作树里。命令自己的关会话步骤（`cli.py:1170` 起的 `close`）先跑；研究者正在工作、没被关掉时，工作树就留着。
-2. `git worktree remove <path>`（不加 `--force`）成功，就删完了。它会拒绝有受跟踪改动或未跟踪文件的工作树；被忽略的文件（`.venv`、缓存）随工作树一起删，和 git 自己的规则、用户的规则一致。
-3. 被拒的原因只是已初始化的子模块时：工作树本身 `git status --porcelain` 为空，每个子模块递归地 `git status --porcelain` 也为空，`git submodule status --recursive` 没有 `+`（子模块停在记录的提交上，没有本地提交）。满足才 `rm -rf <path>`，再 `git worktree prune`。
-4. 其他拒绝原因（未跟踪文件、改动、子模块有本地提交）：不删，输出列出前几个文件，由验收人判断是否需要另存。
+**验收的提示。** 公共准备任务的自动验收和手动 `rl task accept` 共用的验收收尾（`_after_accept`，`tasks.py:505-514`）算出一段 `worktree` 提示，跟结果一起返回、一起打印：
 
-**怎么做。**
+- 可以删：合并不需要补测，或者已经补测通过（用修复设计 1.3 的同一套合并状态）；没有还没结束的 `part_of` 子任务，或子任务的补测还在等；没有还没结束的作业。提示写：`worktree <path> is no longer needed: git worktree remove <path>`（不加 `--force`），并说明它会连被忽略的文件一起删；分支 `sr/T-x` 保留。
+- 还不能删：列出在等什么（`merge-check of <M>`、子任务 `T-x`、作业 `J-x`），说明等这些结束后再删。
+- 只存在于这个工作树的已登记结果：结果文件的路径在这个工作树里，而主 checkout 里没有，就逐个列出，提醒先另存或确认不需要。
+- 子模块：工作树里有已初始化的子模块时，加一句：git 会因为子模块拒绝；先在每个子模块里确认没有只在本地的工作（`git -C <sub> status`、`git -C <sub> stash list`、`git -C <sub> log --branches --not --remotes`），确认之后才 `rm -rf <path>` 再 `git worktree prune`；拿不准就留着。
 
-- 删除在记录写完之后、写锁之外做（删一个带 5 GB `.venv` 的目录在 NFS 上要一段时间），失败只是一行 warning，不影响命令的结果（原则 2、3）。
-- `accept` 和 `test` 的结果里带 `remove_worktree: [T-x]`，由 `cli.main` 在关会话之后处理，和 `close`、`wake` 同一处（`cli.py:1170` 起）。
-- 删掉之后写一条事件 `task.worktree_removed`（路径和方式：`git worktree remove` 或 `rm -rf + prune`），如实记录。任务记录上的 `worktree` 字段不改，它记的是当时的路径。
-- 分支 `sr/T-x` 保留，记录和 check lines 都引用它。
-- 启动包的 `_worktree` 对不存在的路径写 `<path> (removed)`。
+**补测结束时的提示。** 结束 `merge-check` 的那次 `rl task test`，在测试结果里直接带上同一段提示（工作树现在可以删了）。普通的测试结果不经过 `cli.main` 的交接处理（`cli.py:1152-1153`），所以提示随结果返回，不挂在 `close`/`wake` 上。
 
-**已经留下的工作树。** `rl doctor` 列出已验收、工作树还在的任务，写明还留着的原因（会话还开着、补测没结束、子任务没结束、有未跟踪文件等）。能删的，提示 `rl task accept T-x`：对已验收的任务，`accept` 不再报 “is accepted, not delivered”，只做上面这一步清理，再说一次结果。这样不需要新命令，一次性清理旧项目也用同一套检查。
+**角色卡。** 会做验收的角色（科学家、协调者）的卡上加一句：验收之后照提示清理工作树，删不删、要不要另存由自己判断。这条就是 llm-opt `constraints.md:12` 的通用版本。
 
-### 2.3 和修复设计的关系
+**`rl doctor`。** 列出已验收、工作树还在的任务，每个附上同一段提示（能删就给命令，不能删就写还在等什么）。
 
-- 合并后补测要用原任务的工作树（修复设计 1.3 的 local 做法），所以补测结束之前不删。补测改用 job 模式时，工作树同样等到 `merge-check` 结束才删，规则只有一条。
-- `gitops.follow` 在删除之前跑，不受影响。
-- 修复设计 8.3 要把 AGENTS.md 和角色卡一起改；llm-opt 的 `docs/constraints.md:12` 是用户给那个项目定的规则，插件实现之后它和插件的行为重复，删不删由用户决定。
+**删掉之后不卡住。**
 
-### 2.4 原则 5
+- `sessions.folder`：任务已经结束（accepted、cancelled）而工作树不在时，会话改在项目根目录打开，启动包里写明原因。进行中的任务照旧拒绝，并给出重建命令。那是另一种情况，工作还要在工作树里做，本文不改。
+- 补测待办（修复设计 1.3）：工作树不在时，第一步先给 `git worktree add <path> <branch>`，再给切到指定主线提交的命令。
+- 启动包的 `_worktree`（`pack.py:194`）对不存在的路径写 `<path> (missing)`。插件不知道它是被验收者删的、还是项目被搬走了，只如实写“不在”。
 
-防的损失：30 个工作树、每个一个 `.venv` 堆在 NFS 上，用户只好给项目加一条手动清理的规则，而带子模块的工作树连手动的 `git worktree remove` 都删不掉。一个清理函数、两处调用、一种事件就能把用户的规则变成命令自己的一步；对已验收任务的 `accept` 兼作补删，不加新命令。
+**删掉的代码。** `gitops.remove_worktree` 没有调用方，本设计也不用它，删掉。
+
+### 2.4 不做
+
+- 命令自动删除工作树，包括带子模块时自动 `rm -rf` + `prune` 的回退。理由见 2.2。
+- 记录删除的事件。删除由验收者在插件之外做，插件看到的只是路径不在了。
+- `rl task accept` 对已验收任务兼作清理的入口。插件不删，也就不需要这个入口。
+
+### 2.5 原则 5
+
+防的损失：工作树在 NFS 上堆了 30 个，用户只好给项目加一条手动规则；照规则删掉之后，hypothesis 科学家的唤醒和补测会因为目录不在而失败。一段从记录现算的提示、一张卡上的一句话、两处“目录不在时怎么办”，就能把用户的规则变成所有项目都有的引导，又不让插件去做它判断不了的删除。
 
 ## 3. 测试
 
-- 007：科学家卡、`--semantic-tests` 的帮助和评审者卡里有新的说明（现有的卡片文本测试里加断言）。
+- 007：
+  - 科学家卡、`--semantic-tests` 的帮助和评审者卡里有新的说明。
+  - 用 RV-0028 的 2/581 反例检查文案：卡上明确要求看执行和取消选择的个数，并写进评审请求。
 - 009：
-  - 验收时合并已测过（同 tree 或 contained）：工作树被删，分支还在，有 `task.worktree_removed` 事件。
-  - 合并需要补测：验收后工作树还在；结束 `merge-check` 的 `rl task test` 之后被删；补测失败时不删。
-  - 研究者正在工作、会话没被关：不删，输出写明。
-  - 工作树里有未跟踪文件：不删，列出文件；被忽略的文件（`.venv`）不妨碍删除。
-  - 带本地子模块（`file://`，测试里用 `-c protocol.file.allow=always`）的工作树：子模块干净时用 `rm -rf` + `prune` 删掉，`git worktree list` 里不再有它；子模块有改动或本地提交时不删。
-  - hypothesis 任务：子任务都结束才删。
-  - 被取消的任务不删。
-  - 删除失败（例如目录没有权限）：命令照样成功，输出一行 warning。
-  - `rl doctor` 列出留着的工作树和原因；对已验收任务再执行 `rl task accept` 只做清理。
-  - 删掉之后：`rl doctor` 核对结果文件改找主 checkout，`rl show`、`rl task check`、启动包都正常输出。
+  - 合并不需要补测时，`accept` 的输出给出删除命令，分支和工作树都还在（插件不删）。
+  - 需要补测时，`accept` 的提示写着在等 `merge-check`；结束补测的 `rl task test` 结果里给出删除命令；补测失败时不给。
+  - 公共准备任务经 `deliver` 自动验收时，同样有提示。
+  - hypothesis 任务有没结束的子任务、或子任务的补测还在等时，提示写明在等什么；都结束后给出命令。
+  - 工作树里有登记过的被忽略结果文件、主 checkout 里没有时，提示逐个列出。
+  - 带本地子模块（`file://`，测试里用 `-c protocol.file.allow=always`）的工作树，提示里有子模块那一句。
+  - `rl doctor` 列出留着的工作树和提示。
+  - 工作树被删之后：已验收的 hypothesis 任务的科学家能在项目根目录被唤醒；补测待办先给重建命令；`rl show`、`rl task check`、启动包正常输出，`_worktree` 写 `(missing)`。
+  - 进行中任务的工作树不在时，打开会话仍然被拒绝并给出重建命令（行为不变）。
 
-## 4. schema
+## 4. schema 与发布
 
-不新增记录字段，不改已有记录的含义。新的事件类型 `task.worktree_removed` 只是事件日志里的一种 type（`Event.type` 是自由字符串）。和修复设计一起发布时随它的 schema 7；单独发布也不需要升级 schema。
+- 不新增记录字段，不加事件类型，不改已有记录的含义，不需要升 schema。
+- 功能上依赖修复设计：009 的提示用的是 1.3 的合并状态和 `merge-check`，补测待办也是 1.3 新加的。所以 009 和修复设计一起发布，或者在它之后发布。007 只改文案，可以单独发布。
+
+## 5. 评审处理
+
+第一轮：`reports/DOING/code_review/gpt-6.2-astra_9d4432d_261130-0332.md`（gpt-6.2-astra xhigh），结论“需要修改”。
+
+| 发现 | 处理 |
+|---|---|
+| 高：会话的启动目录证明不了工作树没人在用（scientist-H1 在 T-0001 启动、在 T-0024 上测试）；登记测试结果或重试 `accept` 都可能触发删除；删除排在 `close` 和 `wake` 之间会推迟交接 | 修。改为插件不删、只给提示，由验收者删（2.2、2.3）。随之去掉自动删除、`task.worktree_removed` 事件，以及对已验收任务的 `accept` 清理入口 |
+| 高：子模块干净的判定只看当前检出，`rm -rf` + `prune` 会清掉只存在于本地的子模块历史；不加 `--force` 的删除会带走只存在于工作树的被忽略已登记结果；`remove_worktree` 分不清成功和拒绝 | 修。去掉自动回退，改为提示里写明子模块要查什么，并列出只存在于工作树的已登记结果；删掉没有调用方的 `remove_worktree`（2.3） |
+| 高：补测先通过、后来又有失败时还要回到原工作树；子任务的补测或作业在父任务验收后才结束时，科学家要从父任务的工作树启动，目录不在会 `NOT_FOUND`；公共准备任务的自动验收和普通测试结果不走所说的那两处调用 | 修。提示用 1.3 的合并状态，并列出子任务和作业；已结束任务的会话在工作树不在时改在项目根目录打开；补测待办先给重建命令；提示从共享的验收收尾和测试结果里返回（2.3） |
+| 中：007 区分不了“列出了全部目录”和“真的跑了全部测试”（RV-0028 F1 的 2/581 假通过）；E-0009@2 的语义测试其实没有覆盖整个臂；损失的说法夸大了（C1 1,888 秒超过本地 30 分钟上限，C10 是独立失败，TMPDIR 是后来改的）；`manifest.parse` 只要求 `name` | 修。卡片改为要求看执行、取消选择、跳过、失败的个数并写进评审请求，超时的走 job 或另外跑；更正 1.1 的事实和损失。启动包测试行不列命令的问题记为不做，因为还没观察到误读（1.4） |
+| schema 结论成立；但 009 在功能上依赖修复设计的 `merge-check` | 采纳。第 4 节写明发布顺序 |
