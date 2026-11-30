@@ -159,7 +159,8 @@ def cmd_start(args):
     store = Store(project, "user")
     done = [made["summary"]]
     if launch.own_rl() and not launch.unusable(launch.own_rl()):  # the project runs on the rl that started it
-        launch.write_pin(project, launch.own_rl())
+        with store._lock(exclusive=True):  # one pin writer at a time (rl upgrade --use-this, launch.ensure_pin)
+            launch.write_pin(project, launch.own_rl())
     if args.prompt is not None:
         from . import tree
         done.append(tree.ask(store, args.prompt, "user"))

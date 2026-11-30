@@ -90,6 +90,7 @@ def line(f: dict, settled_by: str | None = None) -> str:
 
 HEX12 = re.compile(r"\bat ([0-9a-f]{12})\b")
 FINDING_REF = re.compile(r"\b(RV-\d+)#F(\d+)\b")
+DISPATCH_TEXT = re.compile(r"no passing test of `(.+?)` at [0-9a-f]{12}")
 
 
 def settled(tx: Tx, project, rec: dict, f: dict) -> str | None:
@@ -111,6 +112,9 @@ def settled(tx: Tx, project, rec: dict, f: dict) -> str | None:
             commit = _full_commit(project, rec, commit)
             # a dispatch flag names the design it sealed: only a pass of that design's tests settles it
             target = (about["command"], about.get("design")) if about.get("command") else None
+            named = DISPATCH_TEXT.search(f.get("text") or "")
+            if target is None and named:  # an older dispatch flag names its command in the text
+                target = (named[1], None)
             if about.get("kind") == "dispatch" and target is None:
                 return None  # which design it sealed is not recorded: no pass can be credited to it
             state = test_state(tx, project, rec, commit, target) if commit else None

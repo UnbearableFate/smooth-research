@@ -228,7 +228,8 @@ def test_an_interrupted_contained_acceptance_finishes_as_contained(project, rl, 
     with project.write() as tx:  # interrupted after the merge commit was recorded
         tx.update("T-0002", {"merge_state": "merging", "merge_commit": tip, "merge_contained": recorded})
     out = ok(rl("task", "accept", "T-0002", who=S))
-    assert "holds the delivery already" in out and not untested(project, "T-0002")
+    said = "holds the delivery already" if recorded else "on the mainline already"  # None: the records do not say
+    assert said in out and not untested(project, "T-0002")
     assert "merge-check" not in types(project, S) and git(root, "rev-parse", "HEAD") == tip
 
 
@@ -321,7 +322,41 @@ def test_a_dispatch_flag_is_settled_only_by_a_pass_of_the_design_it_sealed(proje
     ok(rl("task", "dispatch", "T-0002", who=S))
     ok(rl("task", "claim", "T-0002", who=S))
     ok(rl("experiment", "set", "E-0001", "--semantic-tests", "true", "--reason", "r3", who=S))
-    ok(rl("task", "test", "T-0002", who=S))
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    out = json.loads(ok(rl("--json", "task", "test", "T-0002", who=R)))
+    assert out["passed"] is True  # revision 3's `true` ran and passed
     shown = ok(rl("show", "T-0002"))
     line = next(x for x in shown.splitlines() if "`false`" in x)
     assert "settled" not in line
+
+
+def test_an_older_dispatch_flag_is_settled_only_by_its_own_command(project, rl):
+    """Final recheck, finding 5: a flag without about (schema 6) names its command in the text."""
+    flow.dispatched(project, rl)
+    with project.write() as tx:
+        t = tx.require("T-0002")
+        old = {"code": "untested", "text": f"no passing test of `false` at {t['design_commit'][:12]} is recorded",
+               "by": S, "at": "2026-11-20T00:00:00Z"}
+        tx.update("T-0002", {"flags": [*(t.get("flags") or []), old]})
+    shown = ok(rl("show", "T-0002"))
+    line = next(x for x in shown.splitlines() if "`false`" in x)
+    assert "settled" not in line
+
+
+def test_a_merge_the_records_cannot_place_gets_no_revert_command(project, rl):
+    """Final recheck, finding 7: an older record without the decision or its event: look before reverting."""
+    from smooth_research import inbox
+    prep(project, rl, check="test ! -f f.txt")
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
+    move_mainline(project)
+    ok(rl("task", "accept", "T-0002", who=S))
+    with project.write() as tx:
+        tx.update("T-0002", {"merge_contained": None})
+        for e in tx.all("Event", entity_id="T-0002"):
+            if e["type"] == "task.merging":
+                tx.update(e["id"], {"summary": "candidate of an older format"})
+    rl("task", "test", "T-0002", who=S)  # fails: f.txt is on the mainline
+    with project.read() as tx:
+        [item] = [i for i in inbox.for_recipient(tx, project.project.config, S) if i.type == "merge-failed"]
+    assert "revert -m" not in item.cmd and "look before reverting" in item.cmd
+    assert "revert the merge" not in item.ask

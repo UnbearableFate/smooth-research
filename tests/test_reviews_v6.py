@@ -534,8 +534,30 @@ def test_a_fix_is_credited_only_at_or_after_the_commit_the_finding_was_raised_at
     """Recheck of 3413a0d, finding 6: a round at an older commit cannot close a finding raised on newer code."""
     c1 = setup(project)
     c2 = commit(project, "src/sim.py", SIM + "\n# later\n")
-    o = {"passes": [{"commit": c1}, {"commit": c2}]}
-    assert reviews.holds_finding(project.project, o, {"pass": 1}, c2)
-    assert reviews.holds_finding(project.project, o, {"pass": 2}, c2)
-    assert not reviews.holds_finding(project.project, o, {"pass": 2}, c1)
-    assert not reviews.holds_finding(project.project, o, {}, c2)
+    o = {"passes": [{"commit": c1, "design": "E-0001@1#a"}, {"commit": c2}]}
+    assert reviews.holds_finding(project.project, o, {"pass": 1}, {"commit": c2})
+    assert reviews.holds_finding(project.project, o, {"pass": 2}, {"commit": c2})
+    assert not reviews.holds_finding(project.project, o, {"pass": 2}, {"commit": c1})
+    assert not reviews.holds_finding(project.project, o, {}, {"commit": c2})
+    # final recheck, finding 3: at the same commit, only the design the finding was raised on
+    assert reviews.holds_finding(project.project, o, {"pass": 1}, {"commit": c1, "design": "E-0001@1#a"})
+    assert not reviews.holds_finding(project.project, o, {"pass": 1}, {"commit": c1, "design": "E-0001@1#b"})
+
+
+def test_a_withdrawal_after_an_amend_is_recorded(project, rl):
+    """Final recheck of a37b286, finding 4: only a fix needs code that holds the finding's commit."""
+    c1 = setup(project)
+    reviews_per_round(project, 1)
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", c1, "--findings", FAIL_METHOD,
+          who="reviewer-RV-0001"))
+    wt = gitops.checkout_in(project.project, "T-0002")
+    git(wt, "commit", "-q", "--amend", "-m", "amended")
+    c2 = git(wt, "rev-parse", "HEAD")
+    ok(rl("review", "request", "T-0002", who=S))
+    refused(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, "--close",
+               json.dumps([{"ref": "RV-0001#F1", "status": "fixed"}]), who="reviewer-RV-0002"))
+    out = res(rl("--json", "review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, "--close",
+                 json.dumps([{"ref": "RV-0001#F1", "status": "withdrawn"}]), who="reviewer-RV-0002"))
+    assert out["status"] == "passed"
+    assert ticket(project, "RV-0001")["findings"][0]["status"] == "withdrawn"

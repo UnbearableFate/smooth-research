@@ -462,7 +462,7 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
         elif after.outcome == "fail":
             to = decider(task)
             out["summary"] += (f"\nthe mainline at {after.commit[:12]} fails {tid}'s tests: {to} opens a repair task "
-                               "or reverts the merge (merge-failed)")
+                               "or takes the change back off the mainline as its merge-failed item says")
             if to != actor.name:  # a failure recorded by another reaches the acceptor without the observer
                 out["wake"] = [to]
     return out
@@ -1151,21 +1151,10 @@ def _merge(store: Store, tid: str, seen: int, by: str, how: str) -> str:
     earlier = task.get("merge_commit") if task.get("merge_state") == "merging" else None
     if earlier and gitops.exists(store.project, earlier) \
             and gitops.is_ancestor(store.project, earlier, gitops.mainline(store.project)):
-        if task.get("merge_contained") is not None:  # decided when the merge commit was recorded
-            contained = bool(task["merge_contained"])
-        else:  # an older record: the event that recorded the commit says, else its shape (a merge commit made for
-            # it has the delivery as its first parent of two)
-            with store.read() as tx:
-                said = [e["summary"] for e in tx.all("Event", entity_id=tid) if e["type"] == "task.merging"
-                        and (e.get("summary") or "").startswith(f"merge commit {earlier[:12]}")]
-            if said:
-                contained = "(the mainline holds the delivery)" in said[-1]
-            else:
-                parents = gitops.git(gitops.top(store.project), "rev-list", "--parents", "-n", "1", earlier,
-                                     check=False).split()[1:]
-                contained = not (len(parents) == 2 and parents[0] == delivered)
+        with store.read() as tx:
+            made = acceptance_made_merge(tx, task)
         return _record_accept(store, tid, earlier, delivered, seen, by, "finished after an interruption",
-                              contained=contained)
+                              contained=None if made is None else not made)
     head = gitops.head(store.project, tid)
     if head != delivered:
         raise RLError("CONFLICT", f"{tid}'s branch is at {head[:12]}, not at its delivery {delivered[:12]}: what is "
@@ -1189,8 +1178,22 @@ def _merge(store: Store, tid: str, seen: int, by: str, how: str) -> str:
     return _record_accept(store, tid, commit, delivered, rnd, by, how, contained=contained)
 
 
+def acceptance_made_merge(tx: Tx, task: dict) -> bool | None:
+    """Whether the task's acceptance made its merge commit (False: the mainline held the delivery already), as the
+    records say: the decision kept with the commit, else the event that recorded it; None for an older record that
+    does not say (a schema 6 candidate)."""
+    if task.get("merge_contained") is not None:
+        return not task["merge_contained"]
+    m = task.get("merge_commit") or ""
+    said = [e["summary"] for e in tx.all("Event", entity_id=task["id"]) if e["type"] == "task.merging"
+            and m and (e.get("summary") or "").startswith(f"merge commit {m[:12]}")]
+    if said:
+        return "(the mainline holds the delivery)" not in said[-1]
+    return None
+
+
 def _record_accept(store: Store, tid: str, commit: str, delivered: str, rnd: int, by: str, how: str,
-                   contained: bool = False) -> str:
+                   contained: bool | None = False) -> str:
     """Move the mainline to commit (unless it holds it already) and record the acceptance, in one write and for the
     acceptance that recorded commit only: a task returned, cancelled or delivered again meanwhile keeps the
     mainline where it is. A merge commit without a passing test (test_state, read here) is flagged untested
@@ -1209,7 +1212,7 @@ def _record_accept(store: Store, tid: str, commit: str, delivered: str, rnd: int
             tx.event("task.merge_conflict", tid, changes["merge_note"])
             return _conflict_text(changes["merge_note"], public)
         untested = None
-        if task["kind"] in ("execute", "prep") and not contained:
+        if task["kind"] in ("execute", "prep") and contained is False:  # None: an older record that does not say
             state = test_state(tx, store.project, task, commit)
             if state.outcome != "pass":
                 untested = (f"the mainline moved to {commit[:12]}, which has no passing test recorded "
@@ -1220,6 +1223,9 @@ def _record_accept(store: Store, tid: str, commit: str, delivered: str, rnd: int
         tx.event("task.accepted", tid, f"{how} at {commit[:12]}" + (" (the mainline held the delivery)"
                                                                     if contained else ""))
     gitops.follow(store.project, tid, delivered, commit)
+    if contained is None:
+        return (f"accepted ({commit[:12]}, on the mainline already): an older acceptance finished; its records do not "
+                "say whether it moved the mainline, so no merge check is owed by them")
     if contained:
         return f"accepted ({commit[:12]}): the mainline holds the delivery already"
     return (f"accepted and merged ({commit[:12]}); the mainline moved"

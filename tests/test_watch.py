@@ -355,25 +355,22 @@ def test_misses_on_one_question_do_not_stop_notices_of_the_next(project, rl, fak
 def test_an_observer_started_here_for_another_project_is_not_this_ones(project, tmp_path):
     """Code review of 186314d, finding 6: --project names the process's project, not its folder."""
     import subprocess
+    import sys
     other = tmp_path / "other"
     other.mkdir()
-    proc = subprocess.Popen(["sh", "-c", "echo up; sleep 30; :", "rl", "--project", str(other), "watch", "run"],
+    up = "import sys, time; print('up', flush=True); time.sleep(30)"
+    proc = subprocess.Popen([sys.executable, "-c", up, "rl", "--project", str(other), "watch", "run"],
                             cwd=project.project.root, stdout=subprocess.PIPE, text=True)
+    same = subprocess.Popen([sys.executable, "-c", up], cwd=project.project.root, stdout=subprocess.PIPE, text=True)
     try:
-        assert proc.stdout.readline().strip() == "up"  # its arguments are in place once it runs its script
+        assert proc.stdout.readline().strip() == "up" and same.stdout.readline().strip() == "up"
         assert watch._project_of(proc.pid) == other.resolve()
         assert not watch._of_project(project, proc.pid)
-        same = subprocess.Popen(["sh", "-c", "echo up; sleep 30; :"], cwd=project.project.root,
-                                stdout=subprocess.PIPE, text=True)
-        try:
-            assert same.stdout.readline().strip() == "up"
-            assert watch._of_project(project, same.pid)
-        finally:
-            same.kill()
-            same.wait()
+        assert watch._of_project(project, same.pid)
     finally:
-        proc.kill()
-        proc.wait()
+        for p in (proc, same):
+            p.kill()
+            p.wait()
 
 
 def test_the_observer_reads_its_own_project_again_whatever_the_environment_says(project, tmp_path, monkeypatch):

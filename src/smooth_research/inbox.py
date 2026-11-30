@@ -288,7 +288,7 @@ class Rules:
     def merge_check(self, t: dict) -> None:
         """An accepted task whose merge commit nobody tested (llm-opt bugfix design 1.3): its acceptor tests the
         mainline (merge-check), or, when the mainline failed its tests, repairs or reverts it (merge-failed)."""
-        from .tasks import decider, merge_flag, merge_state
+        from .tasks import acceptance_made_merge, decider, merge_flag, merge_state
         if self.project is None:
             return
         state = merge_state(self.tx, self.project, t)
@@ -298,8 +298,9 @@ class Rules:
         m = merge_flag(t)["about"]["commit"] if merge_flag(t) else t["merge_commit"]
         if state.outcome == "fail":
             self.add(type="merge-failed", to=to, subject=t["id"], extra={"rev": state.key},
-                     ask=f"the mainline at {state.commit[:12]} fails {t['id']}'s tests: open a repair task, or revert "
-                         "the merge", cmd=f"rl task create .. | {revert_command(self.project, t, m)}",
+                     ask=f"the mainline at {state.commit[:12]} fails {t['id']}'s tests: open a repair task, or take "
+                         "the change back off the mainline", cmd=f"rl task create .. | "
+                         f"{revert_command(self.project, t, m, acceptance_made_merge(self.tx, t))}",
                      since=self.since([t["id"]]), frm=(state.record or {}).get("by") or "cli",
                      note=f"{state.text()}: {(state.record or {}).get('detail') or ''}"[:300])
             return
@@ -860,21 +861,22 @@ def recipients(tx: Tx, config: dict, types: tuple[str, ...]) -> list[str]:
     return sorted({i.to for i in all_items(tx, config) if i.type in types and i.to != "user"})
 
 
-def revert_command(project, task: dict, m: str) -> str:
-    """How to take a task's changes back off the mainline, only when its acceptance made the merge commit (the
-    delivery first, the mainline it merged second: reverted to its second parent, -m 2, the mainline's own work
-    stays). A mainline that held the delivery already has no merge of it to revert: the acceptor works out the
-    change (git log), or repairs it in a task."""
+def revert_command(project, task: dict, m: str, made: bool | None) -> str:
+    """How to take a task's change back off the mainline. When its acceptance made the merge commit (the delivery
+    first, the mainline it merged second): revert it to its second parent (-m 2), the mainline's own work stays.
+    When the mainline held the delivery already there is no merge of it to revert; when an older record does not
+    say who made the commit, the acceptor looks first."""
     from . import gitops
-    if task.get("merge_contained") is not False:  # contained, or an older record that does not say
-        return "git log <the mainline before the acceptance>.." + f"{m[:12]} (no merge of it to revert)"
+    look = f"git log <the mainline before the acceptance>..{m[:12]}"
+    if made is False:
+        return f"{look} (the mainline held the delivery: no merge of it to revert)"
     try:
         parents = gitops.git(gitops.top(project), "rev-list", "--parents", "-n", "1", m, check=False).split()[1:]
     except RLError:
         parents = []
-    if len(parents) == 2 and parents[0] == task.get("delivered_commit"):
+    if made and len(parents) == 2 and parents[0] == task.get("delivered_commit"):
         return f"git revert -m 2 {m[:12]}"
-    return f"git log <the mainline before the acceptance>..{m[:12]} (no merge of it to revert)"
+    return f"{look} (the records do not say whether the acceptance made {m[:12]}: look before reverting)"
 
 
 def merge_check_steps(project, task: dict, m: str) -> str:

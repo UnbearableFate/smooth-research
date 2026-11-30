@@ -140,11 +140,14 @@ def _project_of(pid: int) -> Path | None:
         cwd = Path(os.readlink(f"/proc/{pid}/cwd"))
     except OSError:
         return None
+    named = None  # the last --project wins, as with the CLI's own parsing
     for i, a in enumerate(argv):
         if a == "--project" and i + 1 < len(argv):
-            return (cwd / Path(argv[i + 1]).expanduser()).resolve()
-        if a.startswith("--project="):
-            return (cwd / Path(a.split("=", 1)[1]).expanduser()).resolve()
+            named = argv[i + 1]
+        elif a.startswith("--project="):
+            named = a.split("=", 1)[1]
+    if named is not None:
+        return (cwd / Path(named).expanduser()).resolve()
     try:
         env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
     except OSError:
@@ -397,7 +400,7 @@ def _launch(store: Store, pane: str | None = None) -> str:
     else in a new tab of its own. Records the launch (observer-launch.json)."""
     root = store.project.root
     rl = launch.rl_command(store.project)
-    command = f"{shlex.quote(rl)} watch run"
+    command = f"{shlex.quote(rl)} --project {shlex.quote(str(root))} watch run"  # whatever the pane's env says
     info = herdr.get("pane", pane) if pane else None
     if info is not None:
         herdr.call("pane", "run", pane, command)

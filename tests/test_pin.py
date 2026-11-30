@@ -383,7 +383,7 @@ def test_rl_resume_replaces_an_observer_that_does_not_follow(project, panes, tmp
         out = watch.replace_stale(project)
         assert out.startswith(f"stopped the observer (pid {proc.pid}, running /old/bin/rl (build oooo-1))"), out
         assert "started in pane w1:p5" in out and proc.wait(timeout=5) == -signal.SIGTERM
-        assert panes.runs() == [("w1:p5", f"{new} watch run")]
+        assert panes.runs() == [("w1:p5", f"{new} --project {project.project.root} watch run")]
         assert watch.heartbeat(project) is None and watch.launched(project)["rl"] == new
     finally:
         proc.kill()
@@ -471,7 +471,7 @@ def test_a_replaced_observer_whose_pane_is_gone_starts_in_a_new_tab(project, pan
               pane="w1:p99")
         out = watch.replace_stale(project)
         assert "the observer started in tab w1:t11" in out, out
-        assert panes.runs() == [("w1:p11", f"{new} watch run")]
+        assert panes.runs() == [("w1:p11", f"{new} --project {project.project.root} watch run")]
     finally:
         proc.kill()
 

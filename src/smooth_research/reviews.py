@@ -536,7 +536,7 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
             if status == "constrained" and not c.get("conditions"):
                 raise RLError("INVALID", f"{name} closed by constraint needs its conditions")
             if "ref" in c:
-                other, f = _earlier_finding(tx, t, str(c["ref"]), earlier)
+                other, f = _earlier_finding(tx, t, str(c["ref"]), earlier, status)
                 f.update(status=status, conditions=c.get("conditions"), closed_at=now_utc(), closed_by=actor.name,
                          closed_in=rv)
                 closed_earlier.append((other, f))
@@ -601,7 +601,8 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
                        f"{limit}){end}; {author} is told"}
 
 
-def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]]) -> tuple[str, dict]:
+def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]],
+                     status: str = "fixed") -> tuple[str, dict]:
     """The finding ref (RV-x#Fn) of an ended design round of the same task opened before the design round t, still
     open, as (its round, a dict this answer may change, kept in earlier for the write). Anything else cannot be
     recorded: refused (a later round's finding is about a later commit; a closed one was disposed of already)."""
@@ -625,29 +626,40 @@ def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]]) 
         raise RLError("NOT_FOUND", f"{ref} does not exist")
     if f["status"] in FINDING_CLOSED:
         raise RLError("INVALID", f"{ref} is {f['status']} already")
-    if not holds_finding(tx.project, o, f, (t.get("passes") or [{}])[-1].get("commit")):
-        raise RLError("INVALID", f"{ref} was raised at {raised_at(o, f)[:12] or '?'}, which this round's commit does "
-                                 "not hold: a fix is credited at that commit or a later one")
+    # a fix is seen in code that holds what the finding was raised on; a withdrawal or a constraint is the
+    # reviewer's judgement, recorded whatever the commit (after an amend, say)
+    if status == "fixed" and not holds_finding(tx.project, o, f, (t.get("passes") or [{}])[-1]):
+        raise RLError("INVALID", f"{ref} was raised at {target_text_of(o, f)}, which this round's target does not "
+                                 "hold: a fix is credited at that commit and design or a later one (withdrawn or "
+                                 "constrained, with the reason, are recorded whatever the commit)")
     return other, f
 
 
-def raised_at(o: dict, f: dict) -> str:
-    """The commit of the pass of round o that raised finding f ('' when the record does not say)."""
+def raised_pass(o: dict, f: dict) -> dict:
+    """The pass of round o that raised finding f ({} when the record does not say)."""
     passes = o.get("passes") or []
     n = f.get("pass") or 0
-    return (passes[n - 1].get("commit") or "") if 0 < n <= len(passes) else ""
+    return passes[n - 1] if 0 < n <= len(passes) else {}
 
 
-def holds_finding(project, o: dict, f: dict, at: str | None) -> bool:
-    """A round reviewing commit at can close finding f of round o: at is the commit f was raised at, or a later one
-    (git says it holds it). Not when git cannot say, nor for a target that is no commit."""
-    raised = raised_at(o, f)
-    if not raised or not at:
+def target_text_of(o: dict, f: dict) -> str:
+    p = raised_pass(o, f)
+    return ((p.get("commit") or "")[:12] or "?") + (f" ({p['design']})" if p.get("design") else "")
+
+
+def holds_finding(project, o: dict, f: dict, at: dict) -> bool:
+    """A pass at (its commit and design) can verify the fix of finding f of round o: at the commit f was raised at
+    with the same design (a design changed at an unchanged commit is another target), or at a later commit (git
+    says it holds it). Not when git cannot say, nor for a target that is no commit."""
+    raised = raised_pass(o, f)
+    commit, then = (at or {}).get("commit"), raised.get("commit")
+    if not commit or not then:
         return False
-    if raised == at:
-        return True
+    if commit == then:
+        return not raised.get("design") or raised.get("design") == at.get("design")
     from .gitops import contains
-    return bool(project is not None and contains(project, raised, at))
+    return bool(project is not None and contains(project, then, commit))
+
 
 def earlier_round(o: dict, t: dict) -> bool:
     """Round o was opened before round t (ticket numbers grow)."""
