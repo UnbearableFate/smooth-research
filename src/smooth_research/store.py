@@ -338,28 +338,54 @@ class Store:
         self.project.state_dir.mkdir(parents=True, exist_ok=True)
         return os.open(self.project.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
 
+    def _gate_file(self) -> int | None:
+        """The gate in front of the lock (design 2026-11-30 bugfix 010-012, 2.2). --read-only uses an existing one
+        and makes none."""
+        path = self.project.state_dir / "write.gate"
+        if self.read_only:
+            try:
+                return os.open(path, os.O_RDONLY)
+            except FileNotFoundError:
+                return None
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+
+    def _wait(self, fd: int, mode: int, deadline: float, start: float, exclusive: bool, data: int) -> None:
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise RLError("LOCKED", f"the research store stayed busy: waited {time.monotonic() - start:.0f}s "
+                                            f"to {'write' if exclusive else 'read'}; {_holder(data)}. Nothing was "
+                                            "written; run the command again (it is not retried, since running it "
+                                            f"twice could write twice). Lock file: {self.project.lock_path}") from None
+                time.sleep(0.05)
+
     @contextmanager
-    def _lock(self, exclusive: bool) -> Iterator[None]:
-        """The process lock: shared for reads, exclusive for writes. The writer holding it notes itself in the lock
-        file (process, host, command, since when), so one that waits in vain can say who held it."""
+    def _lock(self, exclusive: bool, timeout: float | None = None) -> Iterator[None]:
+        """The process lock: shared for reads, exclusive for writes, with writers first: a writer takes the gate
+        (write.gate) before the lock and keeps it while it writes; a reader passes the gate (shared) on its way to the
+        lock and leaves it at once. So readers that come while a writer waits queue behind it; the writer waits only
+        for the readers already in. One deadline (timeout, LOCK_TIMEOUT_S by default) covers both. The writer holding
+        the lock notes itself in the lock file (process, host, command, since when), so one that waits in vain can
+        say who held it."""
         fd = self._lock_file()
         if fd is None:
             yield
             return
-        held = False
+        gate, held = None, False
         try:
+            gate = self._gate_file()
             start = time.monotonic()
-            while True:
-                try:
-                    fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() - start > LOCK_TIMEOUT_S:
-                        raise RLError("LOCKED", f"the research store stayed busy: waited {time.monotonic() - start:.0f}s "
-                                                f"to {'write' if exclusive else 'read'}; {_holder(fd)}. Nothing was "
-                                                "written; run the command again (it is not retried, since running it "
-                                                f"twice could write twice). Lock file: {self.project.lock_path}") from None
-                    time.sleep(0.05)
+            deadline = start + (LOCK_TIMEOUT_S if timeout is None else timeout)
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            if gate is not None:
+                self._wait(gate, mode, deadline, start, exclusive, fd)
+            self._wait(fd, mode, deadline, start, exclusive, fd)
+            if gate is not None and not exclusive:
+                os.close(gate)  # a reader leaves the gate once it is in
+                gate = None
             held = exclusive
             if held:
                 note = {"pid": os.getpid(), "host": socket.gethostname(), "since": now_utc(),
@@ -370,7 +396,9 @@ class Store:
         finally:
             if held:
                 os.ftruncate(fd, 0)
-            os.close(fd)  # closing releases the lock
+            os.close(fd)  # closing releases the lock, then the gate
+            if gate is not None:
+                os.close(gate)
 
     @contextmanager
     def _open(self, write: bool) -> Iterator[Database]:

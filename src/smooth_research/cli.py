@@ -686,7 +686,7 @@ def cmd_run(args):
         if args.exec_id:
             flags["execution_ref"] = {"kind": args.exec_kind, "executor_namespace": args.exec_namespace,
                                       "opaque_id": args.exec_id, "locator": args.exec_locator}
-        out = [runs.record(store, {"observed_at": now_utc(), **obs, **flags}) for obs in items]
+        out = [runs.record(store, {"observed_at": now_utc(), "source": "local-shell", **obs, **flags}) for obs in items]
         return out[0] if len(out) == 1 else {"records": out, "summary": "\n".join(r["summary"] for r in out)}
     if a == "import-result":
         reported = load_json_arg(args.manifest)
@@ -1109,7 +1109,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = ss.add_parser("record", help="record an observation of an attempt (queries nothing)")
     s.add_argument("--observation")
     s.add_argument("--attempt")
-    s.add_argument("--source", default="local-shell")
+    s.add_argument("--source", help="who observed it (default local-shell, unless the --observation file says)")
     s.add_argument("--observed-at")
     s.add_argument("--state", choices=ENUMS["execution_state"])
     s.add_argument("--outcome", choices=ENUMS["outcome"])
@@ -1130,7 +1130,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("--reason", required=True)
     s = ss.add_parser("handled")
-    s.add_argument("attempts")
+    s.add_argument("attempts", help="comma-separated attempt ids (ATT-x,ATT-y)")
     s.add_argument("--note", required=True)
     s = ss.add_parser("usage")
     s.add_argument("--accounting-ref", required=True)
@@ -1217,12 +1217,17 @@ def main(argv: list[str] | None = None) -> int:
 def unexpected_hint(root) -> str:
     """The line after an unexpected error (design 2026-11-30 bugfix 010-012, 6.3): it may be a plugin problem or
     a malformed argument; a command may have written records before it failed."""
-    from .cards import BUG_REPORTS, bug_reports_dir
-    from .upgrade import build
-    where = f"{root}/{bug_reports_dir(root)}/" if root else f"the project's {BUG_REPORTS}/"
-    return (f"unexpected error in smooth-research (build {build()}); if the command wrote records before it, check "
-            f"them (rl show / rl status) before running it again; if this looks like a plugin problem, record it "
-            f"in {where} (your role card says how)")
+    try:
+        from .cards import bug_reports_dir
+        from .upgrade import build
+        where = f"in {root}/{bug_reports_dir(root)}/" if root else \
+            "in the directory your pack head names for them, or in your next note"
+        made = f" (build {build()})"
+    except Exception:  # the hint never hides the error it follows
+        where, made = "in the directory your pack head names for them, or in your next note", ""
+    return (f"unexpected error in smooth-research{made}; if the command wrote records before it, check them (rl show "
+            f"/ rl status) before running it again; if this looks like a plugin problem, record it {where} (your "
+            "role card says how)")
 
 
 def _main(args) -> int:
