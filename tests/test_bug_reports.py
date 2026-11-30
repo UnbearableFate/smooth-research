@@ -13,10 +13,11 @@ from smooth_research.store import Store
 from conftest import git
 
 
-def test_every_role_card_carries_the_rule():
+def test_every_role_card_carries_the_rule_without_naming_the_directory():
     for role in CARDS:
         text = card(role)
-        assert "docs/bug-reports/" in text and "Do not change the plugin" in text, role
+        assert "the pack head names for them" in text and "mkdir -p" in text, role
+        assert "Do not change" in text and "bug-report" not in text, role
 
 
 def test_the_pack_names_the_main_checkouts_directory_from_a_task_worktree(project, monkeypatch, tmp_path):
@@ -78,7 +79,8 @@ def test_a_hook_outside_a_project_gives_the_hint_without_a_path(tmp_path, monkey
         raise OSError("unreadable")
     monkeypatch.setattr(hooks, "find_project", broken)
     got = hooks.user_prompt("claude", json.dumps({"cwd": str(tmp_path), "prompt": "hi"}))
-    assert "decision" not in got and "the project's docs/bug-reports/" in got["systemMessage"]
+    assert "decision" not in got and "the directory your pack head names" in got["systemMessage"]
+    assert "docs/bug-report" not in got["systemMessage"]
 
 
 def test_a_refusal_in_a_hook_stays_quiet(tmp_path, monkeypatch):
@@ -89,7 +91,8 @@ def test_a_refusal_in_a_hook_stays_quiet(tmp_path, monkeypatch):
 def test_a_project_that_kept_them_in_docs_bug_report_goes_on_there(project):
     root = project.project.root
     (root / "docs" / "bug-report").mkdir(parents=True)
-    assert f"Plugin problems: {root}/docs/bug-report/ " in pack.build(project, parse("coordinator"))["pack"]
+    text = pack.build(project, parse("coordinator"))["pack"]
+    assert f"Plugin problems: {root}/docs/bug-report/ " in text and "docs/bug-reports" not in text
 
 
 def test_a_failing_session_start_hook_answers_with_json_and_exit_zero(project, rl, monkeypatch):
@@ -99,4 +102,30 @@ def test_a_failing_session_start_hook_answers_with_json_and_exit_zero(project, r
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps({"cwd": str(project.project.root)})))
     code, out, err = rl("hook", "session-start", "--host", "claude")
     assert code == 0 and "decision" not in out
-    assert "docs/bug-reports" in json.loads(out)["systemMessage"] and "OSError" in err
+    assert "the directory your pack head names" in json.loads(out)["systemMessage"] and "OSError" in err
+
+
+def test_an_unreadable_docs_directory_fails_neither_the_pack_nor_the_hint(project, monkeypatch):
+    from pathlib import Path
+    real = Path.is_dir
+
+    def denied(self):
+        if self.name == "bug-report":
+            raise PermissionError("no search permission")
+        return real(self)
+    monkeypatch.setattr(Path, "is_dir", denied)
+    root = project.project.root
+    assert f"{root}/docs/bug-reports/" in pack.build(project, parse("coordinator"))["pack"]
+    assert f"{root}/docs/bug-reports/" in cli.unexpected_hint(root)
+
+
+def test_a_failing_host_session_note_is_said_after_the_greeting(project, monkeypatch, capsys):
+    monkeypatch.setenv("SMOOTH_RESEARCH_SESSION", "scientist-H1")
+
+    def broken(*a, **k):
+        raise KeyError("session")
+    monkeypatch.setattr(sessions, "open_record", broken)
+    got = hooks.session_start("codex", json.dumps({"cwd": str(project.project.root), "session_id": "abc"}))
+    text = got["hookSpecificOutput"]["additionalContext"]
+    assert text.startswith("Smooth Research project at") and "Noting this conversation's id failed" in text
+    assert "KeyError" in capsys.readouterr().err

@@ -50,11 +50,11 @@ def session_start(host: str, raw: str) -> dict:
     rl = rl_command(project)
     name = os.environ.get(ENV_SESSION)
     if name:
-        _note_host_session(project, name, event)
+        trouble = _note_host_session(project, name, event)
         return _out("SessionStart", f"Smooth Research project at {project.root} (CLI: {rl}). You are the session "
                                     f"{name}. Run `{rl} pack` first and work from what it prints; `{rl} inbox` lists "
                                     "what waits on you. When nothing waits on you, end your turn: the command that "
-                                    "hands you work tells you." + _which_rl(project))
+                                    "hands you work tells you." + _which_rl(project) + trouble)
     return _out("SessionStart", f"Smooth Research project at {project.root} (CLI: {rl}). Use the smooth-research "
                                 f"skill: `{rl} status` shows the project; `{rl} resume` runs it (the coordinator's "
                                 "pane, the sessions with work, the observer)." + _link_hint(rl) + _which_rl(project)
@@ -88,12 +88,13 @@ def _link_hint(rl: str) -> str:
             "installed plugin's rl), so the user can run `rl init` and `rl start` in a terminal.")
 
 
-def _note_host_session(project, name: str, event: dict) -> None:
+def _note_host_session(project, name: str, event: dict) -> str:
     """A session started without a host session id rl chose (Codex, or a coordinator rl start ran in a terminal):
-    its id from the host's event, so a later opening goes on with that conversation."""
+    its id from the host's event, so a later opening goes on with that conversation. '' when done or refused (a busy
+    store: a later opening starts a new conversation); after an unexpected failure, a sentence with the hint."""
     sid = event.get("session_id")
     if not sid:
-        return
+        return ""
     try:
         from . import sessions
         from .store import Store
@@ -103,8 +104,14 @@ def _note_host_session(project, name: str, event: dict) -> None:
         if s and not s.get("host_session_id"):
             with store.write() as tx:
                 tx.update(s["id"], {"host_session_id": str(sid)})
-    except Exception:  # a hook never fails
-        return
+    except RLError:
+        return ""
+    except Exception:  # a hook never fails: it says what went wrong instead
+        import traceback
+        from .cli import unexpected_hint
+        traceback.print_exc()
+        return f" (Noting this conversation's id failed: {unexpected_hint(project.root)}.)"
+    return ""
 
 
 def _out(event: str, text: str) -> dict:
