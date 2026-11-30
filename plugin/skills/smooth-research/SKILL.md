@@ -88,8 +88,10 @@ draws it; the observer redraws it while it runs).
 - `src/`: experiment code. `research/`: the records (`research/state/`, never edited by hand), sealed documents,
   task work directories (`research/work/T-x/`), the tree draft before it is recorded (`research/tree-draft/`).
 - Each task has a branch `sr/T-x` and a worktree next to the project (`<project>-worktrees/T-x`), made when the
-  task gets its holder. The mainline moves only when the CLI accepts a task: a merge commit on the task branch, its
-  tests, then a fast-forward.
+  task gets its holder. The researcher merges the mainline into it and tests (`{{rl}} task test`) before
+  delivering. The mainline moves only when the CLI accepts a task: a merge commit on the task branch, then a
+  fast-forward; no test runs there, and a mainline commit no test covers is flagged and tested afterwards by the
+  acceptor (a `merge-check` item). rl never removes a worktree: the accept output says how, the acceptor decides.
 
 ## References
 

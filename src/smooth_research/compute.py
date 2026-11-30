@@ -190,6 +190,15 @@ def steps(store: Store, name: str | None = None, commit: str | None = None, atte
     if attempt and not recorded:
         out.append(f"note: {attempt} was registered without --resource; this assumes {res.name}")
     out += [f"problem: {p}" for p in problems if res.remote or "no commit" not in p]
+    if res.remote and commit and FULL_COMMIT.match(commit):  # llm-opt bugfix design 1.4: noted, not solved here
+        try:
+            from .gitops import gitlinks
+            subs = gitlinks(project, commit)
+        except RLError:
+            subs = []
+        if subs:
+            out.append(f"note: the staged source (git archive) holds no submodule content ({', '.join(subs[:4])}): "
+                       "prepare it on the compute side")
     where = locations(project, res, commit, attempt)
     att = attempt or "<ATT>"
     env = f"SR_ATTEMPT_ID={att} SR_SPEC_DIGEST={digest}"

@@ -140,4 +140,12 @@ def doctor(store: Store) -> dict:
     if check["unregistered_objects"]:
         lines.append("unregistered objects (an interrupted seal; harmless, re-run the command that sealed them): "
                      + ", ".join(check["unregistered_objects"]))
-    return {**check, "record_problems": dangling, "summary": "\n".join(lines)}
+    from .tasks import worktree_hint  # accepted tasks whose worktree is still there (009 design 2.3)
+    with store.read() as tx:
+        accepted = [t["id"] for t in tx.all("Task") if t["state"] == "accepted" and t.get("worktree")]
+    kept = [(tid, hint) for tid in accepted if (hint := worktree_hint(store, tid))]
+    if kept:
+        lines.append(f"worktrees of accepted tasks still there ({len(kept)}):")
+        lines += [f"  {line}" for _, hint in kept for line in hint]
+    return {**check, "record_problems": dangling, "kept_worktrees": [tid for tid, _ in kept],
+            "summary": "\n".join(lines)}

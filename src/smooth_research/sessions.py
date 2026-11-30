@@ -134,19 +134,34 @@ def choose_entry(store: Store, role: str, prefer: str | None = None) -> adapters
 
 
 def folder(store: Store, tx: Tx, name: str) -> str:
-    """Where a session works: a task's worktree for its scientist or researcher, else the project root. The
-    worktree is the one of this project (a project restored elsewhere has its own); one that is missing is refused
-    with the way to make it again."""
+    """Where a session works (place, without the note)."""
+    return place(store, tx, name)[0]
+
+
+def place(store: Store, tx: Tx, name: str) -> tuple[str, str | None]:
+    """Where a session works, and why it is not where it would be (or None): a task's worktree for its scientist or
+    researcher, else the project root. The worktree is the one of this project (a project restored elsewhere has its
+    own). An ended task's worktree that is gone (removed by its acceptor, or a project restored without git) leaves
+    its session in the project root (009 design 2.3); a task still in work refuses, with the way to make it again."""
     rec = subject_of(tx, name)
     if rec and rec["_label"] == "Task" and parse(name).role in ("scientist", "researcher"):
         if rec.get("worktree"):
-            here = gitops.checkout_in(store.project, rec["id"])
-            if not here.is_dir():
-                raise RLError("NOT_FOUND", f"{rec['id']}'s worktree {here} is missing (a project moved or restored?):"
-                                           f" make it again on its branch: git worktree add "
-                                           f"{gitops.worktree_path(store.project, rec['id'])} {rec.get('branch')}")
-            return str(here)
-    return str(store.project.root)
+            try:
+                here = gitops.checkout_in(store.project, rec["id"])
+            except RLError:
+                here = None  # no git here: only the records were restored
+            if here is not None and here.is_dir():
+                return str(here), None
+            if rec.get("state") in TASK_DONE:
+                return str(store.project.root), (f"{rec['id']} is {rec['state']} and its worktree is not there: "
+                                                 "working from the project root")
+            if here is None:
+                raise RLError("INVALID", f"{rec['id']}'s worktree cannot be found: {store.project.root} is not in a "
+                                         "git repository")
+            raise RLError("NOT_FOUND", f"{rec['id']}'s worktree {here} is missing (a project moved or restored?):"
+                                       f" make it again on its branch: git worktree add "
+                                       f"{gitops.worktree_path(store.project, rec['id'])} {rec.get('branch')}")
+    return str(store.project.root), None
 
 
 # -- binding records to live agents ----------------------------------------------------------------------------
@@ -507,13 +522,16 @@ def open_session(store: Store, name: str, items: list[inbox.Item] | None = None)
     with store.write() as tx:
         if open_record(tx, name):  # opened meanwhile by another command: that one runs
             return f"{name}: being started by another command"
-        cwd = folder(store, tx, name)
+        cwd, moved = place(store, tx, name)
+        if moved:  # its conversation is bound to a folder that is gone; a new one reads its pack (009 design 2.3)
+            resume = None
         sid = tx.next_id("Session")
         s = tx.create("Session", {"id": sid, "name": name, "role": actor.role, "subject": actor.subject or "project",
                                   "host": entry.entry, "entry": str(entry), "model": entry.model,
                                   "effort": entry.effort, "status": "open", "cwd": cwd,
                                   "conversations": 1 + sum(o.get("conversations") or 0 for o in rows)})
-        tx.event("session.opened", name, f"{entry} in {cwd}" + (f", going on with {resume}" if resume else ""))
+        tx.event("session.opened", name, f"{entry} in {cwd}" + (f", going on with {resume}" if resume else "")
+                 + (f" ({moved}; a new conversation)" if moved else ""))
     try:
         started = launch.start_agent(store, s, resume=resume)
     except RLError as exc:
@@ -530,7 +548,7 @@ def open_session(store: Store, name: str, items: list[inbox.Item] | None = None)
         return f"{name}: opened, waits at a dialog ({started['waiting'][:200]})"
     rl = launch.rl_command(store.project)
     first = (f"{NOTICE} You are {name}. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
-             "waits on you. ") + " | ".join(notice_line(i) for i in items[:3])
+             "waits on you. ") + (f"({moved}.) " if moved else "") + " | ".join(notice_line(i) for i in items[:3])
     why = type_items(store, s, started["pane"], items, first)
     return f"{name}: opened ({entry})" + ("" if why is None else f"; its first prompt was not typed ({why})")
 

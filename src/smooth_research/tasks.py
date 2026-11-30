@@ -150,8 +150,9 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
     waits = "" if coordinators or held else \
         f"; it waits on {', '.join(waiting)}: rl task dispatch {tid} hands it to its researcher, whose session " \
         f"opens when they are accepted; rl task claim {tid} starts its branch now (merge the mainline later)"
-    return _result(tid, f"{tid} {kind} {task['state']}: {title}{where}{waits}"
-                   + (f"; envelope {envelope} ({tier_note})" if tier_note and kind == "hypothesis" else ""), fl)
+    return _submodules(store, _result(tid, f"{tid} {kind} {task['state']}: {title}{where}{waits}"
+                       + (f"; envelope {envelope} ({tier_note})" if tier_note and kind == "hypothesis" else ""), fl),
+                       tid)
 
 
 def tier_envelope(tx: Tx, project, target: str) -> tuple[str | None, str]:
@@ -206,6 +207,18 @@ def _result(rid: str, summary: str, fl: Flags | None = None, **more) -> dict:
     return out
 
 
+def _submodules(store: Store, out: dict, tid: str) -> dict:
+    """The worktree's submodules to initialize as a next step (llm-opt bugfix design 1.3): checked after the write,
+    outside the records' lock, and never done here (a slow clone would hold up every other command)."""
+    try:
+        hint = gitops.submodule_hint(store.project, tid)
+    except RLError:
+        hint = None
+    if hint:
+        out["next"] = list(out.get("next") or []) + [hint]
+    return out
+
+
 def _claim_changes(tx: Tx, store: Store, task: dict, holder: str) -> dict:
     branch, path = gitops.make_worktree(store.project, task["id"])
     return {"state": "active", **_hold(tx, task, holder), "branch": branch,
@@ -253,8 +266,8 @@ def claim(store: Store, actor: Actor, tid: str) -> dict:
         tx.event("task.claimed", tid, actor.name + (f", taken from {other}" if other else ""))
         task = tx.require(tid)
     taken = f"; taken from {other}, who is told" if other else ""
-    return _result(tid, f"{tid} held by {actor.name}; worktree {task['worktree']}{taken}", fl, next=nxt,
-                   wake=[other] if other else None)
+    return _submodules(store, _result(tid, f"{tid} held by {actor.name}; worktree {task['worktree']}{taken}", fl,
+                                      next=nxt, wake=[other] if other else None), tid)
 
 
 def release(store: Store, actor: Actor, tid: str) -> dict:
@@ -289,7 +302,7 @@ def release(store: Store, actor: Actor, tid: str) -> dict:
     if waiting:
         return _result(tid, f"{tid} released; it waits on {', '.join(waiting)}: rl task accept of the last of them "
                             f"hands it to {who}", fl)
-    return _result(tid, f"{tid} released to {who}", fl, wake=[who])
+    return _submodules(store, _result(tid, f"{tid} released to {who}", fl, wake=[who]), tid)
 
 
 def cancel(store: Store, actor: Actor, tid: str, reason: str) -> dict:
@@ -661,6 +674,7 @@ def _after_accept(store: Store, tid: str) -> dict:
                 if moved:
                     wake.append(claimant(d))
                     notes.append(f"{d['id']} goes to {claimant(d)}")
+                    nxt += _submodules(store, {}, d["id"]).get("next") or []
             except RLError as exc:
                 notes.append(f"{d['id']} not handed on ({exc.message[:200]}): {claimant(d)} claims it")
                 wake.append(claimant(d))
@@ -679,6 +693,7 @@ def _after_accept(store: Store, tid: str) -> dict:
                 if moved:
                     notes.append(f"{d['id']} goes to {d['holder']}")
                     wake.append(d["holder"])
+                    nxt += _submodules(store, {}, d["id"]).get("next") or []
             except RLError as exc:  # its creator's to-do now: dispatch it again (inbox.task_results)
                 notes.append(f"{d['id']} not handed on ({exc.message[:200]}): {d['creator']} dispatches it again")
                 wake.append(d["creator"])
@@ -880,7 +895,8 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
         return _result(tid, f"{tid} goes to {researcher} when {', '.join(waiting)} is accepted: no session is "
                             f"opened before its work can start (to start it now: rl session open {researcher})"
                             f"{sealed}", fl, warnings=warnings)
-    return _result(tid, f"{tid} dispatched to {researcher}{sealed}", fl, warnings=warnings, wake=[researcher])
+    return _submodules(store, _result(tid, f"{tid} dispatched to {researcher}{sealed}", fl, warnings=warnings,
+                                      wake=[researcher]), tid)
 
 
 # -- blockers -------------------------------------------------------------------------------------------------

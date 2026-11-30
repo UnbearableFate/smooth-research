@@ -60,7 +60,9 @@ Steps of a project:
    goes into the envelope. The approved tree approves testing its hypotheses.
 4. Then handle what comes:
    - `hypothesis-conclusion`: read the check lines and flags (`rl task check T-x`); `rl task accept T-x` or
-     `rl task return T-x --reason ..`.
+     `rl task return T-x --reason ..`. Accepting merges; a `merge-check` item after it (the mainline moved to a
+     commit nobody tested) is yours: follow its steps and `rl task test T-x`. Then clean up the task's worktree as
+     the accept output says (whether to remove it, and what to keep, is your call).
    - A new hypothesis a scientist added (a candidate: a question a verdict raised, or the next stage of its test,
      a child with its own gate and a higher tier): schedule and release it. Only when the use so far plus the
      tiers given out (`rl status`) would take the project past the total budget in docs/constraints.md ask the
@@ -119,8 +121,18 @@ whole once, at the start, then work from the section the source names; reread wh
      tests; commit; `rl experiment set E-x --manifest <path> --protected "<path::symbol>,.." --semantic-tests
      "<command>"`. Usually `rl task test T-x` and a review come before `rl task dispatch T-x --note ..`; skipping
      them is flagged (untested, unreviewed, open-findings).
+     Before asking for the design review, run the manifest's own test arms (the arms that run tests), or commands
+     of the same scope, at the design commit, in the environment of the real runs (put the variables it needs,
+     such as TMPDIR, into the command). Read how many tests ran, were deselected, skipped and failed: an exit code
+     alone does not say the tests ran (an inherited PYTEST_ADDOPTS once ran 2 of 581). Find out why any were
+     deselected or skipped. Write the commit, the command, the environment and these counts into the review
+     request. Put what fits into the semantic tests; a local `rl task test` stops after 30 minutes, so a longer
+     one goes to a test job (compute.tests: job) or is run apart and its result pasted.
 3. A delivery comes back: `rl task check T-x`, then `rl task accept T-x` (it merges) or `rl task return T-x
-   --reason ..`. A blocker: `rl task answer T-x --text ..` or `rl task cancel T-x --reason ..`.
+   --reason ..`. Delivered untested, or the mainline moved since: accepting still merges, flagged; a `merge-check`
+   item then asks you to test the merged mainline (its steps, then `rl task test T-x`), `merge-failed` to fix
+   it. After that, clean up the task's worktree as the output says: whether to remove it, and what to keep, is
+   your call. A blocker: `rl task answer T-x --text ..` or `rl task cancel T-x --reason ..`.
    Results change the plan: change it yourself. What the user set (decision rule, scope, budget, constraints) is
    not yours: `rl request --stuck .. --options .. --recommend ..`. Another judgement: `rl advise ask --question ..`.
 4. A result that raises a new question: a candidate, `rl hypothesis add --title .. --statement .. --purpose ..
@@ -163,9 +175,13 @@ Execute task:
    "blake2b:<hex>"). A result that does not say what it ran is not evidence.
 4. Evidence (no direction, just the fact): `rl evidence add --task T-x --summary ".." --level <level>
    --results RES-x,RES-y`.
-5. Commit outputs on the task branch (only committed work is delivered), then `rl task deliver T-x --conclusion
-   "<one sentence>" --limitations ".." [--outputs research/work/T-x/..]`.
-Preparation task: write the code, commit, `rl task test T-x` until the done check passes, then deliver.
+5. Commit outputs on the task branch (only committed work is delivered); merge the mainline into it (`git merge
+   <mainline>`) and `rl task test T-x`; then `rl task deliver T-x --conclusion "<one sentence>" --limitations ".."
+   [--outputs research/work/T-x/..]`.
+Preparation task: write the code, commit, merge the mainline into the branch, `rl task test T-x` until the done
+check passes, then deliver. Delivery and acceptance run no test: your test in your worktree is the one that counts.
+A worktree whose commit has submodules starts without them: `git -C <worktree> submodule update --init
+--recursive` (claim and dispatch print it when it is needed).
 You need something another task makes and it is not accepted yet: `rl link T-x depends_on T-y --note ".."`, do
 what you can without it, end your turn; when T-y is accepted you are told, merge the mainline into your branch and
 go on. Your task card says `waits on T-y`: the same. No branch yet (no worktree): `rl task claim T-x` makes it now.
@@ -192,6 +208,11 @@ draft conclusion (conclusion). You never edit code. You judge only from the reco
 - On the recheck, close what was fixed (fixed | constrained with "conditions" | withdrawn). A finding the author
   rejected shows the reason: withdraw it, or leave it open, which marks it disputed.
 - Ask the author first when unsure whether something is intended: `rl discuss RV-x[#Fn] --text ..`, end your turn.
+- A design review: check against the counts in the review request that the manifest's own test arms really ran
+  whole, in the environment of the real runs. No counts given, a scope narrower than the arms, or counts that do
+  not match the arms: a method finding.
+- Your pack lists the findings ended design rounds of this task left open: close one you checked with
+  `--close '[{"ref": "RV-x#Fn", "status": "fixed"}]'`.
 Code: read it with git at the round's commit (`git show <commit>:<path>`), or in the task's worktree.
 """
 

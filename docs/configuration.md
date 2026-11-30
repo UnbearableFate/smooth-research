@@ -68,7 +68,7 @@ compute:
 | `src/` | 实验代码。`rl init` 先把项目目录建成 uv 项目（见第 4 节），代码包在 `src/<包名>/`。init 在 `src/` 放一个忽略 `__pycache__/` 和 `*.py[cod]` 的 `.gitignore` |
 | `docs/` | 只放给人读的文档：`plan.md`（`rl start --plan` 导入的计划，封存）、`constraints.md`（约束文档，见第 2 节）、`research.html`（研究页，`docs/.gitignore` 让它不进 git）、`explanations/`（用户要求的解释）、`glossary.md`（术语表，研究页里也显示）。`explanations/*.md` 和 `glossary.md` 由协调者用 `rl docs <路径> --message ..` 提交到主线 |
 | `research/` | 记录和工作目录：`state/`（数据库 `research.lattice`、写锁 `write.lock`、观察者的心跳 `observer.json`（schema 6 以前的 watcher 写 `watch.json`）和锁 `watch.lock`、`config.last-read.json`、升级时的备份 `backups/`）、`documents/objects/`（封存的文档）、`snapshots/`（`rl export` 的默认输出位置）、`literature/`（文献检索的记录）、`artifacts/<attempt>/`（本机 run 的输出）、`work/T-x/`（任务的工作文档，在任务的 worktree 里写、随分支合并）、`tree-draft/`（建树者写的建树草稿 `tree.yaml` 和约束草稿 `constraints.md`，不是记录；`rl tree record` 记下后删掉）。`research/.gitignore` 让 `state/` 和 `artifacts/` 不进 git |
-| 任务的分支和 worktree | 任务得到持有者时，CLI 从主线建分支 `sr/T-x` 和 worktree `<仓库目录>-worktrees/T-x`（放在仓库目录旁边；项目是仓库里的一个子目录时，会话在 worktree 里的同一个子目录工作）：协调者放行时，科学家新建执行或准备任务时，或者认领、派发一个还没有 worktree 的任务时。依赖的任务（`--depends-on`）还没验收时先不建，因为分支要从已经合入前置的主线开出：这时派发只记下研究者，不开会话；最后一个前置验收时，`rl task accept` 为它建分支并通知研究者（还没派发的，通知创建者认领或派发）。主线只在 CLI 接受任务时移动：先在任务分支上做一个合并主线的 merge commit，在它上面跑任务的测试，通过后主 checkout 快进到这个提交。测试没通过仍要移动主线时用 `rl task accept T-x --force --reason ..`（记一个 `force` 标记）；合并冲突不能强制 |
+| 任务的分支和 worktree | 任务得到持有者时，CLI 从主线建分支 `sr/T-x` 和 worktree `<仓库目录>-worktrees/T-x`（放在仓库目录旁边；项目是仓库里的一个子目录时，会话在 worktree 里的同一个子目录工作）：协调者放行时，科学家新建执行或准备任务时，或者认领、派发一个还没有 worktree 的任务时。依赖的任务（`--depends-on`）还没验收时先不建，因为分支要从已经合入前置的主线开出：这时派发只记下研究者，不开会话；最后一个前置验收时，`rl task accept` 为它建分支并通知研究者（还没派发的，通知创建者认领或派发）。研究者交付前先把主线合进任务分支，在自己的 worktree 里 `rl task test`。主线只在 CLI 接受任务时移动：先在任务分支上做一个合并主线的 merge commit，主 checkout 快进到这个提交。交付和接受都不跑测试，也不因测试拒绝；主线移到的提交没有测试记录覆盖时，任务记一个 `untested` 标记，接受者收到 `merge-check` 待办，照待办里的步骤补测（`rl task test T-x`），失败时是 `merge-failed`。合并冲突时不合并。插件不删 worktree：接受的输出说明记录里还有没有要在那里做的事、怎么删，删不删由接受者判断；`rl doctor` 列出已接受、worktree 还在的任务 |
 
 导入的计划不能换：再导入不同的计划会报 CONFLICT，判断依据是已经封存的计划。新的文档或新的方向，由协调者用 `rl tree open --from <文档>` 交给建树者起草，用户批准后 `rl tree record` 记下（见下面的“假设树”）。
 
@@ -265,7 +265,7 @@ compute:
 | `compute.coordinator` | `local` | `local`：普通本机工作流。`login`：协调者在登录节点，所有工作负载（包括测试、smoke、构建和分析）通过配置的作业 MCP 或 skill；不让 checkout 和 `jobs: shell` 的资源用于执行，登记应带 `--resource`（不带照样记下，留 `no-executor` 标记）。不认识的值警告并按 `login` 处理 |
 | `compute.default` | `local` | `rl compute steps` 不写资源时用的资源，也是 pack 里显示的默认资源。`rl run register` 不自动采用它：`local` 模式下可以不写 `--resource`（不记录资源），`login` 模式照样记下并留 `no-executor` 标记 |
 | `compute.repository` | `none` | `code: git` 的资源缺 git remote 时，`rl compute sync` 怎么办：`github-private` 用 `gh repo create --private` 建一个仓库再推送；`none` 不建，提示问用户代码放到哪里 |
-| `compute.tests` | `local` | `local`：`rl task test` 在任务的 worktree 里直接运行实验的语义测试或 prep 任务的完成检查，交付 prep 任务和接受时的合并测试也在本地跑。`job`：这些测试作为短作业运行（`rl run register --task T-x --request-id <新 id> --purpose design-test --minutes N`，走执行器的项目再加 `--resource <资源>`；run 记下当时的测试命令、提交和实验版本），结果用 `rl task test T-x --record pass|fail --attempt <ATT>` 记下，每个作业记一次（记的是那个作业跑的命令，之后改了命令或实验版本要重跑）；接受时任务停在 merging，等合并测试的作业（`--purpose merge-test`）结束：记下作业结束的那条命令（`rl run ended` 或 `rl run record`）就完成接受，中断了的接受重跑 `rl task accept T-x` 或 `rl resume` 接着做。`compute.coordinator: login` 时总按 `job`，不管这里写的是什么：登录节点上不跑测试。 |
+| `compute.tests` | `local` | `local`：`rl task test` 在任务的 worktree 里直接运行实验的语义测试或 prep 任务的完成检查，（交付和接受不跑测试）。`job`：这些测试作为短作业运行（`rl run register --task T-x --request-id <新 id> --purpose design-test --minutes N`，走执行器的项目再加 `--resource <资源>`；run 记下当时的测试命令、提交和实验版本），结果用 `rl task test T-x --record pass|fail --attempt <ATT>` 记下，每个作业记一次（记的是那个作业跑的命令，之后改了命令或实验版本要重跑）；接受后的补测（`merge-check`）也这样跑，登记时加 `--commit <主线提交>`。不再接受新的 `--purpose merge-test` 登记，旧项目里还没结束的照常结束。`compute.coordinator: login` 时总按 `job`，不管这里写的是什么：登录节点上不跑测试。 |
 | `compute.resources` | `{local: {kind: local}}` | 资源名到设置的映射，整体替换默认值。名字以字母或数字开头，只能用字母、数字、`.`、`_`、`-`。`login` 模式下没有能用的资源时，不提供执行步骤，也不回退到本机 |
 | `<资源>.kind` | 有 `host` 或 `connect: local` 时为 `remote`，否则 `local` | `local` 使用调用者的 checkout，输出到 `research/artifacts/<attempt>/`；`remote` 在别的执行环境运行一个提交的快照，包括共享目录上的集群作业 |
 | `<资源>.host` | 无 | ssh 或 pi-env-mcp 的连接目标；`connect: local` 不需要 |
@@ -339,12 +339,12 @@ compute:
   前两步在 `bin/rl` 启动器里用 shell 完成。`--python` 低于 rl 要求的版本（3.13）时拒绝。uv 失败时 init 停下。
 - `rl start --plan <计划.md> [--prompt "<给建树者的要求>"] [--title ..] [--no-exec]`：用户确认配置后在终端里运行（设计 2026-11-28，`--prompt` 见设计 2026-11-29）。生成目录和数据库，把计划（一个 Markdown 文件）复制成 `docs/plan.md` 并封存；`--prompt` 把用户的要求原话记进建树请求，协调者打开建树者时交给它（空字符串拒绝；已经开始过的项目也可以再加）；不是 git 仓库时先 `git init`，然后 `git add -A` 提交项目目录里的全部内容（`.gitignore` 照常生效）：任务分支从主线建。提交失败只报告，后面照做。然后和 `rl resume` 一样打开协调者和观察者：在 herdr 里，协调者开在自己的 tab 并切到前面；不在 herdr 里、又是在终端里运行时，协调者就在这个终端里运行（exec，会话记录里记下主机和进程号，靠它判断协调者还在不在；新事项由它的 hook 送达），观察者不启动；不是终端（例如在 agent 的命令工具里）或带 `--no-exec` 时，只打印启动协调者的命令。已经开始过的项目再运行，等于 `rl resume`；给的计划和已封存的不同时拒绝。新项目没带 `--plan` 时拒绝。
 - `rl setup [--link]`：重建插件自己的 CLI 环境；`--link` 只写 `~/.local/bin/rl`（`SMOOTH_RESEARCH_BIN` 可改目录）：一个小脚本，每次调用时找已安装的插件（先 Claude Code 的，再最新的 Codex 的）运行它的 `bin/rl`，插件升级后不用重写。那里已有别的 `rl` 时不覆盖。
-- `rl resume`：一次性操作，随时可以再跑：先接着做中断了的验收合并，再打开协调者的 pane（没打开时），然后打开所有有待办却没开着会话的会话，启动观察者（没在运行时），最后打印状态。没有 herdr 时只做第一步，并提示 `rl session open <名字> --print`。
+- `rl resume`：一次性操作，随时可以再跑：先替换跟不上项目 rl 的观察者、把旧合并测试作业的候选分支对回记录（中断了的验收是接受者的待办，`rl task accept T-x` 完成它），再打开协调者的 pane（没打开时），然后打开所有有待办却没开着会话的会话，启动观察者（没在运行时），最后打印状态。没有 herdr 时只做第一步，并提示 `rl session open <名字> --print`。
 - `rl status`：只打印状态，不启动任何东西：观察者在不在跑（只作信息）、正在进行的工作、等用户的事、“没按流程做的事”（标记）、有事却没开会话的、工作已结束但还开着的会话、停在对话框的会话。
 - `rl session open|close|list [<名字>] [--print] [--force]`：见第 1 节“会话”。
 - `rl tree [prompt|check|record]`：不带子命令时打印假设树；其余见第 1 节“假设树”。
 - `rl watch [run|once|start]`：见第 1 节“观察者”。
-- `rl task accept T-x [--force --reason ..]`：合并提交上的测试没通过仍要移动主线时加 `--force --reason`，这是唯一要强制的一步。
+- `rl task accept T-x`：只合并，不跑测试，没有 `--force`；中断在合并之后的接受（`acceptance-unfinished` 待办）重跑这条命令完成。
 - `rl agent dialog <名字>`、`rl agent answer <名字> <选项> --reason ..`：见第 1 节“对话框”。
 - `rl usage statusline`：Claude Code 的状态栏命令，从标准输入读状态栏的 JSON，任何输入都不会让它失败。
 - `rl compute [show|steps|sync] [<资源>] [--commit <sha>] [--attempt ATT]`、`rl run register ... --resource <资源>`、`rl run ended`：见第 1 节“计算资源”。

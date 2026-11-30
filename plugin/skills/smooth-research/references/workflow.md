@@ -203,12 +203,19 @@ With `compute.tests: job` a task's tests are jobs too. Register one with `{{rl}}
 --request-id <new id> --purpose design-test --minutes N` (and `--resource <name>` where the project runs through an
 executor); its run keeps the test command, commit and experiment revision of that moment. Run the command at that
 commit, then `{{rl}} task test T-x --record pass|fail --attempt <ATT>` (once per job). A command or revision changed
-afterwards needs a new job. An acceptance waits on its merge test the same way (`--purpose merge-test`): the
-candidate is the branch `sr-accept/<project tag>/T-x`, which `{{rl}} compute sync` pushes for a git resource. The
-command that records the job's end (`{{rl}} run ended` or `{{rl}} run record`) finishes the acceptance; running
-`{{rl}} task accept T-x` again goes on with an interrupted one, and so does `{{rl}} resume`. When the merge test
-fails, `{{rl}} task accept T-x --force --reason ..` still moves the mainline (flagged); a merge conflict is never
-forced: resolve it on the branch and deliver again.
+afterwards needs a new job.
+
+Delivery and acceptance run no test. Before delivering, the researcher merges the mainline into the task branch
+and runs `{{rl}} task test T-x` in its own worktree (submodules initialized there:
+`git -C <worktree> submodule update --init --recursive`). `{{rl}} task accept T-x` only merges: it is never refused
+for a test, and there is no `--force`. When the mainline it moves to holds a commit no test record covers (an
+untested delivery, or the mainline moved since), the task is flagged `untested` and its acceptor gets a
+`merge-check` item: test that mainline commit as the item says (in the worktree, or as a design-test job with
+`--commit`), then `{{rl}} task test T-x`. A failure is a `merge-failed` item: fix it on the mainline (a new task or a
+fix) and test again. A merge conflict is never merged: resolve it on the branch and deliver again. An acceptance
+interrupted after its merge is an `acceptance-unfinished` item; running `{{rl}} task accept T-x` again finishes it.
+After the acceptance, its output says what the records still need from the task's worktree, or how to remove it;
+rl never removes a worktree: whether nobody works there and nothing in it is needed is the acceptor's call.
 
 ### Jobs through an external executor
 

@@ -198,7 +198,10 @@ def _worktree(store: Store, t: dict) -> str:
     except RLError:
         return t.get("worktree") or "-"
     # removed by its acceptor, or a project moved: rl says only that it is not there (009 design 2.3)
-    return str(here) + ("" if here.is_dir() else " (missing)")
+    if here.is_dir():
+        return str(here)
+    return str(here) + (" (missing; its session works from the project root)" if t.get("state") in TASK_DONE
+                        else " (missing)")
 
 
 def _compute(store: Store) -> list[str]:

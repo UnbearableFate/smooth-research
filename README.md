@@ -53,10 +53,12 @@ docs/constraints.md, is its task's envelope. New hypotheses come when a verdict 
 scientist's next step has its own gate and a higher tier.
 
 A task gets its holder, a branch `sr/T-x` and a worktree beside the project (`<project>-worktrees/T-x`) when it is
-released or made; one that depends on tasks not yet accepted waits until they are. The mainline moves only when
-the CLI accepts a task: a merge commit of the mainline on the task branch, the task's tests on that commit, then a
-fast-forward of the main checkout. Failing tests stop it unless `rl task accept --force --reason ..`; a merge
-conflict always does.
+released or made; one that depends on tasks not yet accepted waits until they are. Before delivering, the
+researcher merges the mainline into the task branch and runs `rl task test` in its worktree. The mainline moves
+only when the CLI accepts a task: a merge commit of the mainline on the task branch, then a fast-forward of the
+main checkout. Acceptance runs no test and is never refused for one; a mainline commit no test covers is flagged
+`untested` and its acceptor tests it afterwards (a `merge-check` item). A merge conflict always stops it. rl never
+removes a worktree: the accept output says what the records still need there, or how to remove it.
 
 A review round is one author, one target (a task's commit or a draft conclusion) and one reviewer session, with at
 most `limits.reviews_per_round` reviews (two by default: review, fix, recheck, fix). Findings have a category (method or engineering) and a severity; the

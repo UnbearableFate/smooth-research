@@ -894,7 +894,9 @@ def build_parser() -> argparse.ArgumentParser:
     for sx in (ss.choices["add"], s):
         sx.add_argument("--manifest", help="path of the manifest in the repository (arms, seeds, split, config)")
         sx.add_argument("--protected", help="path::symbol units the researcher may not change")
-        sx.add_argument("--semantic-tests", help="the command that runs the semantic tests")
+        sx.add_argument("--semantic-tests", help="the command that runs the semantic tests: the design-time "
+                        "checks; the manifest's own test arms belong here when they fit the local time limit (see "
+                        "the scientist card)")
         sx.add_argument("--brief", help="a document file explaining the design")
         sx.add_argument("--estimate")
 
