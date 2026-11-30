@@ -1,12 +1,13 @@
 # Smooth Research：llm-opt 问题记录 010–012、远程代码暂存（snapshot → detached worktree）与观察者职责的修改设计
 
-2026-11-30 · 草案，未评审，未实现
+2026-11-30 · 草案（第 6 节为同日新增的规则），待评审，未实现
 
 来源有两部分：
 
 - `/home/yu/workspace/llm-opt/docs/bug-report/` 的 010–012（001–009 已由 `design/old/smooth-research-llm-opt-bugfix-2026-11-30.md` 与 `smooth-research-preflight-worktree-cleanup-2026-11-30.md` 处理）。
 - 用户 2026-11-30 在 llm-opt 协调者会话里提出的问题：本地 + Miyabi 的方式“总会产生大量 snapshot”；任务已经用 worktree 隔离，为什么还要 snapshot。讨论后用户选定方案：远程用 `git worktree add --detach` 代替 `git archive` 快照，只读、跑完即删、子模块单独处理（第 4 节）。
 - 用户同日要求梳理“观察者该做而没做的事”，选定三项：用量上限停摆的识别与恢复、主机健康提醒、该清理未清理的提醒（第 5 节）。
+- 用户同日要求把 llm-opt 的“插件问题记录”规则变成插件对每个角色的规则：运行时发现由插件引起的错误，记到项目的 `docs/bug-reports/` 下（第 6 节）。
 
 按 AGENTS.md 第 4 条，本文是事前参考，实现时按实际情况调整并回写。代码位置以 c109a6d 为准。
 
@@ -14,12 +15,13 @@
 
 | # | 根因（已核实） | 修法 | 主要位置 |
 |---|---|---|---|
-| 010 | 旧验收流程在 `temp_checkout` 里建 `sr-accept-*` 临时 checkout，进程被杀时 `finally` 不执行 | **已由 001 的修法消除**：验收不再建临时 checkout（现在的合并候选是 `sr-accept/` 分支，`gitops.CANDIDATES`）。不改代码（用户决定，第 7 节）；llm-opt 的遗留目录已手动清理 | — |
+| 010 | 旧验收流程在 `temp_checkout` 里建 `sr-accept-*` 临时 checkout，进程被杀时 `finally` 不执行 | **已由 001 的修法消除**：验收不再建临时 checkout（现在的合并候选是 `sr-accept/` 分支，`gitops.CANDIDATES`）。不改代码（用户决定，第 9 节）；llm-opt 的遗留目录已手动清理 | — |
 | 011 | 存储锁是“轮询 + 非阻塞 flock”，读者随时能拿共享锁；多个会话频繁 `rl status/pack/inbox` 时写者一直拿不到排他锁（写者饥饿），60 秒后 `LOCKED`。通知步骤因此失败，而它本可安全重试 | ① 锁改为写者优先（加一个闸门锁）；② 通知（`wake`）遇 `LOCKED` 退避重试，因为记 told 是幂等的；③ 恢复观察者“打开会话”的能力，但只限一种情形：有待办、没有会话、通知没送到（第 2.3 节） | `store._lock`、`sessions.wake`、`watch.look`/`watch.beat`、AGENTS.md 原则 3 |
 | 012 | ① `expected_end` = 登记时刻 + `--minutes`（`runs.py:166`），不是开始运行的时刻；② `job-overdue` 规则（`inbox.py:563`）把 `queued`/`prepared` 也算进去，且**不看 `handled_at`**（只有 `job-ended` 那一支看），所以 `rl run handled` 对它无效；③ 13 个 attempt 先后过期，每个都是新事项，Stop 钩子各拦一次，观察者过了 deadline 还会再提醒 | ① 预计结束从进入 `running` 的那次观察起算；`queued` 不判超时；② `handled` 对 `job-overdue` 生效：在状态或观察变化之前不再出现；③ `rl run handled` 的帮助写明逗号分隔；④ `rl run record` 的 `LOCKED` 由 011 的写者优先解决 | `runs.record`、`inbox.jobs`、`cli` |
 | 暂存 | 远程 run 用 `git archive` 把每个提交解到 `<ws>/snapshots/<sha>/`，只读、从不删除；`tests: job`（login 模式强制）让每个被测提交都暂存一份；`git archive` 不含子模块内容 | 远程暂存改为 `git worktree add --detach`（从 `<ws>/repo.git` 或共享 checkout 的仓库）到 `<ws>/src/<sha>`，初始化子模块，`chmod -R a-w`；作业首尾校验 HEAD 与干净；最后一个用它的 attempt 导入或处理完后打印删除步骤；共享文件系统上的测试作业直接在任务工作树里跑，不暂存。无 git 仓库的上传路径（pi-env-mcp upload）保留 archive 并补上子模块 | `compute._sync_steps`、`compute.locations`、`runs`、`tasks.test`、workflow.md |
 
 | 观察者 | 观察者只看已开会话的“没送到/等太久”；agent 因用量上限停住、磁盘将满、负载过高、合并后未清理的 worktree 与暂存，都没人报告 | ① 识别用量上限停住的会话，报告并在恢复后重新交付；② 本机磁盘与负载低于/高于阈值时报告；③ 列出该清理而未清理的 worktree 与远程暂存。②③ 只报告不处理 | `watch.py`、`launch.py`、`inbox.py`、`cli.status_lines`、`page.py`、`project.py` |
+| 问题记录 | “插件问题记录”只是 llm-opt 约束文件里的规则，其他项目的插件问题随会话丢失 | 所有角色共用的卡加一条：插件引起的错误记到项目根的 `docs/bug-reports/NNN-slug.md`；pack 头部给出绝对路径与版本；`rl --version`；未处理异常时提示记录，钩子不因内部错误拦截 | `cards.COMMON`、`pack.build`、`cli.main` |
 
 记录格式：012 的“从 running 起算”只改 `expected_end` 的写入时机，暂存位置写在已有的 `resource`/locations 字段里，`handled_at` 已存在。预计**不需要升 schema**；实现时若要给 attempt 加字段（如 `staged`），按原则 4 升 schema 8 并写迁移。
 
@@ -121,7 +123,7 @@
 **规则：**
 
 1. `code: git`（远程有 `<ws>/repo.git`）和 `connect: local`（共享文件系统，可直接用项目仓库）：用 detached worktree，路径 `<ws>/src/<sha>/`。
-2. ~~无仓库的上传路径保留 `git archive`~~（用户 2026-11-30 决定，见第 7 节）：远程资源默认只用 GitHub。代码一律推到 GitHub 私有仓库（`compute.repository: github-private`），主机从它 clone/fetch 到 `<ws>/repo.git`，再按本节建 detached worktree。`pi-env-mcp` upload tar 的路径不再作为默认；配置里显式写了 `code: archive` 的旧项目照旧可用（不删读旧配置的能力），但打印一行提示建议改为 `code: git`。
+2. ~~无仓库的上传路径保留 `git archive`~~（用户 2026-11-30 决定，见第 9 节）：远程资源默认只用 GitHub。代码一律推到 GitHub 私有仓库（`compute.repository: github-private`），主机从它 clone/fetch 到 `<ws>/repo.git`，再按本节建 detached worktree。`pi-env-mcp` upload tar 的路径不再作为默认；配置里显式写了 `code: archive` 的旧项目照旧可用（不删读旧配置的能力），但打印一行提示建议改为 `code: git`。
 3. 暂存脚本（打印给 agent 执行，rl 仍不连接资源）：
    ```sh
    set -eu
@@ -241,23 +243,55 @@ test "$(git -C "$src" rev-parse HEAD)" = "$sha" && test -z "$(git -C "$src" stat
 - `docs/configuration.md` 的 `agents` 一节：`health_minutes`、`health.disk_min_gb`、`health.disk_min_percent`、`health.load_per_core`。
 - 角色卡：验收人的卡里一句“合并后清理任务的 worktree（`git worktree remove`，带子模块时 `rm -rf` 后 `git worktree prune`）”；协调者卡里说明 `session-limited`、`host-health`、`cleanup-worktree` 三种待办怎么处理。
 
-## 6. 测试计划
+## 6. 新规则：各角色记录插件问题（docs/bug-reports）
+
+### 6.1 来源与要防的损失
+
+- 用户 2026-11-30 在 llm-opt 的 `docs/constraints.md` 里为该项目定了一条规则：运行中遇到与插件有关的问题，在 `docs/bug-report/` 下新建一个问题文件，写明现象、触发条件、相关记录、影响、绕过办法；不改插件，记完照常工作。两天内各角色（协调者、scientist-H1、scientist-H1.8、researcher-T-0024）写了 12 份，本设计和 `design/old/smooth-research-llm-opt-bugfix-2026-11-30.md` 都以它们为输入。
+- 这条规则只在 llm-opt 的约束文件里。其他项目（如 better_muon）没有它，插件问题只能在用户恰好看到时才被发现；agent 通常绕过去继续干活，绕过办法和触发条件随会话结束而丢失。011 的 RV-0034 若没有记录，就只是一次“评审挂了很久”。
+- 用户 2026-11-30 决定把它变成插件的规则，对每个角色生效，目录为 `docs/bug-reports/`。
+
+**原则 5 的答案。** 防的损失：插件问题的现象、触发条件和绕过办法随会话丢失，修插件时没有依据（llm-opt 之外的项目已经如此）。更短的形式：它就是角色卡里的一条说明，不加记录类型、不加命令、不进研究数据库；判断“是不是插件引起的”交给角色自己。唯一的确定性部分是 6.3 的未处理异常提示，因为那时 agent 手上只有一段 traceback，不知道该记到哪里。
+
+### 6.2 规则（写进所有角色共用的卡 `cards.COMMON`）
+
+卡里的文字（英文，与现有卡一致），大意：
+
+- 运行中遇到看来是插件引起的错误（`rl` 的报错或 traceback、明显不对的拒绝或输出、钩子、观察者、通知与会话、合并与验收流程），在**项目根目录**的 `docs/bug-reports/` 下新建一个文件 `NNN-<short-english-slug>.md`（编号 = 已有最大编号 + 1，文件已存在就顺延），并在同目录 `README.md` 的表格里加一行（编号、标题、发现者会话名、日期）；目录或 README 不存在就建。
+- 内容：现象（原样贴出报错）、触发条件（命令与时间）、相关记录 ID（T-x、RV-x、ATT-x……）、插件版本（pack 头部或 `rl --version`）、影响、已采取的绕过办法、建议（可选）。
+- 写在项目根目录（主 checkout），不写在任务 worktree 里，也不随任务分支提交，避免多个 worktree 编号冲突和合并冲突；提交由协调者在主线上做（与其他非任务文件相同）。
+- 不修改插件本身；记完照常继续工作，不等插件修好（原则 3）。研究代码自己的错误、插件按原则 2 正确拒绝的操作不算；拿不准就记，由用户判断。
+
+### 6.3 让规则在需要时可用
+
+1. **pack 头部给出路径和版本。** 角色在任务 worktree 里工作，`docs/` 的相对路径会指到 worktree。pack 头部加一行：`Plugin problems go to <root>/docs/bug-reports/ (rl <version>).`，`<root>` 是 `store.project.root`。
+2. **`rl --version`。** 打印插件版本，供记录引用（现在只能从 `__init__.__version__` 看到）。
+3. **未处理异常的提示。** `cli.main` 只接住 `RLError`；其他异常现在直接以 Python traceback 退出。改为接住后照常打印 traceback 到 stderr，再加一行 `this is an internal error of smooth-research <version>: record it in <root>/docs/bug-reports/ (see your role card) and go on`（找不到项目时省去路径），退出码保持 1。`rl hook` 遇到未处理异常时，与 `RLError` 一样输出 `systemMessage` 并返回 0，不让钩子因插件内部错误拦住 agent（原则 3）。
+
+### 6.4 不做的
+
+- 不把问题记录写进研究数据库，不在 `rl status`、待办或研究页里列出，不通知协调者（原则 5：用户直接读目录，llm-opt 一天 12 份都是这样读的）。
+- 不自动生成问题文件（插件判断不了一次报错是不是插件的问题）；6.3 只给提示。
+- llm-opt 已有的 `docs/bug-report/`（单数）不迁移：它的约束文件仍有效，新规则写 `docs/bug-reports/`。若用户希望合并，手动改名即可。
+
+## 7. 测试计划
 
 - 011：两个进程持续读（循环 `store.read()`），第三个进程写，断言写在一次读的时间内完成；`wake` 在 `LOCKED` 后重试成功；观察者：有未送达事项且无会话的评审者在两拍后被打开、每拍最多一个；手动关闭过的会话不被打开；协调者与建树者不被打开。
 - 012：登记 3 个 attempt，只把第一个记 `running`，推进时间：只有第一个可能超时；对超时的 attempt `handled` 后不再出现，新观察后可以再出现；`handled ATT-a ATT-b` 的报错提示逗号。
 - 观察者 5.1：用 herdr 的假 pane 内容造出两个宿主的上限文字，断言会话记上 `limited`、协调者/用户待办各出现一次；`resets_at` 过后未送达事项被重新键入一次、`TYPE_TRIES` 计数清零；引用在对话中间的上限文字不触发。
 - 观察者 5.2：把阈值设得高于当前剩余空间，断言 `host-health` 出现一次、跨档才出新事项、恢复后消失；负载只在连续两拍超过时报。
 - 观察者 5.3：造一个已合并且 worktree 仍在的任务，断言验收人收到 `cleanup-worktree`、目录删除后消失、它不触发 2.3 的打开会话；远程暂存只出现在 `rl status`。
+- 问题记录（第 6 节）：每个角色的 pack 都含 `docs/bug-reports` 规则与项目根的绝对路径；`rl --version` 打印版本；让一个命令抛出非 `RLError` 异常，断言 stderr 有 traceback 和记录提示、退出码 1；`rl hook` 遇同样异常输出 `systemMessage` 并返回 0。
 - 暂存：在临时目录建 bare 仓库（含一个子模块），执行打印的暂存脚本两次（第二次 `already staged`）；校验脚本对改动过的暂存报 `mismatch`；清理脚本删除带子模块的暂存后 `git worktree list` 不再列出；`--cleanup` 只列出无引用的暂存。
 
-## 7. 待用户决定
+## 8. 待用户决定
 
 1. ~~011 的第 3 点~~：已决定，恢复观察者打开会话的能力（2.3）。AGENTS.md 原则 3 的文字由用户确认后修改。
-2. ~~4.5 测试作业直接用任务工作树~~：已决定，接受（第 7 节）。
-3. ~~上传路径保留 archive 还是只用 git~~：已决定，默认只用 GitHub（第 7 节）。
+2. ~~4.5 测试作业直接用任务工作树~~：已决定，接受（第 9 节）。
+3. ~~上传路径保留 archive 还是只用 git~~：已决定，默认只用 GitHub（第 9 节）。
 4. ~~010 的 doctor 检查~~：已决定，不做。
 
-## 8. 决定记录
+## 9. 决定记录
 
 用户 2026-11-30（llm-opt 协调者会话）：
 
@@ -269,3 +303,4 @@ test "$(git -C "$src" rev-parse HEAD)" = "$sha" && test -z "$(git -C "$src" stat
 6. 010：不做 doctor 检查。
 7. 改写 AGENTS.md 原则 3（已改：观察者“只观察、提醒和补送”，对方有待办却没有会话、通知没送到时打开它）；本设计先不评审。
 8. 观察者新增三项职责：用量上限停摆的识别与恢复后重新交付（5.1）、主机磁盘与负载提醒（5.2）、该清理未清理的提醒（5.3）。②③ 只报告不处理。
+9. 新规则（第 6 节）：对每个角色，运行时发现由插件引起的错误，记录到项目的 `docs/bug-reports/` 下，格式参考 llm-opt 的 `docs/bug-report/`。加入后按 AGENTS.md 通用规则 5 交 codex 评审（取代第 7 条的“先不评审”），评审结束后按本设计开始实现。
