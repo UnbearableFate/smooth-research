@@ -94,15 +94,19 @@ characters other than letters, digits and `_` turned into `_` (`mcp:cluster-jobs
 There is no separate server for it. With `connect: ssh` it is a server of your host started over ssh; with
 `connect: local`, one of your host on the login node. `{{rl}} compute steps` names the tools.
 
-A remote run executes one commit, staged once as the read-only snapshot `<workspace>/snapshots/<commit>/`:
-the branch or worktree it came from does not matter, and a branch that moves on cannot change a queued job.
-Workspace layout: `repo.git` (a bare clone the host fetches into, code: git), `snapshots/<commit>/`,
-`runs/<ATT>/` (one directory per attempt). The executor owns its own ledger and scheduler logs; do not
+A remote run executes one commit, staged read-only as a detached worktree `<workspace>/src/<commit>` (with its
+submodules) made from `repo.git` (code: git) or, on a shared filesystem (`connect: local`), from the project's own
+repository: the branch or worktree it came from does not matter, and a branch that moves on cannot change a
+queued job. The attempts of one commit share it; each notes its use in `<src>.users/<ATT>`, its job releases it at
+the end, and a printed script removes it once no attempt in the records needs it (`{{rl}} compute steps --cleanup`
+lists them). Workspace layout: `repo.git` (a bare clone the host fetches into; every stage depends on it, never
+move or delete it), `src/<commit>` with its `.ready`/`.staging` markers and `.users/`, `runs/<ATT>/` (one
+directory per attempt); `snapshots/<commit>/` only for an explicit `code: archive` over ssh or pi-env-mcp. The executor owns its own ledger and scheduler logs; do not
 edit them. One workspace per research project, never shared: request keys are unique only inside it.
 
 Code by git, at the start: the coordinator runs `{{rl}} compute sync`. For the resources
 with `code: git` it pushes the current branch to their git remote. When that remote is missing and
-`compute.repository` is `github-private` (the default), it first creates a private GitHub repository named
+`compute.repository` is `github-private` (what `{{rl}} init` writes), it first creates a private GitHub repository named
 after the project directory (`gh repo create --private`) and adds it as the remote. It creates none for a project
 that is part of a larger repository, when `git_url` is set, or with `none` (then ask the user where the code
 goes). It then prints, per resource, a script that clones the repository into `<workspace>/repo.git` (or
@@ -113,15 +117,18 @@ deploy key). Before a run, a researcher runs `{{rl}} compute sync` in its worktr
 1. Commit the code (sources only: no `__pycache__`, outputs or data), then register with `--resource <name>`:
    the run is the task's committed head (the review covers that commit).
 2. `{{rl}} compute steps --attempt ATT` prints the steps for that attempt's commit and resource: push your task
-   branch (code: git, `{{rl}} compute sync`; the host needs read access to the repository), then one
-   script for the host that fetches the commit into `repo.git` and extracts it read-only; or (code: archive)
-   `git archive` streamed over ssh, or written locally and uploaded with pi-env-mcp, then extracted. Run them
-   with Bash, ssh or the pi-env-mcp tools as printed; each is safe to repeat. rl runs none of it.
+   branch (code: git, `{{rl}} compute sync`; the host needs read access to the repository and its submodules),
+   then one script for the host that fetches the commit into `repo.git` and stages it as a read-only detached
+   worktree; or (explicit code: archive over ssh or pi-env-mcp) `git archive` streamed over ssh, or written
+   locally and uploaded with pi-env-mcp, then extracted. Run them with Bash, ssh or the pi-env-mcp tools as
+   printed; each is safe to repeat, and a failed fetch fails the script (nothing else is used). The job wrapper
+   it prints checks the stage before the program starts, releases its use and writes the end observation
+   (below) however the job ends. rl runs none of it.
 
 ### Python environments: one pyproject.toml and one uv.lock for every resource
 
 Keep a single committed `pyproject.toml` and `uv.lock` for this machine and every remote resource. Never keep a
-second copy for a host, and never edit or re-lock them there. A run's snapshot carries the lock its commit pinned,
+second copy for a host, and never edit or re-lock them there. A run's staged commit carries the lock it pinned,
 which is what ties the run to its package versions.
 
 - What differs between resources (a CPU build here, a CUDA build on the GPU nodes, another architecture) goes into
@@ -151,10 +158,10 @@ which is what ties the run to its package versions.
   local check say nothing about the remote run. Read the versions the lock chose before you commit it.
 - Change dependencies only here: edit `pyproject.toml`, run `uv lock`, commit both; this machine uses
   `uv sync --extra cpu`. rl's own dependencies (added by `{{rl}} init`) stay in the list.
-- On the host, build the environment where the site permits package installation, from the snapshot, outside it, keyed by the lock: the same
+- On the host, build the environment where the site permits package installation, from the staged commit, outside it, keyed by the lock: the same
   lock reuses the environment, a new lock gets a new one, and queued jobs keep theirs. After loading the modules
   the job loads: `UV_PROJECT_ENVIRONMENT=<workspace>/envs/<lock id>-<extra> uv sync --frozen --extra <extra>
-  --no-install-project --project <workspace>/snapshots/<sha>`, where `<lock id>` is the first 12 characters of
+  --no-install-project --project <workspace>/src/<sha>`, where `<lock id>` is the first 12 characters of
   `git rev-parse <sha>:uv.lock` (the same for every commit with the same lock). The job script loads the same
   modules, runs that environment's `python`, and writes the torch and CUDA versions it sees into its manifest.
 - Record it: `{{rl}} run register ... --param environment="uv.lock <lock id>, extra <extra>, modules <list>"`,
@@ -230,10 +237,14 @@ jobs tools are missing, its `hosts` tool shows the server's state and the end of
 not register it over ssh instead. Pass the resource's workspace as the executor's project when its tools take
 one.
 
-3. `{{rl}} compute steps --attempt ATT` stages the registered commit as a read-only snapshot. With
-   `connect: local`, run its small source archive script directly on the shared filesystem; use an allocation
-   if staging is large. Never submit a mutable checkout or replace the run's commit with current HEAD.
-   The job script runs from that snapshot and writes only to `<workspace>/runs/$SR_ATTEMPT_ID/`, ending with
+3. `{{rl}} compute steps --attempt ATT` stages the registered commit read-only. With `connect: local`, run its
+   staging script directly on the shared filesystem (it makes a detached worktree from the project's repository;
+   use an allocation if staging is large). Never submit a mutable checkout or replace the run's commit with
+   current HEAD; the one exception is a test job of the task worktree's HEAD on a shared filesystem, which runs in
+   the task worktree with a check of its HEAD and its uncommitted changes at the start and at the end
+   (`source_check.start`/`.end` in its run directory; `{{rl}} task test --record` reads them). That check samples
+   two moments only: a test that needs isolation, or of a commit that is not the HEAD, runs from a staged worktree.
+   The job script runs from the staged code and writes only to `<workspace>/runs/$SR_ATTEMPT_ID/`, ending with
    `manifest.json` (format below). Supply `SR_ATTEMPT_ID`; use `blake2b:<hex>` for artifact
    digests (Python: `hashlib.blake2b(data, digest_size=32)`). Verify the actual compute allocation inside the
    job before running the workload. A check on the login-side MCP server cannot verify the job's shell.
@@ -249,7 +260,11 @@ one.
 6. Do not wait in a pane for a long job. Configure the executor's completion notification with its `command` delivery
    running `rl run ended --namespace <executor namespace>` in the project (the notification JSON on stdin): rl
    finds the attempts by the job ids bound to them in that namespace and ends each job by its own status row; a job whose row says it is still running or unknown
-   stays pending, and a state-unknown notice ends nothing. The submitter then has a `job-ended` item, and
+   stays pending, and a state-unknown notice ends nothing. The wrapper `{{rl}} compute steps` prints writes the
+   whole end observation to `<run_dir>/end.observation.json` (`attempt_id`, `record_id` end-<ATT>, source, when it
+   ended, `ended`, outcome) however the job ends, then sends it where rl runs (`{{rl}} run record --observation
+   @<file>`, three retries); a host without rl brings the file back with the results and you send it. Sending the
+   same file again records nothing new. The submitter then has a `job-ended` item, and
    `{{rl}} run ended` tells its session (it types into the pane, or the Stop hook hands it over, or it opens the
    session). While a task's runs are queued or running, its session has nothing to do and ends its turn; a short
    job it may wait for. Without a completion notification, record the end yourself when you see it.

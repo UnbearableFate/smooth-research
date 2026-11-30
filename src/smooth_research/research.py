@@ -681,13 +681,18 @@ def brief(rec: dict) -> str:
 
 def show(store: Store, entity_id: str) -> dict:
     with store.read() as tx:
-        label = label_of(entity_id.split("#")[0])
+        try:
+            label = label_of(entity_id.split("#")[0])
+        except RLError:  # an id the caller chose: an observation's record_id (end-ATT-x, an executor's export)
+            if not tx.get(entity_id, "Observation"):
+                raise
+            label = "Observation"
         if label in ("Document", "DocRevision"):
             rev = documents.resolve(tx, entity_id)
             text = documents.read(store.project, rev)
             return {"record": rev, "summary": f"{rev['id']} {rev['source_path']}\n\n{text}"}
-        rec = tx.require(entity_id.split("#")[0])
-        out, inc = tx.out(rec["id"]), tx.inc(rec["id"])
+        rec = tx.require(entity_id.split("#")[0], label)
+        out, inc = tx.out(rec["id"], label=rec["_label"]), tx.inc(rec["id"], label=rec["_label"])
         lines = [brief(rec)] + ([f"  id: {rec['id']}"] if rec.get("label") else [])
         for key, value in rec.items():
             if key == "flags" and value:  # each with whether it was settled since (llm-opt bugfix design 5.3)

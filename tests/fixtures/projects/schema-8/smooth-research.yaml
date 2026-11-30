@@ -1,0 +1,53 @@
+version: 1
+models:
+  coordinator:
+  - claude:claude-opus-5-5@medium
+  - codex:gpt-6-astra@high
+  scientist:
+  - claude:claude-opus-5-5@xhigh
+  - codex:gpt-6.2-astra@high
+  researcher:
+  - claude:claude-sonnet-5-5@xhigh
+  - codex:gpt-6.2-sol@xhigh
+  reviewer:
+  - codex:gpt-6.2-astra@high
+  - claude:claude-opus-5-5@high
+  advisor:
+  - codex:gpt-6-astra@max
+  - claude:claude-fable-5-2@max
+  tree:
+  - claude:claude-opus-5-5@high
+  - codex:gpt-6.2-astra@xhigh
+agents:
+  args:
+    claude:
+    - --permission-mode
+    - auto
+    codex: []
+    pi: []
+  beat_seconds: 60
+  user_quiet_minutes: 3
+  heartbeat_minutes: 5
+  page_minutes: 15
+  deadlines:
+    default: 20
+  health_minutes: 5
+  disk_min_gb: 20
+  disk_min_percent: 5
+limits:
+  envelope_lines:
+  - 0.8
+  - 1.0
+  - 1.5
+  reviews_per_round: 2
+usage:
+  switch_left_percent: 10
+compute:
+  default: shared
+  tests: job
+  resources:
+    shared:
+      kind: remote
+      connect: local
+      jobs: mcp:pbs
+      workspace: /shared/ws

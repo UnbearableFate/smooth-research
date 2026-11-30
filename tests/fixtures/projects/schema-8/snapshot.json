@@ -1,0 +1,970 @@
+{
+ "format": "smooth-research-snapshot/1",
+ "exported_at": "20261130T142633Z",
+ "schema_version": 8,
+ "meta": {
+  "schema_version": 8,
+  "data_version": 23,
+  "last_build": "dev",
+  "created_at": "2026-11-30T14:26:31+00:00",
+  "updated_at": "2026-11-30T14:26:33+00:00",
+  "title": "toy",
+  "seq_DOC": 3,
+  "seq_EVT": 31,
+  "plan_ref": "DOC-0001@1",
+  "plan_source": "/tmp/pytest-of-yu/pytest-1061/test_freeze0/proj/plan.md",
+  "seq_D": 2,
+  "seq_H": 1,
+  "seq_RQ": 1,
+  "seq_PH": 1,
+  "seq_T": 2,
+  "seq_E": 1,
+  "seq_RV": 1,
+  "seq_RUN": 4,
+  "seq_MSG": 1
+ },
+ "nodes": {
+  "Hypothesis": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "H-0001",
+    "label": "H1",
+    "title": "Averaging helps",
+    "statement": "mean of 3 beats 1",
+    "scope": "N(5,1)",
+    "source": "docs/plan.md § Averaging",
+    "purpose": "whether averaging is worth it",
+    "evidence_status": "untested",
+    "disposition": "active",
+    "revision": 1,
+    "cost": "about 0.01 cpu·h",
+    "kind": "main",
+    "origin": "D-0001",
+    "tier": "low"
+   }
+  ],
+  "Experiment": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "E-0001",
+    "label": "EH1/1",
+    "title": "Sim",
+    "question": "is mean3 better?",
+    "revision": 1,
+    "manifest_path": "src/avg/arms.yaml",
+    "protected": "[\"src/avg/sim.py::error\"]",
+    "semantic_tests": "cd src/avg && python3 test_sim.py",
+    "edit_seq": 1,
+    "design_commit": "202cecf4bfa54fefec90c500258fcf7b7ecc229e",
+    "sealed_at": "2026-11-30T14:26:32+00:00",
+    "sealed_by": "T-0002",
+    "manifest": "{\"arms\": [{\"config\": {\"k\": 1}, \"name\": \"single\", \"seeds\": [0]}, {\"config\": {\"k\": 3}, \"name\": \"mean3\", \"seeds\": [0]}], \"metrics\": [\"abs_error\"], \"stop_when\": \"the test fails\"}",
+    "manifest_digest": "blake2b:02a8ed250d901495412e1431a1d03c7f9eb43f87ff2070a805591253d5806021"
+   }
+  ],
+  "Evidence": [],
+  "Decision": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "D-0001",
+    "kind": "route",
+    "state": "final",
+    "rationale": "The plan makes one claim, that averaging lowers the error; one hypothesis covers it.",
+    "author": "coordinator",
+    "final_at": "2026-11-30T14:26:31+00:00",
+    "rationale_ref": "DOC-0002@1"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "D-0002",
+    "kind": "route",
+    "state": "final",
+    "rationale": "simulate",
+    "task_id": "T-0001",
+    "author": "scientist-H1",
+    "final_at": "2026-11-30T14:26:31+00:00"
+   }
+  ],
+  "Paper": [],
+  "Task": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "T-0001",
+    "title": "Test Averaging helps",
+    "kind": "hypothesis",
+    "state": "active",
+    "revision": 3,
+    "creator": "coordinator",
+    "priority": 1,
+    "envelope": "about 1 cpu·h",
+    "reason": "the only one",
+    "scientist_session": "scientist-H1",
+    "released_at": "2026-11-30T14:26:31+00:00",
+    "holder": "scientist-H1",
+    "holders": "[{\"at\": \"2026-11-30T14:26:31+00:00\", \"holder\": \"scientist-H1\"}]",
+    "branch": "sr/T-0001",
+    "worktree": "/tmp/pytest-of-yu/pytest-1061/test_freeze0/proj-worktrees/T-0001"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "T-0002",
+    "title": "Run sim",
+    "kind": "execute",
+    "state": "active",
+    "revision": 3,
+    "creator": "scientist-H1",
+    "estimate": "0.01 cpu·h",
+    "holder": "researcher-T-0002",
+    "holders": "[{\"at\": \"2026-11-30T14:26:31+00:00\", \"holder\": \"scientist-H1\"}, {\"at\": \"2026-11-30T14:26:32+00:00\", \"holder\": \"researcher-T-0002\"}]",
+    "branch": "sr/T-0002",
+    "worktree": "/tmp/pytest-of-yu/pytest-1061/test_freeze0/proj-worktrees/T-0002",
+    "tests": "[{\"at\": \"2026-11-30T14:26:31+00:00\", \"by\": \"scientist-H1\", \"command\": \"cd src/avg && python3 test_sim.py\", \"commit\": \"202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"design\": \"E-0001@1#blake2b:a327649d85a96e196cbb6a3b82a4d0baa8ba195145c1b1b37ea3524d5ab6648d\", \"detail\": \"ok\", \"mainline\": \"84a839fca700831b63b3bb146b96863667ba864e\", \"outcome\": \"pass\"}, {\"at\": \"2026-11-30T14:26:32+00:00\", \"attempt\": \"ATT-0004-1\", \"by\": \"researcher-T-0002\", \"command\": \"cd src/avg && python3 test_sim.py\", \"commit\": \"202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"design\": \"E-0001@1#blake2b:a327649d85a96e196cbb6a3b82a4d0baa8ba195145c1b1b37ea3524d5ab6648d\", \"detail\": \"job ATT-0004-1, log not given\", \"mainline\": \"84a839fca700831b63b3bb146b96863667ba864e\", \"outcome\": \"pass\", \"source_check\": \"unverified\"}]",
+    "dispatch_note": "both arms",
+    "design_commit": "202cecf4bfa54fefec90c500258fcf7b7ecc229e",
+    "sealed_design": "{\"brief_ref\": null, \"design_commit\": \"202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"edit_seq\": 1, \"id\": \"E-0001\", \"label\": \"EH1/1\", \"manifest\": {\"arms\": [{\"config\": {\"k\": 1}, \"name\": \"single\", \"seeds\": [0]}, {\"config\": {\"k\": 3}, \"name\": \"mean3\", \"seeds\": [0]}], \"metrics\": [\"abs_error\"], \"stop_when\": \"the test fails\"}, \"manifest_digest\": \"blake2b:02a8ed250d901495412e1431a1d03c7f9eb43f87ff2070a805591253d5806021\", \"manifest_path\": \"src/avg/arms.yaml\", \"protected\": [\"src/avg/sim.py::error\"], \"question\": \"is mean3 better?\", \"revision\": 1, \"semantic_tests\": \"cd src/avg && python3 test_sim.py\"}",
+    "flags": "[{\"about\": {\"attempt\": \"ATT-0004-1\"}, \"at\": \"2026-11-30T14:26:32+00:00\", \"by\": \"researcher-T-0002\", \"code\": \"source-unverified\", \"text\": \"ATT-0004-1 ran in T-0002's worktree and its source check files were not readable when its result was recorded\"}]"
+   }
+  ],
+  "Phase": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "PH-0001",
+    "title": "Phase 1"
+   }
+  ],
+  "Ask": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "RQ-0001",
+    "kind": "approval",
+    "decision_id": "D-0001",
+    "state": "answered",
+    "by": "coordinator",
+    "stuck": "approve the hypothesis tree (1 hypotheses)",
+    "options": "approve | change",
+    "recommend": "approve",
+    "answer": "approve",
+    "answered_by": "user",
+    "answered_at": "2026-11-30T14:26:31+00:00",
+    "forwarded_at": "2026-11-30T14:26:31+00:00",
+    "choice": "approve"
+   }
+  ],
+  "Document": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "DOC-0001",
+    "path": "docs/plan.md",
+    "doc_type": "plan",
+    "owner": "project",
+    "latest_revision": 1,
+    "latest_digest": "blake2b:cdd285a86747ded9bfe0663743ed649e1c9db69e8f8f39ae6099b41d396e3534"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "DOC-0002",
+    "path": "research/tree-draft/tree.yaml@6731fd755335911b",
+    "doc_type": "rationale",
+    "owner": "D-0001",
+    "latest_revision": 1,
+    "latest_digest": "blake2b:6731fd755335911b286a4b06231f1cb964625ee4534b724023b42a81024c664d"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "DOC-0003",
+    "path": "research/tree-draft/constraints.md@d0f34508d7ee89ab",
+    "doc_type": "constraints",
+    "owner": "D-0001",
+    "latest_revision": 1,
+    "latest_digest": "blake2b:d0f34508d7ee89ab3a88d207fec6c02f3ea20294106c2694a96f63d418fcfa74"
+   }
+  ],
+  "DocRevision": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "DOC-0001@1",
+    "document_id": "DOC-0001",
+    "revision": 1,
+    "digest": "blake2b:cdd285a86747ded9bfe0663743ed649e1c9db69e8f8f39ae6099b41d396e3534",
+    "object_path": "research/documents/objects/cdd285a86747ded9bfe0663743ed649e1c9db69e8f8f39ae6099b41d396e3534.md",
+    "source_path": "docs/plan.md",
+    "size": 98
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "DOC-0002@1",
+    "document_id": "DOC-0002",
+    "revision": 1,
+    "digest": "blake2b:6731fd755335911b286a4b06231f1cb964625ee4534b724023b42a81024c664d",
+    "object_path": "research/documents/objects/6731fd755335911b286a4b06231f1cb964625ee4534b724023b42a81024c664d.yaml",
+    "source_path": "research/tree-draft/tree.yaml@6731fd755335911b",
+    "size": 332
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "DOC-0003@1",
+    "document_id": "DOC-0003",
+    "revision": 1,
+    "digest": "blake2b:d0f34508d7ee89ab3a88d207fec6c02f3ea20294106c2694a96f63d418fcfa74",
+    "object_path": "research/documents/objects/d0f34508d7ee89ab3a88d207fec6c02f3ea20294106c2694a96f63d418fcfa74.md",
+    "source_path": "research/tree-draft/constraints.md@d0f34508d7ee89ab",
+    "size": 308
+   }
+  ],
+  "Session": [],
+  "Message": [
+   {
+    "created_at": "2026-11-30T14:26:33+00:00",
+    "updated_at": "2026-11-30T14:26:33+00:00",
+    "id": "MSG-0001",
+    "kind": "question",
+    "subject": "T-0001",
+    "from_role": "coordinator",
+    "to_role": "scientist-H1",
+    "text": "which arm first?"
+   }
+  ],
+  "Run": [
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "RUN-0001",
+    "task_id": "T-0002",
+    "experiment_id": "E-0001",
+    "category": "trial",
+    "request_id": "a",
+    "spec": "{\"arm\": null, \"commit\": \"202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"config\": null, \"params\": null, \"seed\": null, \"split\": null}",
+    "spec_digest": "blake2b:dcab818ce228dc83837063e7455fcb8259a356863518fb907aa51cfe0d467fd5",
+    "attempt_count": 1,
+    "code_commit": "202cecf4bfa54fefec90c500258fcf7b7ecc229e",
+    "minutes": 5.0
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "RUN-0002",
+    "task_id": "T-0002",
+    "experiment_id": "E-0001",
+    "category": "trial",
+    "request_id": "b",
+    "spec": "{\"arm\": null, \"commit\": \"202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"config\": null, \"params\": null, \"seed\": null, \"split\": null}",
+    "spec_digest": "blake2b:dcab818ce228dc83837063e7455fcb8259a356863518fb907aa51cfe0d467fd5",
+    "attempt_count": 1,
+    "code_commit": "202cecf4bfa54fefec90c500258fcf7b7ecc229e",
+    "minutes": 5.0
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "RUN-0003",
+    "task_id": "T-0002",
+    "experiment_id": "E-0001",
+    "category": "trial",
+    "request_id": "c",
+    "spec": "{\"arm\": null, \"commit\": \"202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"config\": null, \"params\": null, \"seed\": null, \"split\": null}",
+    "spec_digest": "blake2b:dcab818ce228dc83837063e7455fcb8259a356863518fb907aa51cfe0d467fd5",
+    "attempt_count": 1,
+    "code_commit": "202cecf4bfa54fefec90c500258fcf7b7ecc229e",
+    "minutes": 5.0
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "RUN-0004",
+    "task_id": "T-0002",
+    "experiment_id": "E-0001",
+    "category": "trial",
+    "request_id": "t",
+    "spec": "{\"arm\": null, \"commit\": \"202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"config\": null, \"params\": null, \"seed\": null, \"split\": null, \"test\": {\"command\": \"cd src/avg && python3 test_sim.py\", \"design\": \"E-0001@1#blake2b:a327649d85a96e196cbb6a3b82a4d0baa8ba195145c1b1b37ea3524d5ab6648d\"}}",
+    "spec_digest": "blake2b:277e5e89cc83b9a9ae93295b6bc717169e4f51c7ba51df36be2337e800e476fa",
+    "attempt_count": 1,
+    "code_commit": "202cecf4bfa54fefec90c500258fcf7b7ecc229e",
+    "minutes": 5.0,
+    "purpose": "design-test"
+   }
+  ],
+  "Attempt": [
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "ATT-0001-1",
+    "run_id": "RUN-0001",
+    "index": 1,
+    "request_id": "a",
+    "execution_state": "prepared",
+    "outcome": "unknown",
+    "result_status": "absent",
+    "issues": "[]",
+    "resource": "{\"code\": \"archive\", \"connect\": \"local\", \"jobs\": \"mcp:pbs\", \"kind\": \"remote\", \"layout\": \"worktree\", \"name\": \"shared\", \"project\": \"/shared/ws/src/202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"repo\": \"/tmp/pytest-of-yu/pytest-1061/test_freeze0/proj\", \"run_dir\": \"/shared/ws/runs/ATT-0001-1\", \"source\": \"/shared/ws/src/202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"workspace\": \"/shared/ws\"}",
+    "expected_end": "2026-11-30T14:31:32+00:00",
+    "minutes": 5.0,
+    "submitted_by": "researcher-T-0002"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "ATT-0002-1",
+    "run_id": "RUN-0002",
+    "index": 1,
+    "request_id": "b",
+    "execution_state": "running",
+    "outcome": "unknown",
+    "result_status": "absent",
+    "issues": "[]",
+    "resource": "{\"code\": \"archive\", \"connect\": \"local\", \"jobs\": \"mcp:pbs\", \"kind\": \"remote\", \"layout\": \"worktree\", \"name\": \"shared\", \"project\": \"/shared/ws/src/202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"repo\": \"/tmp/pytest-of-yu/pytest-1061/test_freeze0/proj\", \"run_dir\": \"/shared/ws/runs/ATT-0002-1\", \"source\": \"/shared/ws/src/202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"workspace\": \"/shared/ws\"}",
+    "expected_end": "2026-11-30T01:05:00+00:00",
+    "minutes": 5.0,
+    "submitted_by": "researcher-T-0002",
+    "last_observed_at": "2026-11-30T01:00:00+00:00",
+    "last_record_id": "OBS-b98b671d4b610221",
+    "last_source": "local-shell",
+    "last_sequence": null,
+    "last_trusted_state": "running",
+    "last_trusted_at": "2026-11-30T01:00:00+00:00",
+    "started_at": "2026-11-30T01:00:00+00:00"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "ATT-0003-1",
+    "run_id": "RUN-0003",
+    "index": 1,
+    "request_id": "c",
+    "execution_state": "ended",
+    "outcome": "failed",
+    "result_status": "absent",
+    "issues": "[]",
+    "resource": "{\"code\": \"archive\", \"connect\": \"local\", \"jobs\": \"mcp:pbs\", \"kind\": \"remote\", \"layout\": \"worktree\", \"name\": \"shared\", \"project\": \"/shared/ws/src/202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"repo\": \"/tmp/pytest-of-yu/pytest-1061/test_freeze0/proj\", \"run_dir\": \"/shared/ws/runs/ATT-0003-1\", \"source\": \"/shared/ws/src/202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"workspace\": \"/shared/ws\"}",
+    "expected_end": "2026-11-30T14:31:32+00:00",
+    "minutes": 5.0,
+    "submitted_by": "researcher-T-0002",
+    "last_observed_at": "2026-11-30T14:26:32+00:00",
+    "last_record_id": "end-ATT-0003-1",
+    "last_source": "local-shell",
+    "last_sequence": null,
+    "last_trusted_state": "ended",
+    "last_trusted_at": "2026-11-30T14:26:32+00:00",
+    "closed_at": "2026-11-30T14:26:32+00:00",
+    "handled_at": "2026-11-30T14:26:32+00:00",
+    "disposed_at": "2026-11-30T14:26:32+00:00",
+    "disposed_of": "end-ATT-0003-1"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "ATT-0004-1",
+    "run_id": "RUN-0004",
+    "index": 1,
+    "request_id": "t",
+    "execution_state": "ended",
+    "outcome": "success",
+    "result_status": "absent",
+    "issues": "[]",
+    "resource": "{\"code\": \"archive\", \"connect\": \"local\", \"jobs\": \"mcp:pbs\", \"kind\": \"remote\", \"layout\": \"task-worktree\", \"name\": \"shared\", \"project\": \"/tmp/pytest-of-yu/pytest-1061/test_freeze0/proj-worktrees/T-0002\", \"run_dir\": \"/shared/ws/runs/ATT-0004-1\", \"source\": \"/tmp/pytest-of-yu/pytest-1061/test_freeze0/proj-worktrees/T-0002\", \"workspace\": \"/shared/ws\"}",
+    "expected_end": "2026-11-30T14:31:32+00:00",
+    "minutes": 5.0,
+    "submitted_by": "researcher-T-0002",
+    "last_observed_at": "2026-11-30T14:26:32+00:00",
+    "last_record_id": "OBS-eaa571f26255638a",
+    "last_source": "local-shell",
+    "last_sequence": null,
+    "last_trusted_state": "ended",
+    "last_trusted_at": "2026-11-30T14:26:32+00:00",
+    "closed_at": "2026-11-30T14:26:32+00:00"
+   }
+  ],
+  "ExecRef": [],
+  "Observation": [
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "OBS-b98b671d4b610221",
+    "attempt_id": "ATT-0002-1",
+    "source": "local-shell",
+    "observed_at": "2026-11-30T01:00:00+00:00",
+    "received_at": "2026-11-30T14:26:32+00:00",
+    "execution_state": "running",
+    "outcome": "unknown",
+    "content_digest": "blake2b:b98b671d4b610221649cb98304150fce8f6dd3e63ccc404be397f97d4d3a2a66",
+    "effect": "applied"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "end-ATT-0003-1",
+    "attempt_id": "ATT-0003-1",
+    "source": "local-shell",
+    "observed_at": "2026-11-30T14:26:32+00:00",
+    "received_at": "2026-11-30T14:26:32+00:00",
+    "execution_state": "ended",
+    "outcome": "failed",
+    "content_digest": "blake2b:697822f7e8eddd473b076b8a8bdce8c550f65c5dc2abf682c81b8b9cd5c8d84d",
+    "effect": "applied"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "OBS-eaa571f26255638a",
+    "attempt_id": "ATT-0004-1",
+    "source": "local-shell",
+    "observed_at": "2026-11-30T14:26:32+00:00",
+    "received_at": "2026-11-30T14:26:32+00:00",
+    "execution_state": "ended",
+    "outcome": "success",
+    "content_digest": "blake2b:eaa571f26255638a15b615fa0e1e71cb0493b407575aa85674ac9f65ce0206f8",
+    "effect": "applied"
+   }
+  ],
+  "Result": [],
+  "Usage": [],
+  "Ticket": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "RV-0001",
+    "kind": "review",
+    "status": "passed",
+    "review_kind": "design",
+    "task_id": "T-0002",
+    "target_id": "T-0002",
+    "passes": "[{\"answered_at\": \"2026-11-30T14:26:31+00:00\", \"by\": \"reviewer-RV-0001\", \"commit\": \"202cecf4bfa54fefec90c500258fcf7b7ecc229e\", \"design\": \"E-0001@1#blake2b:a327649d85a96e196cbb6a3b82a4d0baa8ba195145c1b1b37ea3524d5ab6648d\", \"design_snapshot\": {\"brief_ref\": null, \"design_commit\": null, \"edit_seq\": 1, \"id\": \"E-0001\", \"label\": \"EH1/1\", \"manifest\": null, \"manifest_digest\": null, \"manifest_path\": \"src/avg/arms.yaml\", \"protected\": [\"src/avg/sim.py::error\"], \"question\": \"is mean3 better?\", \"revision\": 1, \"semantic_tests\": \"cd src/avg && python3 test_sim.py\"}, \"n\": 1, \"question\": null, \"requested_at\": \"2026-11-30T14:26:31+00:00\", \"requested_by\": \"scientist-H1\", \"target\": \"T-0002\", \"verdict\": \"pass\"}]",
+    "findings": "[]",
+    "requested_by": "scientist-H1",
+    "author": "scientist-H1",
+    "verdict": "pass",
+    "answered_at": "2026-11-30T14:26:31+00:00"
+   }
+  ],
+  "Event": [
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000001",
+    "seq": 1,
+    "type": "doc.sealed",
+    "entity_id": "DOC-0001@1",
+    "actor": "coordinator",
+    "summary": "docs/plan.md (plan) cdd285a86747"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000002",
+    "seq": 2,
+    "type": "project.init",
+    "actor": "coordinator",
+    "summary": "plan DOC-0001@1; environment: Python 3.13.14, latticedb 0.15.0 on /home/yu/workspace/smooth-research/.venv, not the project's own: rl init in the project root makes one (uv init, uv add of rl's dependencies)"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000003",
+    "seq": 3,
+    "type": "doc.sealed",
+    "entity_id": "DOC-0002@1",
+    "actor": "coordinator",
+    "summary": "research/tree-draft/tree.yaml@6731fd755335911b (rationale) 6731fd755335"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000004",
+    "seq": 4,
+    "type": "doc.sealed",
+    "entity_id": "DOC-0003@1",
+    "actor": "coordinator",
+    "summary": "research/tree-draft/constraints.md@d0f34508d7ee89ab (constraints) d0f34508d7ee"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000005",
+    "seq": 5,
+    "type": "hypothesis.added",
+    "entity_id": "H-0001",
+    "actor": "coordinator",
+    "summary": "H1: Averaging helps (tree D-0001)"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000006",
+    "seq": 6,
+    "type": "ask.answered",
+    "entity_id": "RQ-0001",
+    "actor": "coordinator",
+    "summary": "by user: approve"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000007",
+    "seq": 7,
+    "type": "decision",
+    "entity_id": "D-0001",
+    "actor": "coordinator",
+    "summary": "route H-0001: The plan makes one claim, that averaging lowers the error; one hypothesis covers it."
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000008",
+    "seq": 8,
+    "type": "tree.recorded",
+    "entity_id": "D-0001",
+    "actor": "coordinator",
+    "summary": "1 hypotheses, constraints DOC-0003@1, approved (RQ-0001)"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000009",
+    "seq": 9,
+    "type": "phase.created",
+    "entity_id": "PH-0001",
+    "actor": "coordinator",
+    "summary": "Phase 1"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000010",
+    "seq": 10,
+    "type": "task.created",
+    "entity_id": "T-0001",
+    "actor": "coordinator",
+    "summary": "hypothesis: Test Averaging helps"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000011",
+    "seq": 11,
+    "type": "task.released",
+    "entity_id": "T-0001",
+    "actor": "coordinator",
+    "summary": "Test Averaging helps; to scientist-H1"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000012",
+    "seq": 12,
+    "type": "decision",
+    "entity_id": "D-0002",
+    "actor": "scientist-H1",
+    "summary": "route H-0001: simulate"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000013",
+    "seq": 13,
+    "type": "experiment.added",
+    "entity_id": "E-0001",
+    "actor": "scientist-H1",
+    "summary": "EH1/1: Sim"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000014",
+    "seq": 14,
+    "type": "task.created",
+    "entity_id": "T-0002",
+    "actor": "scientist-H1",
+    "summary": "execute: Run sim"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000015",
+    "seq": 15,
+    "type": "task.tested",
+    "entity_id": "T-0002",
+    "actor": "scientist-H1",
+    "summary": "pass at 202cecf4bfa5: cd src/avg && python3 test_sim.py"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000016",
+    "seq": 16,
+    "type": "review.requested",
+    "entity_id": "RV-0001",
+    "actor": "scientist-H1",
+    "summary": "design of T-0002 at 202cecf4bfa5"
+   },
+   {
+    "created_at": "2026-11-30T14:26:31+00:00",
+    "updated_at": "2026-11-30T14:26:31+00:00",
+    "id": "EVT-000017",
+    "seq": 17,
+    "type": "review.answered",
+    "entity_id": "RV-0001",
+    "actor": "reviewer-RV-0001",
+    "summary": "pass at 202cecf4bfa5; 0 new finding(s), 0 closed -> passed"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000018",
+    "seq": 18,
+    "type": "experiment.sealed",
+    "entity_id": "E-0001",
+    "actor": "scientist-H1",
+    "summary": "@1 at 202cecf4bfa5 by dispatch of T-0002"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000019",
+    "seq": 19,
+    "type": "task.dispatched",
+    "entity_id": "T-0002",
+    "actor": "scientist-H1",
+    "summary": "both arms"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000020",
+    "seq": 20,
+    "type": "run.register",
+    "entity_id": "ATT-0001-1",
+    "actor": "researcher-T-0002",
+    "summary": "RUN-0001 trial attempt 1"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000021",
+    "seq": 21,
+    "type": "run.register",
+    "entity_id": "ATT-0002-1",
+    "actor": "researcher-T-0002",
+    "summary": "RUN-0002 trial attempt 1"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000022",
+    "seq": 22,
+    "type": "run.expected",
+    "entity_id": "ATT-0002-1",
+    "actor": "researcher-T-0002",
+    "summary": "2026-11-30T14:31:32+00:00 -> 2026-11-30T01:05:00+00:00: started 2026-11-30T01:00:00+00:00, expected 5 min"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000023",
+    "seq": 23,
+    "type": "run.record",
+    "entity_id": "ATT-0002-1",
+    "actor": "researcher-T-0002",
+    "summary": "OBS-b98b671d4b610221 running/unknown -> applied"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000024",
+    "seq": 24,
+    "type": "run.register",
+    "entity_id": "ATT-0003-1",
+    "actor": "researcher-T-0002",
+    "summary": "RUN-0003 trial attempt 1"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000025",
+    "seq": 25,
+    "type": "run.record",
+    "entity_id": "ATT-0003-1",
+    "actor": "researcher-T-0002",
+    "summary": "end-ATT-0003-1 ended/failed -> applied"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000026",
+    "seq": 26,
+    "type": "run.handled",
+    "entity_id": "ATT-0003-1",
+    "actor": "researcher-T-0002",
+    "summary": "ATT-0003-1: nothing to import"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000027",
+    "seq": 27,
+    "type": "run.register",
+    "entity_id": "ATT-0004-1",
+    "actor": "researcher-T-0002",
+    "summary": "RUN-0004 trial attempt 1"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000028",
+    "seq": 28,
+    "type": "run.record",
+    "entity_id": "ATT-0004-1",
+    "actor": "researcher-T-0002",
+    "summary": "OBS-eaa571f26255638a ended/success -> applied"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000029",
+    "seq": 29,
+    "type": "flag",
+    "entity_id": "T-0002",
+    "actor": "researcher-T-0002",
+    "summary": "[source-unverified] ATT-0004-1 ran in T-0002's worktree and its source check files were not readable when its result was recorded"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "EVT-000030",
+    "seq": 30,
+    "type": "task.tested",
+    "entity_id": "T-0002",
+    "actor": "researcher-T-0002",
+    "summary": "pass at 202cecf4bfa5: cd src/avg && python3 test_sim.py"
+   },
+   {
+    "created_at": "2026-11-30T14:26:33+00:00",
+    "updated_at": "2026-11-30T14:26:33+00:00",
+    "id": "EVT-000031",
+    "seq": 31,
+    "type": "dialogue.question",
+    "entity_id": "T-0001",
+    "actor": "coordinator",
+    "summary": "MSG-0001 coordinator -> scientist-H1"
+   }
+  ],
+  "Request": [
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "run.register:a",
+    "op": "run.register",
+    "request_id": "a",
+    "digest": "blake2b:fb6add738204f90c9739c85a321d2a7e56665e0e2fca3d0cb4204d53cd2a4169",
+    "result": "{\"attempt\": \"ATT-0001-1\", \"category\": \"trial\", \"deviates\": false, \"run\": \"RUN-0001\"}"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "run.register:b",
+    "op": "run.register",
+    "request_id": "b",
+    "digest": "blake2b:fb6add738204f90c9739c85a321d2a7e56665e0e2fca3d0cb4204d53cd2a4169",
+    "result": "{\"attempt\": \"ATT-0002-1\", \"category\": \"trial\", \"deviates\": false, \"run\": \"RUN-0002\"}"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "run.register:c",
+    "op": "run.register",
+    "request_id": "c",
+    "digest": "blake2b:fb6add738204f90c9739c85a321d2a7e56665e0e2fca3d0cb4204d53cd2a4169",
+    "result": "{\"attempt\": \"ATT-0003-1\", \"category\": \"trial\", \"deviates\": false, \"run\": \"RUN-0003\"}"
+   },
+   {
+    "created_at": "2026-11-30T14:26:32+00:00",
+    "updated_at": "2026-11-30T14:26:32+00:00",
+    "id": "run.register:t",
+    "op": "run.register",
+    "request_id": "t",
+    "digest": "blake2b:2a61fb8ba8adf64c98d13592869f32e7b1946679e87f23eb9fbc3bee1fb4ff05",
+    "result": "{\"attempt\": \"ATT-0004-1\", \"category\": \"trial\", \"deviates\": false, \"run\": \"RUN-0004\"}"
+   }
+  ]
+ },
+ "edges": [
+  {
+   "source": "E-0001",
+   "source_label": "Experiment",
+   "edge": "TESTS",
+   "target": "H-0001",
+   "target_label": "Hypothesis",
+   "props": {
+    "revision": 1
+   }
+  },
+  {
+   "source": "E-0001",
+   "source_label": "Experiment",
+   "edge": "MOTIVATED_BY",
+   "target": "D-0002",
+   "target_label": "Decision",
+   "props": {}
+  },
+  {
+   "source": "D-0001",
+   "source_label": "Decision",
+   "edge": "DECIDES",
+   "target": "H-0001",
+   "target_label": "Hypothesis",
+   "props": {
+    "revision": 1
+   }
+  },
+  {
+   "source": "D-0002",
+   "source_label": "Decision",
+   "edge": "DECIDES",
+   "target": "H-0001",
+   "target_label": "Hypothesis",
+   "props": {
+    "revision": 1
+   }
+  },
+  {
+   "source": "T-0001",
+   "source_label": "Task",
+   "edge": "TARGETS",
+   "target": "H-0001",
+   "target_label": "Hypothesis",
+   "props": {}
+  },
+  {
+   "source": "T-0001",
+   "source_label": "Task",
+   "edge": "IN_PHASE",
+   "target": "PH-0001",
+   "target_label": "Phase",
+   "props": {}
+  },
+  {
+   "source": "T-0002",
+   "source_label": "Task",
+   "edge": "TARGETS",
+   "target": "E-0001",
+   "target_label": "Experiment",
+   "props": {}
+  },
+  {
+   "source": "T-0002",
+   "source_label": "Task",
+   "edge": "PART_OF",
+   "target": "T-0001",
+   "target_label": "Task",
+   "props": {}
+  },
+  {
+   "source": "RUN-0001",
+   "source_label": "Run",
+   "edge": "OF_TASK",
+   "target": "T-0002",
+   "target_label": "Task",
+   "props": {}
+  },
+  {
+   "source": "RUN-0001",
+   "source_label": "Run",
+   "edge": "OF_EXPERIMENT",
+   "target": "E-0001",
+   "target_label": "Experiment",
+   "props": {}
+  },
+  {
+   "source": "RUN-0002",
+   "source_label": "Run",
+   "edge": "OF_TASK",
+   "target": "T-0002",
+   "target_label": "Task",
+   "props": {}
+  },
+  {
+   "source": "RUN-0002",
+   "source_label": "Run",
+   "edge": "OF_EXPERIMENT",
+   "target": "E-0001",
+   "target_label": "Experiment",
+   "props": {}
+  },
+  {
+   "source": "RUN-0003",
+   "source_label": "Run",
+   "edge": "OF_TASK",
+   "target": "T-0002",
+   "target_label": "Task",
+   "props": {}
+  },
+  {
+   "source": "RUN-0003",
+   "source_label": "Run",
+   "edge": "OF_EXPERIMENT",
+   "target": "E-0001",
+   "target_label": "Experiment",
+   "props": {}
+  },
+  {
+   "source": "RUN-0004",
+   "source_label": "Run",
+   "edge": "OF_TASK",
+   "target": "T-0002",
+   "target_label": "Task",
+   "props": {}
+  },
+  {
+   "source": "RUN-0004",
+   "source_label": "Run",
+   "edge": "OF_EXPERIMENT",
+   "target": "E-0001",
+   "target_label": "Experiment",
+   "props": {}
+  },
+  {
+   "source": "ATT-0001-1",
+   "source_label": "Attempt",
+   "edge": "OF_RUN",
+   "target": "RUN-0001",
+   "target_label": "Run",
+   "props": {}
+  },
+  {
+   "source": "ATT-0002-1",
+   "source_label": "Attempt",
+   "edge": "OF_RUN",
+   "target": "RUN-0002",
+   "target_label": "Run",
+   "props": {}
+  },
+  {
+   "source": "ATT-0003-1",
+   "source_label": "Attempt",
+   "edge": "OF_RUN",
+   "target": "RUN-0003",
+   "target_label": "Run",
+   "props": {}
+  },
+  {
+   "source": "ATT-0004-1",
+   "source_label": "Attempt",
+   "edge": "OF_RUN",
+   "target": "RUN-0004",
+   "target_label": "Run",
+   "props": {}
+  }
+ ]
+}

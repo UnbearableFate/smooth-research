@@ -1,6 +1,6 @@
 # Smooth Research：llm-opt 问题记录 010–012、远程代码暂存（snapshot → detached worktree）、观察者职责与插件问题记录的修改设计
 
-2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），实现中
+2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整）
 
 来源：
 
@@ -400,3 +400,23 @@ echo "staged: $src"
 | 11–13、Low | Medium/Low | 接受，已在第 6 节的实现中改 | 6.2、6.3 |
 
 三轮之后剩下的都是实现层面的细节，设计结构不再变。按 AGENTS.md 通用规则 5，设计评审到此为止（编写方判断），转入实现；实现完成后的代码评审会逐条核对这些修法。
+
+## 11. 实现中的调整
+
+实现按第 2–6 节完成（提交 3e1a43a 至本节所在的提交，插件版本 0.7.0，记录格式 8，`tests/fixtures/projects/schema-8` 已冻结）。与上文不同或上文没说的地方：
+
+| 节 | 调整 | 原因 |
+|---|---|---|
+| 2.2 | git 事实表持久化在 `research/state/git-facts.json`，键是完整提交 id；预热 `gitops.warm` 在 `rl status`、`rl inbox`、`rl pack`、观察者每拍、研究页、钩子和 `wake_all` 之前跑，至多三遍（一遍找出的事实会引出下一遍要的，例如先要被测提交的 tree，再要别的结果的 tree），git 答不出的不再重问。短 id 和分支名照旧每次问 git、不缓存；`inbox` 里 `contains(依赖的合并提交, 任务分支)` 的操作数是分支名，所以仍在锁内问 | 分支会动，按名字缓存会是假的 |
+| 3.2 | 结束观察的 `outcome` 按退出码写 success/failed，退出码写在 `raw_state`（`exit <rc>`） | 观察字段是固定集合，不加新字段 |
+| 4.2 | `connect: local` 的 `layout: worktree` 记下 `repo`（本机项目仓库顶层），ssh/pi-env 记 `<ws>/repo.git`；`steps --attempt` 用记下的位置，资源从配置里没了时用记下的资源值并说明 | 第 4.2 节的“以 `Attempt.resource` 为准” |
+| 4.3 | 作业包装先设 `trap` 再做检查：检查不通过也写结束观察、释放占用 | 不通过的作业也要有结束记录，否则 attempt 一直挂着 |
+| 4.3 | 没有 attempt 的 `steps --commit` 用 `manual-<时间>-<pid>` 作占用名，脚本最后打印释放命令 | 同第 4.5 节 |
+| 4.4 | 共享文件系统上的测试作业只在登记时被测提交等于任务 worktree 的 HEAD 时用 `task-worktree`；判断在 `rl run register` 里做 | 登记时才知道是哪个提交 |
+| 4.5 | 删除提示由 `compute.cleanup_hint` 在同一个写事务里算，`rl status` 另列 “staged sources no attempt uses”；`rl compute` 的 `show` 与 `steps` 归入只读命令 | |
+| 5.1 | 上限文字取自两个宿主的二进制：Claude Code “You've hit your (session/weekly/…) limit”、月度花费上限、较老的 “usage limit reached”；Codex “You've hit your usage limit”；恢复文字 “usage limit has reset”（Claude Code 自己在重置后键入这句并继续，于是 herdr 看到 working，episode 结束、不键入）。pane 文字里的时间不解析，预计恢复只取用量读数里用完的窗口最晚的 `resets_at` | 文字格式随版本变，解析时间容易错；读数已经给出 |
+| 5.1 | 停住的会话观察者整拍都不往里键入（不只提醒），命令的通知照旧（通知只是指针） | 键入停住的 pane 会计入“打了没接” |
+| 5.2 | 配置键是平的：`agents.health_minutes`、`agents.disk_min_gb`、`agents.disk_min_percent`；磁盘提醒走 `type_items(count=False)`，没有事项 | 与 `agents` 其他键一致，`agents_value` 现成 |
+| 5.3 | `cleanup-worktree` 在 `rl inbox` 和测试的 `flow.items` 里排在工作事项后面；`rl doctor` 的 leftovers 不把它当作遗留；`rl status` 的 “work but no open session” 只算工作事项 | 报告不是工作 |
+| — | `rl show` 能显示调用者自定 id 的观察（`end-ATT-x`） | 冻结的 schema 8 样例里有这种 id，`rl show` 原来报 unknown record id |
+| 1 | 010 的升级说明写在 `docs/configuration.md` 第 6 节 | |

@@ -93,6 +93,10 @@ Steps of a project:
 6. A new document or a change of direction: `rl tree open --from <doc> [--note ..]`, as in step 1.
 `rl status`: what waits on the user, what was not done by the process (flags), sessions with work but none open
 (`rl session open NAME`), sessions whose work ended (`rl session close NAME`). Budgets are shown, never enforced.
+What the observer saw: sessions stopped by a usage limit (they resume by themselves or when the user continues
+them; tell the user if work waits), the host's disks (a low one: free space before jobs fail, by asking whoever
+owns the files), staged sources no attempt uses (`rl compute steps --cleanup <resource>` prints how to remove them)
+and `cleanup-worktree` items (an accepted task's worktree nothing needs: remove it if nothing in it is needed).
 Speak to the user briefly and concretely: what is being tested, why, what came out.
 Explaining to the user: what the records say (who waits on what, what depends on what, where things are) you
 answer from them (`rl show`, `rl status`, `rl session list`); a judgement about a hypothesis's test is its

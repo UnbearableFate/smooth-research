@@ -24,6 +24,9 @@ agents:
   heartbeat_minutes: 5
   page_minutes: 15
   deadlines: {default: 20}
+  health_minutes: 5
+  disk_min_gb: 20
+  disk_min_percent: 5
 limits:
   envelope_lines: [0.8, 1.0, 1.5]
   reviews_per_round: 2
@@ -50,7 +53,7 @@ compute:
   - 不认识的键：没有作用。旧版本的键现在都属于这一类，可以删掉：2026-11-27 改版去掉的 `limits.scientists`、`limits.trial_minutes`、`limits.fast_lane`、`agents.clear_idle_minutes`、`agents.clear_context_tokens`，以及更早的 `agents.watch_minutes`、`agents.stall_minutes`、`agents.wait_check_minutes`、`usage.coordinator_host_left_percent`、`advice`、`context`、`manuscript` 等；
   - 某一节（如 `models`、`agents`）不是键值对：这一节全用默认值；
   - `models.<角色>` 或 `models.tree` 不是列表（写成一个字符串时当作只有一个条目的列表，不警告）：用默认列表；某个条目格式不对：跳过这一条；
-  - `agents.beat_seconds`、`user_quiet_minutes`、`heartbeat_minutes`、`page_minutes` 不是正数：用默认值；
+  - `agents.beat_seconds`、`user_quiet_minutes`、`heartbeat_minutes`、`page_minutes`、`health_minutes`、`disk_min_gb`、`disk_min_percent` 不是正数：用默认值；
   - `agents.deadlines.<类型>` 不是正的分钟数：这个类型改用 `default`，`default` 也不能用时用 20；
   - `agents.args.<宿主>` 不是参数列表：用默认参数（写成一个字符串时按 shell 的规则拆开，不警告）；
   - `limits.envelope_lines` 不是正数列表：用默认值；
@@ -67,7 +70,7 @@ compute:
 |---|---|
 | `src/` | 实验代码。`rl init` 先把项目目录建成 uv 项目（见第 4 节），代码包在 `src/<包名>/`。init 在 `src/` 放一个忽略 `__pycache__/` 和 `*.py[cod]` 的 `.gitignore` |
 | `docs/` | 只放给人读的文档：`plan.md`（`rl start --plan` 导入的计划，封存）、`constraints.md`（约束文档，见第 2 节）、`research.html`（研究页，`docs/.gitignore` 让它不进 git）、`explanations/`（用户要求的解释）、`glossary.md`（术语表，研究页里也显示）。`explanations/*.md` 和 `glossary.md` 由协调者用 `rl docs <路径> --message ..` 提交到主线 |
-| `research/` | 记录和工作目录：`state/`（数据库 `research.lattice`、写锁 `write.lock`、观察者的心跳 `observer.json`（schema 6 以前的 watcher 写 `watch.json`）和锁 `watch.lock`、`config.last-read.json`、升级时的备份 `backups/`）、`documents/objects/`（封存的文档）、`snapshots/`（`rl export` 的默认输出位置）、`literature/`（文献检索的记录）、`artifacts/<attempt>/`（本机 run 的输出）、`work/T-x/`（任务的工作文档，在任务的 worktree 里写、随分支合并）、`tree-draft/`（建树者写的建树草稿 `tree.yaml` 和约束草稿 `constraints.md`，不是记录；`rl tree record` 记下后删掉）。`research/.gitignore` 让 `state/` 和 `artifacts/` 不进 git |
+| `research/` | 记录和工作目录：`state/`（数据库 `research.lattice`、写锁 `write.lock` 和它前面的闸门 `write.gate`、观察者的心跳 `observer.json`（schema 6 以前的 watcher 写 `watch.json`）和锁 `watch.lock`、观察者看到的用量上限 `observer-limits.json` 和主机健康 `health.json`、合并检查用到的 git 事实缓存 `git-facts.json`、`config.last-read.json`、升级时的备份 `backups/`）、`documents/objects/`（封存的文档）、`snapshots/`（`rl export` 的默认输出位置）、`literature/`（文献检索的记录）、`artifacts/<attempt>/`（本机 run 的输出）、`work/T-x/`（任务的工作文档，在任务的 worktree 里写、随分支合并）、`tree-draft/`（建树者写的建树草稿 `tree.yaml` 和约束草稿 `constraints.md`，不是记录；`rl tree record` 记下后删掉）。`research/.gitignore` 让 `state/` 和 `artifacts/` 不进 git |
 | 任务的分支和 worktree | 任务得到持有者时，CLI 从主线建分支 `sr/T-x` 和 worktree `<仓库目录>-worktrees/T-x`（放在仓库目录旁边；项目是仓库里的一个子目录时，会话在 worktree 里的同一个子目录工作）：协调者放行时，科学家新建执行或准备任务时，或者认领、派发一个还没有 worktree 的任务时。依赖的任务（`--depends-on`）还没验收时先不建，因为分支要从已经合入前置的主线开出：这时派发只记下研究者，不开会话；最后一个前置验收时，`rl task accept` 为它建分支并通知研究者（还没派发的，通知创建者认领或派发）。研究者交付前先把主线合进任务分支，在自己的 worktree 里 `rl task test`。主线只在 CLI 接受任务时移动：先在任务分支上做一个合并主线的 merge commit，主 checkout 快进到这个提交。交付和接受都不跑测试，也不因测试拒绝；主线移到的提交没有测试记录覆盖时，任务记一个 `untested` 标记，接受者收到 `merge-check` 待办，照待办里的步骤补测（`rl task test T-x`），失败时是 `merge-failed`。合并冲突时不合并。插件不删 worktree：接受的输出说明记录里还有没有要在那里做的事、怎么删，删不删由接受者判断；`rl doctor` 列出已接受、worktree 还在的任务 |
 
 导入的计划不能换：再导入不同的计划会报 CONFLICT，判断依据是已经封存的计划。新的文档或新的方向，由协调者用 `rl tree open --from <文档>` 交给建树者起草，用户批准后 `rl tree record` 记下（见下面的“假设树”）。
@@ -178,7 +181,7 @@ compute:
 
 ### 观察者（可选）
 
-观察者是一个只读的循环（`rl watch run`），在自己的 herdr tab（标签 `rl watch`）里运行。`rl resume` 在它没在运行时启动它（`rl watch start` 也可以单独启动），`rl watch once` 立刻走一拍。它不改研究记录（任务、审核、决定、运行），不认领，不关会话，不收尾合并，不换模型，不清上下文；它写的只有会话记录里的 `told`、`reminded`、`needs_decision`，它补开的会话，它自己的状态文件和研究页。只有一种情形它打开会话：工作没送到（见下面第 4 条）。它停了研究照常进行，只是少了下面这些。
+观察者是一个只读的循环（`rl watch run`），在自己的 herdr tab（标签 `rl watch`）里运行。`rl resume` 在它没在运行时启动它（`rl watch start` 也可以单独启动），`rl watch once` 立刻走一拍。它不改研究记录（任务、审核、决定、运行），不认领，不关会话，不收尾合并，不换模型，不清上下文；它写的只有会话记录里的 `told`、`reminded`、`needs_decision`，它补开的会话，它自己的状态文件（包括 `observer-limits.json` 和 `health.json`）和研究页。只有一种情形它打开会话：工作没送到（见下面第 4 条）。它停了研究照常进行，只是少了下面这些。
 
 | 键 | 默认值 | 含义 |
 |---|---|---|
@@ -189,6 +192,9 @@ compute:
 | `agents.user_quiet_minutes` | `3` | 用户在协调者或建树者的 pane 里说过话之后，这么久之内命令和观察者都不往那个 pane 里输入 |
 | `agents.heartbeat_minutes` | `5` | 心跳超过这么久（且至少 2 × `beat_seconds` + 60 秒）算作观察者没在跑。只在 `rl status` 里显示，其他命令不警告 |
 | `agents.page_minutes` | `15` | 研究页至少每隔这么久重画一次；记录变了时每一拍都重画 |
+| `agents.health_minutes` | `5` | 观察者每隔这么久看一次本机的磁盘和负载 |
+| `agents.disk_min_gb` | `20` | 一个文件系统剩余空间低于它算第 1 档，低于一半第 2 档，低于四分之一第 3 档 |
+| `agents.disk_min_percent` | `5` | 同上，按剩余的百分比算；两种算法取较高的档，所以很大的盘只按比例跌破也算第 1 档 |
 | `agents.deadlines` | `{default: 20}` | 一条待办事项等了多少分钟后，观察者再提醒一次（每件事只提醒一次）。键是事项的类型，即 `rl inbox` 每条第一行的名字，比如 `hypothesis-task`、`task-card`、`review-request`、`job-ended`、`decision-request`；没写的类型用 `default` |
 
 每一拍做这些事：
@@ -196,9 +202,11 @@ compute:
 1. 记录变了（`data_version` 变了）或者距上次超过 `page_minutes` 时，重画 `docs/research.html`。没有观察者时用 `rl view` 生成；页面写明生成于何时。
 2. 对每个开着、空闲的会话，把还没告诉过它的事项打给它：命令没送到的，给协调者暂缓的，以及到点才出现的（例如作业过了预计结束时间还没有结果，`job-overdue`）；等得超过 `agents.deadlines` 的再提醒一次。往协调者 pane 里打字的规则同上面的“交接和通知”。只报告的事项（`cleanup-worktree`）不打字、不开会话。
 3. 记下停在对话框的会话（`needs_decision`）。
+   看 idle 会话 pane 的底部：宿主自己说用量上限到了（Claude Code 的 “You've hit your … limit”，Codex 的 “You've hit your usage limit”）、下面没有恢复的文字时，记进 `observer-limits.json`（第一次看到的时刻、按用量读数估计的恢复时间），这期间不往它里面打字。恢复的判定：herdr 看到它又在工作（不打字）；pane 上的上限文字没了或出现恢复文字；或者估计的恢复时间过了、而且一份更新的用量读数显示原来用完的窗口都有余量。恢复时它若空闲、还有工作事项（包括已经告诉过的），提醒它一次，不计入“打了没接”的次数。`rl status` 一节 “stopped by a usage limit” 和研究页顶部列出它们；观察超过三拍没更新时显示 unknown。
 4. 补开工作没送到的会话：它有没告诉过它的工作事项、最早一条已等了两拍、没有开着的会话也没有活着的同名 agent、最近一次不是用 `rl session close` 关掉的、不是协调者或建树者时，观察者像命令一样打开它（事件 `session.opened ... by the observer`）。在 herdr 里直接关掉的 pane 看起来和崩溃一样，会被补开；不想让它再开，用 `rl session close`。打开失败的，十分钟内不再试，不影响别的。
-5. 写心跳 `research/state/observer.json`：进程号和启动时间、跑的代码（build、rl）、启动参数和窗格。只有常驻的 `rl watch run` 写它；启动观察者的命令写 `observer-launch.json`，重画页面的写 `page.json`。
-6. 项目选定的 rl（`research/state/rl`，见第 6 节）变了，连续两拍都不同，就用选定的 rl 按原来的参数重新执行自己。跟不上的旧观察者由 `rl resume` 停掉、在原窗格里用选定的 rl 重新启动。
+5. 每 `health_minutes` 分钟看一次本机的磁盘（`/`、临时目录、项目、任务 worktree、`research/state`、`research/artifacts` 所在的文件系统，按设备去重）和负载，写进 `health.json`。`rl status` 和研究页显示一行 `host: disk ok | low: ...; load ...`，样本旧了显示 unknown。某个盘进入更低的档时，协调者空闲就提醒它一次；回到阈值以上再跌下来算新的一次。负载只显示。不删文件，不停作业。
+6. 写心跳 `research/state/observer.json`：进程号和启动时间、跑的代码（build、rl）、启动参数和窗格。只有常驻的 `rl watch run` 写它；启动观察者的命令写 `observer-launch.json`，重画页面的写 `page.json`。
+7. 项目选定的 rl（`research/state/rl`，见第 6 节）变了，连续两拍都不同，就用选定的 rl 按原来的参数重新执行自己。跟不上的旧观察者由 `rl resume` 停掉、在原窗格里用选定的 rl 重新启动。
 
 同一时刻只走一拍：每一拍持有 `research/state/watch.lock`，抢不到锁就跳过这一拍，不退出。每一拍都重读配置。
 
@@ -265,25 +273,28 @@ compute:
 |---|---|---|
 | `compute.coordinator` | `local` | `local`：普通本机工作流。`login`：协调者在登录节点，所有工作负载（包括测试、smoke、构建和分析）通过配置的作业 MCP 或 skill；不让 checkout 和 `jobs: shell` 的资源用于执行，登记应带 `--resource`（不带照样记下，留 `no-executor` 标记）。不认识的值警告并按 `login` 处理 |
 | `compute.default` | `local` | `rl compute steps` 不写资源时用的资源，也是 pack 里显示的默认资源。`rl run register` 不自动采用它：`local` 模式下可以不写 `--resource`（不记录资源），`login` 模式照样记下并留 `no-executor` 标记 |
-| `compute.repository` | `none` | `code: git` 的资源缺 git remote 时，`rl compute sync` 怎么办：`github-private` 用 `gh repo create --private` 建一个仓库再推送；`none` 不建，提示问用户代码放到哪里 |
+| `compute.repository` | `none`（`rl init` 写成 `github-private`） | `code: git` 的资源缺 git remote 时，`rl compute sync` 怎么办：`github-private` 用 `gh repo create --private` 建一个仓库再推送；`none` 不建，提示问用户代码放到哪里。已有的 remote 照用，不检查可见性 |
 | `compute.tests` | `local` | `local`：`rl task test` 在任务的 worktree 里直接运行实验的语义测试或 prep 任务的完成检查，（交付和接受不跑测试）。`job`：这些测试作为短作业运行（`rl run register --task T-x --request-id <新 id> --purpose design-test --minutes N`，走执行器的项目再加 `--resource <资源>`；run 记下当时的测试命令、提交和实验版本），结果用 `rl task test T-x --record pass|fail --attempt <ATT>` 记下，每个作业记一次（记的是那个作业跑的命令，之后改了命令或实验版本要重跑）；接受后的补测（`merge-check`）也这样跑，登记时加 `--commit <主线提交>`。不再接受新的 `--purpose merge-test` 登记，旧项目里还没结束的照常结束。`compute.coordinator: login` 时总按 `job`，不管这里写的是什么：登录节点上不跑测试。 |
 | `compute.resources` | `{local: {kind: local}}` | 资源名到设置的映射，整体替换默认值。名字以字母或数字开头，只能用字母、数字、`.`、`_`、`-`。`login` 模式下没有能用的资源时，不提供执行步骤，也不回退到本机 |
-| `<资源>.kind` | 有 `host` 或 `connect: local` 时为 `remote`，否则 `local` | `local` 使用调用者的 checkout，输出到 `research/artifacts/<attempt>/`；`remote` 在别的执行环境运行一个提交的快照，包括共享目录上的集群作业 |
+| `<资源>.kind` | 有 `host` 或 `connect: local` 时为 `remote`，否则 `local` | `local` 使用调用者的 checkout，输出到 `research/artifacts/<attempt>/`；`remote` 在别的执行环境运行一个提交的只读暂存，包括共享目录上的集群作业 |
 | `<资源>.host` | 无 | ssh 或 pi-env-mcp 的连接目标；`connect: local` 不需要 |
-| `<资源>.connect` | `ssh` | `ssh`、`pi-env-mcp`、`pi-env-mcp:<服务名>` 或 `local`。`local` 要求作业 MCP 或 skill 和 `code: archive`，不会启动本机工作负载 |
+| `<资源>.connect` | `ssh` | `ssh`、`pi-env-mcp`、`pi-env-mcp:<服务名>` 或 `local`。`local` 要求作业 MCP 或 skill 和 `code: archive`（意思是从本机的提交、不推送），不会启动本机工作负载 |
 | `<资源>.jobs` | `shell` | `shell`、`mcp:<服务名>` 或 `skill:<名字>`。`coordinator: login` 和 `connect: local` 都不允许 `shell` |
-| `<资源>.workspace` | 无，`remote` 必填 | 远端的绝对路径，里面有 `snapshots/<commit>/`、`runs/<attempt>/`，code 为 git 时还有 `repo.git`。一个研究项目一个 workspace |
-| `<资源>.code` | `connect: local` 时 `archive`，否则 `git` | `git`：推送后由主机 fetch；`archive`：从调用者的提交用 `git archive` 导出，上传到远端，或直接在共享文件系统上生成只读快照。`connect: local` 只支持 `archive` |
+| `<资源>.workspace` | 无，`remote` 必填 | 远端的绝对路径，里面有 `src/<commit>`（暂存的 worktree，旁边是标记 `.ready`/`.staging` 和占用目录 `.users/`）、`runs/<attempt>/`，code 为 git 时还有 `repo.git`（所有暂存都靠它，不要手动删或移动）；ssh/pi-env-mcp 上显式 `code: archive` 的才有 `snapshots/<commit>/`。一个研究项目一个 workspace |
+| `<资源>.code` | `connect: local` 时 `archive`，否则 `git` | `git`：推送后由主机 fetch 到 `repo.git`，再建 detached worktree；`archive`：ssh/pi-env-mcp 上用 `git archive` 打包上传成只读快照（不含子模块，不删除，建议改用 `git`）；`connect: local` 只支持 `archive`，从本机项目仓库直接建 detached worktree，不推送 |
 | `<资源>.git_remote` | `origin` | code 为 git 时本地推送用的 remote |
 | `<资源>.git_url` | 本地 `git_remote` 的 URL | code 为 git 时主机 clone 用的 URL，主机要有读权限 |
 | `<资源>.notes` | 无 | 给 agent 看的说明；不能代替 `compute.coordinator` |
 
 - 登录节点只做控制工作。编辑、研究记录、有限的检查和小的源码快照可以在登录侧进行；实验程序、测试、构建、分析都通过执行器到计算 allocation。作业 MCP 不可用时报告缺少工具，不在本地回退。插件不是 shell 沙箱，也不自己验证或创建 allocation。
-- 共享目录不走网络。`rl compute steps` 打印本地 `git archive` 和只读快照的步骤，源码取自 attempt 登记的那个提交。结果直接从共享目录导入，manifest 里 artifact 的 `path` 用共享目录的绝对路径（相对路径按研究项目根目录解释）。
-- 远程只跑快照。远程的 run 只执行一个完整提交的只读快照 `<workspace>/snapshots/<commit>/`。哪个分支、哪个 worktree 上的提交都可以，分支之后再动也不影响已经排队的作业。同一个提交只同步一次，重复执行步骤是安全的。
+- 共享目录不走网络。`rl compute steps` 打印从本机项目仓库建 detached worktree 的脚本，源码取自 attempt 登记的那个提交。结果直接从共享目录导入，manifest 里 artifact 的 `path` 用共享目录的绝对路径（相对路径按研究项目根目录解释）。
+- 远程只跑暂存的提交。远程的 run 执行一个完整提交的只读暂存 `<workspace>/src/<commit>`：从 `repo.git`（共享目录上是项目仓库）建的 detached worktree，包含初始化到登记版本的子模块，文件对谁都不可写。暂存脚本在主机上执行，在 `src/.stage.lock` 下判断：已经暂存且检查通过就复用，没有标记的已有目录一律保留待查，中断留下的 `.staging` 标记由下一次暂存或删除接着做；拉取或子模块失败时脚本失败，不改用别的来源。同一个提交的 attempt 共用一份，每个在 `<src>.users/<ATT>` 记下自己在用；作业包装在启动程序前再检查一次，不通过就以非零退出、不运行；作业结束时 `trap` 删掉自己的占用。启动步骤设 `PYTHONDONTWRITEBYTECODE=1`，Python 环境放在暂存之外。
+- 删除暂存。记录里一个暂存的 attempt 都已结束并处置（结果导入、测试记下或 `rl run handled`）之后，`rl run import-result`、对已结束 attempt 的 `rl run handled` 和 `rl task test --record` 打印删除脚本：在执行时、锁下判断，还有占用就保留，否则 `chmod -R u+w`、`rm -rf` 再 `git worktree prune`（带子模块的 worktree `git worktree remove` 会拒绝）。打印过的旧脚本过后再执行也安全。`rl compute steps --cleanup [<资源>]`（只读）列出记录里所有暂存，对可删的给出脚本和被硬杀的作业留下的占用的释放命令（确认作业已不在再执行）。显式 archive 的快照和旧 attempt 的快照没有占用记录，只打印路径和 `rm` 命令。`rl status` 列出 “staged sources no attempt uses”。
+- 共享目录上的测试作业（`compute.tests: job`）：被测提交就是任务 worktree 的 HEAD 时，作业直接在任务 worktree 里跑（layout `task-worktree`）。包装在开始和结束各检查一次 HEAD 和未提交的修改，写 `<run_dir>/source_check.start` 和 `.end`；`rl task test --record` 读这两个文件记进测试条目：都 `ok` 为 `ok`，有 `mismatch` 时照常记下但不计入任何提交，读不到为 `unverified`（计入，留标记 `source-unverified`，文件出现后再执行同一命令补上）。只抽查两个时刻；需要隔离、或被测提交不是 HEAD 时，按暂存 worktree 跑。
+- 作业的结束。各种运行步骤都让作业结束时（不论怎么结束）先在执行处写完整的观察 `<run_dir>/end.observation.json`（`attempt_id`、`record_id = end-<ATT>`、来源、实际结束时间、`ended`、结果），能运行 rl 的地方接着 `rl run record --observation @<文件>`，失败重试三次；远程没有 rl 时文件随结果取回，由 agent 在本机送达。同一个文件重放只记一次。
 - `rl compute [show] [--commit <sha>]` 列出各资源和本地检查：`ssh` 在不在 PATH 上、git remote 在不在，加 `--commit` 时还看这个提交是否已经推送（按最后一次 push 或 fetch，不访问网络）。pi-env-mcp、MCP 服务和 skill 是 agent 的工具，由 agent 自己检查。
 - `rl compute steps [<资源>] [--attempt ATT] [--commit <sha>]` 给出一次运行的全部步骤。带 `--attempt` 时用 attempt 记录的资源和它 RunSpec 里的提交；不带时用 `--commit`，再不带就用 checkout 的 HEAD。步骤依次是：推送分支（code 为 git），在主机上 fetch 并取出那个提交（code 为 archive 时是打包、传输、解开），启动方式和要设的环境变量（`SR_ATTEMPT_ID`、`SR_SPEC_DIGEST`），以及取回 `manifest.json` 和 `rl run import-result`。
-- `rl run register ... --resource <名字>` 把资源的设置和计划中的位置（远程的快照目录和 `runs/<attempt>/`）记到 attempt 上。名字不在配置里时报 NOT_FOUND。
+- `rl run register ... --resource <名字>` 把资源的设置和计划中的位置（`layout`：`checkout`、`worktree`、`task-worktree` 或 `snapshot`，代码所在 `source`，`runs/<attempt>/`）记到 attempt 上。名字不在配置里时报 NOT_FOUND。之后 `rl compute steps --attempt` 按记下的位置给步骤；资源改名或删掉了也照记下的值打印，并说明。
 - 作业结束。执行器的完成通知配置成命令投递，在项目里运行 `rl run ended`（通知的 JSON 从标准输入读）：CLI 按绑定在 attempt 上的作业号找到 attempt，按每个作业自己的状态行记下结束；还在运行或状态未知的作业不记。提交者随后得到一条 `job-ended` 事项，`rl run ended` 当场通知它的会话（见“交接和通知”）。作业超过预计结束时间还没有结束记录时，提交者得到一条 `job-overdue` 事项（观察者在跑时补送给它），去执行器那里核对。
 - 同步（code 为 git）。`rl compute sync [<资源>]` 由协调者在开始时运行（`rl resume` 不运行它），researcher 在远程运行前用它推送自己的任务分支。对每个 `code: git` 的资源用到的 git remote：
   1. remote 不存在、`compute.repository` 是 `github-private`、项目自己就是一个 git 仓库（不是更大仓库里的一个目录）、也没有写 `git_url` 时，用 `gh repo create <项目目录名> --private --source <项目> --remote <git_remote>` 建仓库，记一条 `compute.repository` 事件。gh 不在、没有登录或重名时说明原因和手工的做法。
@@ -331,7 +342,7 @@ compute:
 `rl --help` 列出全部命令，`rl <命令> --help` 列出全部参数。这里只写和配置、会话、环境有关的部分。
 
 - 全局选项：`--project`、`--json`（输出完整 JSON）、`--as <会话名>`（以这个会话的身份运行，默认取 `SMOOTH_RESEARCH_SESSION`）、`--read-only`。`--project`、`--json` 和 `--as` 也可以写在子命令后面。出错时在标准错误上打印 `error[代码]: ...`，退出码 1；冲突和过期的修订（CONFLICT、STALE_REVISION）退出码 3。
-- 只读：`rl --read-only <命令>` 什么都不改：不升级旧格式的记录，不更新项目的 Python 环境（启动器不跑 uv add，用现有的 `.venv`，没有时用插件自己的环境），不写记录、文件和缓存。会写东西的命令直接拒绝（READ_ONLY）。能用的有 `status`、`show`、`history`、`tree`、`doctor`、`inbox`、`pack`、`refs`、`usage`、`hypothesis list`、`task list` 和 `run show`。
+- 只读：`rl --read-only <命令>` 什么都不改：不升级旧格式的记录，不更新项目的 Python 环境（启动器不跑 uv add，用现有的 `.venv`，没有时用插件自己的环境），不写记录、文件和缓存。会写东西的命令直接拒绝（READ_ONLY）。能用的有 `status`、`show`、`history`、`tree`、`doctor`、`inbox`、`pack`、`refs`、`usage`、`compute`（`show`、`steps`，包括 `--cleanup`）、`hypothesis list`、`task list` 和 `run show`。
 - `rl init [--dir <目录>] [--python 3.13]`：只准备环境和配置，不建记录。顺序是：
   1. 在项目目录运行 `uv init . --no-workspace --python=<版本> --name <目录名>`：写 `pyproject.toml`、`.python-version` 和 `src/<包名>/__init__.py`；项目不在任何 git 仓库里时 uv 还会 `git init`。已经有 `pyproject.toml` 时跳过。`--no-workspace` 让放在别的 uv 项目里面的研究项目保持独立。
   2. `uv add` rl 的依赖（取自插件的 `pyproject.toml`）：写进项目的 `pyproject.toml` 和 `uv.lock`，并建好 `.venv`。`.gitignore` 不存在时 rl 写 uv 的那一份，已有时在后面加 `.venv`。
@@ -372,9 +383,10 @@ compute:
 - 项目的环境。研究项目里的 `rl` 命令都在项目自己的 `.venv` 上运行：代码来自插件（`src/`，不装进项目），依赖（`latticedb`、`pyyaml`）是项目 `uv.lock` 锁定的版本。任务 worktree 里的命令也找到主 checkout 的项目，用它的 `.venv`。插件升级后 rl 的依赖变了时，项目里第一条命令先 `uv add` 新的依赖（几个命令同时来时只做一次），并提示提交 `pyproject.toml` 和 `uv.lock`；会话开始的 hook 在后台做，不等它。删掉 `.venv` 也没关系，下一条命令会重建。
 - 插件自己的环境。每个插件 build 一个（`$SMOOTH_RESEARCH_HOME/env-<build>`），只给研究项目以外的命令和还没有自己环境的项目用。会话开始的 hook 在后台开始构建，第一条要用它的命令等它构建完；几个会话同时启动时只构建一次。`<plugin>/bin/rl setup` 强制重建它，在项目里还更新项目的环境。需要 uv。
 - 记录格式 5 以前的项目不打开。2026-11 重新设计之前建的项目（记录格式低于 5）打开时报 UNSUPPORTED：用建它的插件版本继续，或者从它的计划新建一个项目（`rl init`，再 `rl start --plan <计划>`），旧记录不带过来。
-- 之后的格式自动升级。新版本的 CLI 第一次打开记录格式较旧（5 或以上）的项目时，在写锁下先把数据库文件复制到 `research/state/backups/schema-<旧格式>-<时间>/`，再在一个事务里运行旧格式到当前格式之间的全部迁移（`upgrade.MIGRATIONS`），记一条 `project.upgrade` 事件。迁移只补充和填写，不删除记录，不改记录下来的事实，不碰封存的文档。`--read-only` 遇到较旧的格式时拒绝（READ_ONLY），不升级。现在的格式是 6：5 → 6 的迁移去掉并行上限和阶段的科学家上限，把升级了的或已审过两次的审核轮次和等顾问裁决的单子改为结束，补上批准的选项（approve 或 change）和空的标记字段；拆树任务、树审核和复合假设留着，照读（设计 2026-11-27 第 9 章）。
+- 之后的格式自动升级。新版本的 CLI 第一次打开记录格式较旧（5 或以上）的项目时，在写锁下先把数据库文件复制到 `research/state/backups/schema-<旧格式>-<时间>/`，再在一个事务里运行旧格式到当前格式之间的全部迁移（`upgrade.MIGRATIONS`），记一条 `project.upgrade` 事件。迁移只补充和填写，不删除记录，不改记录下来的事实，不碰封存的文档。`--read-only` 遇到较旧的格式时拒绝（READ_ONLY），不升级。现在的格式是 8：5 → 6 的迁移去掉并行上限和阶段的科学家上限，把升级了的或已审过两次的审核轮次和等顾问裁决的单子改为结束，补上批准的选项（approve 或 change）和空的标记字段；拆树任务、树审核和复合假设留着，照读（设计 2026-11-27 第 9 章）。6 → 7：验收只合并，标记写明它说的是什么，后来轮次关掉的发现照记。7 → 8（设计 2026-11-30 bugfix 010–012）：attempt 记下预计时长（`minutes`）、开始运行的时刻（`started_at`，从第一条被采用的 running 观察补）和对结束的处置（`disposed_at`、`disposed_of`，按记录能说明的补），资源位置写明 `layout` 与 `source`（旧的远程 attempt 是 `snapshot`，本机的是 `checkout`）。
 - 更新的项目只读。项目由更新的插件写过（记录格式比 CLI 新）时，CLI 照常读取，但拒绝写入（UNSUPPORTED），提示更新插件。
 - `rl upgrade` 显示项目的记录格式和插件 build、Python 环境、最近的升级和调整、配置警告、找不到的文档和记录问题，补建新布局要的目录，并说明 agent 可以自己调整什么；运行后记下当前 build。`--note "<改了什么>"` 记下 agent 手工做的调整（`project.adjusted` 事件）。`--move <旧> <新>` 移动文件或目录，并在同一个事务里改写记录里的路径；事务失败时文件移回原处。数据库和封存对象（`research/state/`、`research/documents/`）不能移动。
 - agent 自己调整旧资产，不用问用户：可以改配置文件、只是格式变了的约束文档措辞、旧布局里的文件位置、任务工作目录里未封存的草稿、worktree 和分支，也可以用 `rl` 命令补上新版本需要的记录。只有会改变研究目标、结论范围、数据或预算的调整才问用户。记录下来的事实（观测、结果、证据、决定、审查）和封存的文档不改：新版本要求另一种形式时，新增一条引用旧记录的记录或修订。改完用 `rl upgrade --note` 记下来并提交。
 - 一个项目只跑一份 rl：`research/state/rl` 写着项目选定的插件 `bin/rl`。`rl start` 写成启动项目的那份，`<plugin>/bin/rl upgrade --use-this` 改成执行它的那份（插件更新后、或在 dist 和安装版之间切换时用）；没有可用的选择时，第一个写记录的命令写成自己。每个 `bin/rl`、hook 和 `~/.local/bin/rl` 在做任何事之前都转到选定的那份（同一源码的两份构建不转）；`rl start`、`rl upgrade --use-this`、`init` 和 `setup` 不转。`rl status` 显示项目用的 rl 和观察者跑的代码。
+- 0.7.0（记录格式 8）的升级说明：旧的验收流程在 `<项目>-worktrees/` 下为合并建过临时 checkout（`sr-accept-*/co`），验收中断时会留下来；新流程不再建它，也不自动删。旧项目的 `git worktree list` 里还有 `*/sr-accept-*/co` 时，先确认没有正在进行的验收（`rl status` 里没有合并中的任务）、目录里没有要保留的东西，再 `git worktree remove --force <路径>`；必要时删掉目录再 `git worktree prune`。远程 workspace 里旧的 `snapshots/<commit>/` 由旧 attempt 记着，`rl compute steps --cleanup` 列出它们的路径和删除命令，确认没有作业在用之后再删。
 - 开发规则。改记录格式时提高 `SCHEMA_VERSION`，在 `upgrade.MIGRATIONS` 里加迁移，并在 `tests/fixtures/projects/schema-<n>` 冻结一份旧格式的项目；已有的冻结项目都保留，测试用每一份恢复项目、运行命令。不要删除读取格式 5 及以后项目的能力，也不要用一次性脚本代替迁移。

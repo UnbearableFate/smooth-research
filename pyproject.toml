@@ -1,6 +1,6 @@
 [project]
 name = "smooth-research"
-version = "0.6.0"
+version = "0.7.0"
 description = "Lean ML research records and workflow plugin core for Claude Code and Codex"
 readme = "README.md"
 authors = [

@@ -1,0 +1,11 @@
+why: The plan makes one claim, that averaging lowers the error; one hypothesis covers it.
+hypotheses:
+  - key: main
+    kind: main
+    title: Averaging helps
+    statement: mean of 3 beats 1
+    scope: N(5,1)
+    purpose: whether averaging is worth it
+    source: docs/plan.md § Averaging
+    cost: about 0.01 cpu·h
+    tier: low
