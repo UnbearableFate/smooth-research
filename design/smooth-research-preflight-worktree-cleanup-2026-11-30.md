@@ -125,6 +125,14 @@
 - 不新增记录字段，不加事件类型，不改已有记录的含义，不需要升 schema。
 - 功能上依赖修复设计：009 的提示用的是 1.3 的合并状态和 `merge-check`，补测待办也是 1.3 新加的。所以 009 和修复设计一起发布，或者在它之后发布。007 只改文案，可以单独发布。
 
+## 4.1 实现时的调整（2026-11-30）
+
+- 工作树提示放进返回结果的 `next`（`_after_accept` 和补测结束的 `rl task test`），默认文本输出照常打印。
+- `sessions.place` 返回目录和原因；原因只在“已结束任务的工作树找不到”时有，这时 `open_session` 不续接旧对话，`session.opened` 事件和第一条提示写明原因。进行中的任务在没有 git 的项目里报 `INVALID`（说明不是 git 仓库），工作树不在时照旧 `NOT_FOUND` 并给重建命令。
+- 启动包的 `_worktree` 对已结束任务写 `(missing; its session works from the project root)`，对其他任务只写 `(missing)`。
+- `rl doctor` 在末尾列 “worktrees of accepted tasks still there (N)”，每个附同一段提示；JSON 里多一个 `kept_worktrees`。
+- 测试在 `tests/test_worktree_cleanup.py`。
+
 ## 5. 评审处理
 
 第一轮：`reports/DOING/code_review/gpt-6.2-astra_9d4432d_261130-0332.md`（gpt-6.2-astra xhigh），结论“需要修改”。

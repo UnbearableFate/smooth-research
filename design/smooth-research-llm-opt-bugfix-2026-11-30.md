@@ -250,6 +250,15 @@ hook 也走这一步，所以 Claude 和 Codex 的 hook 都按选定那份代码
 - **心跳文件**：`watch once` 和 `beat()` 不再写 `observer.json`，所以 `rl watch once` 之后 `alive()` 为假（原来为真，测试相应改了）。`page.json` 由重画页面的那一步写，`run` 和 `once` 都经过它，但只写页面的两个字段。
 - 测试在 `tests/test_pin.py`：包装脚本的测试用真实的 `plugin/bin/rl` 副本，每份的 Python 环境换成一个打印启动参数和环境的替身（放在 `bin/rl` 会 exec 的位置并标记 ready），不构建环境。
 
+### 4.7 001、002、005、006 实现时的调整（2026-11-30）
+
+- **open-findings 的名单**：不写 `about.findings`，新旧标记都从正文用 `RV-\d+#F\d+` 解析（新标记的正文本来就点名了 finding），少一个要写对的字段。
+- **测试记录的 `mainline`**：每条本地或 job 测试结果都记下登记时的主线 tip；`merge_state` 只把 `mainline` 等于自己 `commit` 的记录当作“这个提交确实当过主线 tip”的证据。
+- **002 的提醒**：截止提醒（已告知、超时）也走 `submit`，没被接收时同样写 `not taken up` 事件、不记 `reminded`，计入同一个 3 次上限；所以一个总不接收的会话，提醒也只键入 3 次。`rl status` 的会话部分单列一节 “not typed any more (typed and not taken up)”。
+- **002 的计数单位**：问题类事项的 key 不含消息 id（`question:T-x:<to>`），同一任务上的新问题与旧问题同 key，停止键入后新问题也不再键入；hook 照样交出。这与 told 的既有语义一致，没有另加。
+- **006**：引用关闭只在当前轮是设计评审时可用，被关的轮必须是同一任务、已结束（passed/closed）的设计评审轮；在同一事务里写两张 ticket，被关的 ticket 记 `finding.closed` 事件。评审者的启动包列出这些 finding 和 `--close` 的写法。
+- **schema 7 的测试**：已在没有 git 的恢复项目里核对迁移和待办；在那里 `rl task accept` 因为找不到工作树而拒绝（记不下来），新流程的合并在有 git 的测试里覆盖。
+
 ## 5. 005/006 已满足的标记不再列为未完成
 
 ### 5.1 做法：显示时现算，不改记录
