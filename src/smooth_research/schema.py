@@ -1,4 +1,4 @@
-"""Record types, enumerations and relations of the research graph (schema 6).
+"""Record types, enumerations and relations of the research graph (schema 8).
 
 Hypotheses, experiments, evidence, decisions, tasks, papers and phases are graph nodes; documents, runs, attempts,
 execution references, observations, results, usage, sessions, dialogue entries, asks, tickets and events are
@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 # The record format. A change that older records do not already satisfy raises it and adds a migration to
 # upgrade.MIGRATIONS; tests open the frozen project of every supported earlier version (tests/fixtures/projects/).
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 # Projects made before the 2026-11 redesign (schema < 5) are not opened: they continue with the plugin that made
 # them (design 10.4; a one-time exception, 2026-11-25). Schema 5 projects are upgraded in place (upgrade.py).
 MIN_SCHEMA_VERSION = 5
@@ -158,7 +158,10 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        result_status=F(required=True, enum="result_status"), last_trusted_state=F(), last_trusted_at=F(),
        last_observed_at=F(), last_record_id=F(), last_source=F(), last_sequence=F("int"), closed_at=F(),
        needs_check=F("bool"), issues=F("json"), resource=F("json"), expected_end=F(), submitted_by=F(),
-       ended_note=F(), handled_at=F()),
+       ended_note=F(), handled_at=F(),
+       # schema 8 (design 2026-11-30 bugfix 010-012, 3.2): its own expected duration, when it was first seen
+       # running, and which end observation its submitter disposed of (a correction of that end undoes it)
+       minutes=F("float"), started_at=F(), disposed_at=F(), disposed_of=F()),
     _e("ExecRef", "X", kind=F(required=True, enum="exec_kind"), executor_namespace=F(required=True),
        opaque_id=F(required=True), locator=F()),
     _e("Observation", "OBS", attempt_id=F(required=True), source=F(required=True), observed_at=F(required=True),

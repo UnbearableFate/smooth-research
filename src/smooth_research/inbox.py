@@ -100,6 +100,7 @@ class Rules:
         self.asks = tx.all("Ask")
         self.attempts = tx.all("Attempt")
         self.runs = {r["id"]: r for r in tx.all("Run")}
+        self.test_attempts = {x["attempt"] for t in self.tasks for x in t.get("tests") or [] if x.get("attempt")}
         self.decisions = tx.all("Decision")
         self.messages = tx.all("Message")
         self.sessions = tx.all("Session")
@@ -554,19 +555,22 @@ class Rules:
                 who = session_name("reviewer", run["ticket_id"])
             if a["execution_state"] == "ended":  # an older merge-test job too: it decides nothing now (1.5)
                 newer = run.get("attempt_count", 1) > a["index"]
-                if not a.get("handled_at") and a["result_status"] == "absent" and not newer:
+                from .runs import disposed
+                if not disposed(a, self.test_attempts) and not newer:
                     self.add(type="test-job-ended" if run.get("ticket_id") else "job-ended", to=who,
                              subject=a["id"], ask="analyse (import results) or retry within the mandate",
                              cmd=f"rl run import-result --attempt {a['id']} .. | rl run handled {a['id']} ..",
                              since=a.get("closed_at") or now_utc(), frm="executor",
                              note=a.get("ended_note") or a["outcome"])
             elif a.get("expected_end") and _ts(a["expected_end"]) <= self.now \
-                    and a["execution_state"] in ("queued", "running", "unknown", "prepared"):
-                never = a["execution_state"] == "prepared" and not a.get("last_observed_at")
-                self.add(type="job-overdue", to=who, subject=a["id"],
-                         ask="nothing was recorded since it was registered: check whether it was submitted, and "
-                         "record what happened" if never else "check it with the executor and record what you find",
-                         cmd=f"rl run record --attempt {a['id']} ..", since=a["expected_end"], frm="cli")
+                    and a["execution_state"] in ("running", "unknown"):
+                # queued waits on the executor and prepared on its submitter: neither is overdue (bugfix 010-012,
+                # 3.2); a moved expected end is a new item, the same one is not, however often it is looked at
+                self.add(type="job-overdue", to=who, subject=a["id"], extra={"rev": a["expected_end"]},
+                         ask="check it with the executor and record what you find (or rl run handled: still "
+                             "running, expected later)",
+                         cmd=f"rl run record --attempt {a['id']} .. | rl run handled {a['id']} --note ..",
+                         since=a["expected_end"], frm="cli")
 
     def coordinator(self) -> None:
         for t in self.tasks:

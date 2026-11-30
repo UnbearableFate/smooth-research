@@ -167,7 +167,7 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
             if minutes else None
         tx.create("Attempt", {"id": attempt, "run_id": run_id, "index": index, "request_id": request_id,
                               "execution_state": "prepared", "outcome": "unknown", "result_status": "absent",
-                              "issues": [], "resource": placed, "expected_end": expected,
+                              "issues": [], "resource": placed, "expected_end": expected, "minutes": minutes,
                               "submitted_by": actor.name})
         tx.link("of_run", attempt, run_id)
         fl.write(tx, run_id)
@@ -293,18 +293,68 @@ def _to_tell(store: Store, attempts: list[str]) -> dict:
     return {"wake": [n for n in names if n]}
 
 
-def handled(store: Store, actor: Actor, attempts: list[str], note: str) -> dict:
-    """The submitter has dealt with ended attempts (results imported, or retried): they leave its to-do list."""
+def disposed(att: dict, recorded: set | frozenset = frozenset()) -> bool:
+    """Whether an ended attempt needs nothing more from its submitter (design 2026-11-30 bugfix 010-012, 3.2): its
+    result is imported, a test record took it (recorded: attempt ids), or rl run handled disposed of the end
+    observation it now has (a correction of that end undoes the disposal)."""
+    return att["result_status"] != "absent" or att["id"] in recorded or \
+        bool(att.get("disposed_of")) and att.get("disposed_of") == att.get("last_record_id")
+
+
+def _plus(at: str, minutes: float) -> str:
+    return (parse_time(at) + timedelta(minutes=minutes)).isoformat(timespec="seconds")
+
+
+def handled(store: Store, actor: Actor, attempts: list[str], note: str, minutes: float | None = None) -> dict:
+    """The submitter has dealt with attempts (design 2026-11-30 bugfix 010-012, 3.2). An ended one is disposed of
+    (results imported, retried, or not worth importing): it leaves the to-do list until a correction changes its
+    end. One still queued, running or unknown was checked: its expected end moves on by its expected duration (or
+    minutes), so an overdue reminder comes again only after that."""
     need(actor, "researcher", "scientist", "reviewer", what="marking attempts handled")
+    done, moved, kept = [], [], []
     with store.write() as tx:
+        stamp = now_utc()
         for a in attempts:
-            tx.require(a, "Attempt")
-            tx.update(a, {"handled_at": now_utc()})
+            att = tx.require(a, "Attempt")
+            if att["execution_state"] == "ended":
+                tx.update(a, {"handled_at": stamp, "disposed_at": stamp, "disposed_of": att.get("last_record_id")})
+                done.append(a)
+                continue
+            span = minutes if minutes is not None else att.get("minutes")
+            if not span:
+                kept.append(a)
+                continue
+            new = _plus(stamp, span)
+            tx.update(a, {"expected_end": new})
+            tx.event("run.expected", a, f"{att.get('expected_end')} -> {new}: checked, still {att['execution_state']}")
+            moved.append(f"{a} (expected end {new[11:16]} UTC)")
         tx.event("run.handled", attempts[0] if attempts else None, f"{', '.join(attempts)}: {note}")
-    return {"summary": f"handled: {', '.join(attempts)}"}
+    parts = ([f"handled: {', '.join(done)}"] if done else []) + \
+        ([f"checked, still running: {', '.join(moved)}"] if moved else []) + \
+        ([f"not ended and no expected duration (give --minutes to expect it later): {', '.join(kept)}"] if kept else [])
+    return {"summary": "; ".join(parts) or "nothing handled"}
 
 
 # -- record ---------------------------------------------------------------------------------------------------
+
+
+def _first_start(tx: Tx, att: dict, obs: dict, effect: str, changes: dict) -> dict:
+    """The attempt's clock starts with its first running observation that is taken (applied, or a correction that
+    says running), not at registration (design 2026-11-30 bugfix 010-012, 3.2): queued for hours is not overdue.
+    Whether it started before is read from the observations, so an older attempt whose start was not recovered is
+    never moved."""
+    if effect not in ("applied", "correction") or changes.get("execution_state") != "running":
+        return {}
+    before = [o for o in tx.all("Observation", attempt_id=att["id"])
+              if o["execution_state"] == "running" and o["effect"] in ("applied", "correction")]
+    if before:
+        return {}
+    out = {"started_at": obs["observed_at"]}
+    if att.get("minutes"):
+        out["expected_end"] = _plus(obs["observed_at"], att["minutes"])
+        tx.event("run.expected", att["id"], f"{att.get('expected_end')} -> {out['expected_end']}: started "
+                                            f"{obs['observed_at']}, expected {att['minutes']:g} min")
+    return out
 
 
 def _newer(att: dict, obs: dict) -> bool:
@@ -447,6 +497,9 @@ def record(store: Store, obs: dict) -> dict:
         effect, changes, issues = _project(att, obs, received)
         if issues:
             changes["issues"] = (att.get("issues") or []) + issues
+        started = _first_start(tx, att, obs, effect, changes)
+        if started:
+            changes.update(started)
         tx.create("Observation", {"id": obs["record_id"], "attempt_id": att["id"], "source": obs["source"],
                                   "observed_at": obs["observed_at"], "received_at": received,
                                   "source_sequence": obs.get("source_sequence"),
@@ -767,8 +820,13 @@ def describe_attempt(tx: Tx, att: dict) -> str:
     on = f" on {att['resource']['name']}" if att.get("resource") else ""
     ref_text = ", ".join(f"{r['kind']} {r['executor_namespace']}/{r['opaque_id']}" for r in refs) or "no external ref yet"
     age = _age_h(att.get("last_observed_at"))
-    fresh = "never observed" if age is None else f"last observed {age:.1f}h ago" + (
-        " (stale? refresh with your execution tool)" if age > STALE_AFTER_H and att["execution_state"] != "ended" else "")
+    if age is None:  # a prepared one waits to be submitted (an arm of a serial loop), not overdue (3.2)
+        fresh = (f"registered {(att.get('created_at') or '')[11:16]}, submission not recorded"
+                 if att["execution_state"] == "prepared" else "never observed")
+    else:
+        fresh = f"last observed {age:.1f}h ago" + (
+            " (stale? refresh with your execution tool)" if age > STALE_AFTER_H and att["execution_state"] != "ended"
+            else "")
     trusted = (f"; last trusted {att['last_trusted_state']} at {att['last_trusted_at']}"
                if att.get("last_trusted_state") and att["execution_state"] == "unknown" else "")
     run = tx.require(att["run_id"])

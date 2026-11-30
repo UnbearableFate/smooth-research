@@ -503,6 +503,6 @@ def test_a_switch_whose_record_fails_restores_the_earlier_choice(project, rl, tm
         return real(self, type_, *args, **kw)
     monkeypatch.setattr(Tx, "event", event)
     monkeypatch.setenv("SMOOTH_RESEARCH_RL", b)
-    with pytest.raises(OSError):
-        rl("upgrade", "--use-this")
+    code, _, err = rl("upgrade", "--use-this")  # an unexpected error: its traceback and the hint (design 010-012, 6.3)
+    assert code == 1 and "OSError: disk full" in err and "unexpected error" in err
     assert launch.read_pin(project.project) == (a, None)

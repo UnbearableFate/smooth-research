@@ -96,10 +96,62 @@ def _v7(tx: "Tx") -> list[str]:
     return out
 
 
+def _v8(tx: "Tx") -> list[str]:
+    """Schema 8 (design 2026-11-30 bugfix 010-012, section 0): attempts keep their own expected duration, when they
+    were first seen running and which end their submitter disposed of; where their code was staged says its
+    layout. Only what the records support is filled in; the rest stays empty (unknown)."""
+    from .util import parse_time
+    events = tx.all("Event")
+    handled_seq: dict[str, int] = {}
+    for e in events:
+        if e["type"] == "run.handled":
+            for a in (e.get("summary") or "").split(":", 1)[0].split(", "):
+                handled_seq[a.strip()] = max(handled_seq.get(a.strip(), 0), e["seq"])
+    ended_seq: dict[str, int] = {}
+    for e in events:
+        if e["type"] == "run.record" and e.get("entity_id") and " ended/" in (e.get("summary") or ""):
+            ended_seq[e["entity_id"]] = max(ended_seq.get(e["entity_id"], 0), e["seq"])
+    obs: dict[str, list[dict]] = {}
+    for o in tx.all("Observation"):
+        obs.setdefault(o["attempt_id"], []).append(o)
+    filled, disposed, laid = 0, [], 0
+    for a in tx.all("Attempt"):
+        changes: dict = {}
+        if a.get("minutes") is None and a.get("expected_end") and a.get("created_at"):
+            span = (parse_time(a["expected_end"]) - parse_time(a["created_at"])).total_seconds() / 60
+            if span > 0:
+                changes["minutes"] = round(span, 2)
+        runs = sorted((o for o in obs.get(a["id"], []) if o["execution_state"] == "running"
+                       and o["effect"] in ("applied", "correction")), key=lambda o: o["received_at"])
+        if runs and not a.get("started_at"):
+            changes["started_at"] = runs[0]["observed_at"]
+        if a["execution_state"] == "ended" and a.get("handled_at") and a.get("closed_at") \
+                and not a.get("disposed_of"):
+            after = a["handled_at"] > a["closed_at"] or (
+                a["handled_at"] == a["closed_at"] and handled_seq.get(a["id"], 0) > ended_seq.get(a["id"], 0))
+            if after:
+                changes.update(disposed_at=a["handled_at"], disposed_of=a.get("last_record_id"))
+                disposed.append(a["id"])
+        res = a.get("resource")
+        if isinstance(res, dict) and not res.get("layout"):
+            layout = "snapshot" if res.get("snapshot") else "checkout"
+            changes["resource"] = {**res, "layout": layout,
+                                   **({"source": res["snapshot"]} if res.get("snapshot") else {})}
+            laid += 1
+        if changes:
+            tx.update(a["id"], changes)
+            filled += 1
+    out = [f"{filled} attempt(s) filled in ({laid} with their staging layout)"]
+    if disposed:
+        out.append(f"handled after their end, so disposed of: {', '.join(disposed)}")
+    return out
+
+
 MIGRATIONS: list[Migration] = [
     Migration(6, "the plugin guides and records: limits removed, review rounds of two reviews, approval choices",
               _v6),
     Migration(7, "acceptance only merges; flags say what they are about; findings closed in later rounds", _v7),
+    Migration(8, "attempts keep their expected duration, start and disposal; staged code says its layout", _v8),
 ]
 
 

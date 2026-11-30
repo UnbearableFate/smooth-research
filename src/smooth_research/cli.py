@@ -696,7 +696,7 @@ def cmd_run(args):
     if a == "reject-result":
         return runs.reject_result(store, actor, args.id, args.reason)
     if a == "handled":
-        return runs.handled(store, actor, L(args.attempts), args.note)
+        return runs.handled(store, actor, L(args.attempts), args.note, args.minutes)
     if a == "usage":
         use = {"accounting_ref": args.accounting_ref, "quantity": args.quantity, "unit": args.unit,
                "resource_type": args.resource_type, "hardware": args.hardware, "basis": args.basis,
@@ -1132,6 +1132,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = ss.add_parser("handled")
     s.add_argument("attempts", help="comma-separated attempt ids (ATT-x,ATT-y)")
     s.add_argument("--note", required=True)
+    s.add_argument("--minutes", type=float, help="for one not ended: expect its end this many minutes from now "
+                                                 "(default: its expected duration)")
     s = ss.add_parser("usage")
     s.add_argument("--accounting-ref", required=True)
     s.add_argument("--quantity", type=float, required=True)

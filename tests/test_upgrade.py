@@ -135,3 +135,38 @@ def test_a_write_after_a_newer_plugin_upgraded_meanwhile_is_refused(tmp_path, rl
         with old.write() as tx:
             tx.set_meta(updated_at="x")
     assert err.value.code == "UNSUPPORTED" and "meanwhile" in err.value.message
+
+
+def test_schema_7_attempts_get_their_duration_start_and_disposal_from_what_the_records_say(tmp_path, monkeypatch):
+    """Design 2026-11-30 bugfix 010-012, section 0: only what the records support is filled in."""
+    import shutil
+    src = tmp_path / "schema-7"
+    shutil.copytree(FROZEN / "schema-7", src)
+    data = json.loads((src / "snapshot.json").read_text())
+    nodes = data["nodes"]
+    stamp = {"created_at": "2026-11-30T04:50:00+00:00", "updated_at": "2026-11-30T04:50:00+00:00"}
+    nodes["Observation"].append({**stamp, "id": "OBS-run1", "attempt_id": "ATT-0001-1", "source": "local-shell",
+                                 "observed_at": "2026-11-30T04:50:00+00:00", "received_at": "2026-11-30T04:50:00+00:00",
+                                 "execution_state": "running", "outcome": "unknown", "content_digest": "x",
+                                 "effect": "applied"})
+    atts = {a["id"]: a for a in nodes["Attempt"]}
+    atts["ATT-0001-1"]["handled_at"] = "2026-11-30T04:55:24+00:00"  # the same second as its end, and later
+    nodes["Event"].append({**stamp, "id": "EVT-000099", "seq": 99, "type": "run.handled", "entity_id": "ATT-0001-1",
+                           "actor": "researcher-T-0002", "summary": "ATT-0001-1: imported"})
+    atts["ATT-0002-1"]["handled_at"] = "2026-11-30T04:55:00+00:00"  # before its end
+    nodes["Attempt"].append({"id": "ATT-0002-2", "run_id": atts["ATT-0002-1"]["run_id"], "index": 2,
+                             "execution_state": "queued", "outcome": "unknown", "result_status": "absent",
+                             "issues": [], "expected_end": "2026-11-30T05:25:24+00:00",
+                             "resource": {"name": "hpc", "snapshot": "/ws/snapshots/abc"},
+                             "submitted_by": "researcher-T-0002", "created_at": "2026-11-30T04:55:24+00:00",
+                             "updated_at": "2026-11-30T04:55:24+00:00"})
+    (src / "snapshot.json").write_text(json.dumps(data))
+    out = snapshot.restore(str(src), str(tmp_path / "project"))
+    assert out["problems"] == [], out["problems"]
+    with Store(find_project(str(tmp_path / "project")), "test").read() as tx:
+        one, two, three = (tx.require(a, "Attempt") for a in ("ATT-0001-1", "ATT-0002-1", "ATT-0002-2"))
+    assert one["started_at"] == "2026-11-30T04:50:00+00:00" and one["disposed_of"] == one["last_record_id"]
+    assert one["minutes"] == 1 and three["minutes"] == 30
+    assert not two.get("disposed_of")
+    assert three.get("started_at") is None and three["resource"]["layout"] == "snapshot"
+    assert three["resource"]["source"] == "/ws/snapshots/abc"
