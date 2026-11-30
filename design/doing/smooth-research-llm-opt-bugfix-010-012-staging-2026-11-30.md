@@ -1,6 +1,6 @@
 # Smooth Research：llm-opt 问题记录 010–012、远程代码暂存（snapshot → detached worktree）、观察者职责与插件问题记录的修改设计
 
-2026-11-30 · 第三稿（按两轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`；第 10 节逐条列出处理），未实现
+2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），实现中
 
 来源：
 
@@ -24,11 +24,11 @@
 
 **记录格式：升 schema 8。** attempt 的 `resource` 加 `layout`、测试记录加 `source_check`，这些都改变旧 CLI 对记录的理解，即使字段名不变。旧 CLI 读到 schema 8 会只读不写（已有的写者门槛），所以必须升版本。新增与改变：
 
-- `Attempt.minutes`（预计时长，分钟，可空）、`Attempt.started_at`（第一次被采纳的 running 观察的时间，可空）、`Attempt.disposed_at`（已结束 attempt 的处置时间，可空）。
+- `Attempt.minutes`（预计时长，分钟，可空）、`Attempt.started_at`（第一次被采纳的 running 观察的时间，可空）、`Attempt.disposed_at` 与 `Attempt.disposed_of`（已结束 attempt 的处置时间，以及被处置的那条结束观察的 record id）。
 - `Attempt.resource` 的 JSON 值加 `layout`（`snapshot` | `worktree` | `task-worktree` | `checkout`）与 `source`（代码所在路径）。
 - `Task.tests[]` 的条目加 `source_check`（`ok` | `mismatch: ...` | `unverified`，旧条目没有即“未校验”）。
-- 迁移 7 → 8（`upgrade.MIGRATIONS`，在已有的写锁下先备份再迁移）：`minutes` 由 `expected_end − created_at` 回填（取整到秒，没有 `expected_end` 的为空）；`started_at`：状态为 prepared/queued 的为空（以后第一次 running 时起算），其余填 `last_trusted_at` 或 `created_at`（表示已开始，不再平移）；`disposed_at`：已结束且 `handled_at` 严格晚于 `closed_at`（不同秒）的填 `handled_at`，同一秒的按事件顺序（`run.handled` 事件在记结束的事件之后才算），无法判断的留空（事项会再出现一次，无害）；`resource` 缺 `layout` 的填 `snapshot`（有 `snapshot` 键）或 `checkout`（本机资源）；测试条目不回填 `source_check`。
-- 冻结：已有的 schema 5/6/7 样例保留；schema 8 样例在下一次升格式时冻结（原则 4 的做法）。新增迁移测试：升级前有一个 queued 的重试 attempt、一个结束前被 handled 的 attempt、一个旧的结果与 `snapshots/<sha>` 路径；升级后旧 CLI 只能读不能写。
+- 迁移 7 → 8（`upgrade.MIGRATIONS`，在已有的写锁下先备份再迁移）：`minutes` 由 `expected_end − created_at` 回填（没有 `expected_end` 的为空）；`started_at` 取该 attempt 的观察记录里第一条被采纳（effect 为 applied 或 correction）的 running 观察的 `observed_at`，找不到为空（是否平移不看 `started_at`，见 3.2 第 2 条，所以找不到不会造成错误平移）；已结束且 `handled_at` 严格晚于 `closed_at`（不同秒）的，或同一秒而 `run.handled` 事件在记结束的事件之后的，填 `disposed_at = handled_at`、`disposed_of = last_record_id`，无法判断的留空（事项会再出现一次，无害）；`resource` 缺 `layout` 的填 `snapshot`（有 `snapshot` 键）或 `checkout`（本机资源）；测试条目不回填 `source_check`。
+- 冻结：已有的 schema 5/6/7 样例保留，并随本次发布冻结 schema 8 样例（`tests/test_upgrade.py` 要求最新格式有样例）。新增迁移测试：升级前有一个 queued 的重试 attempt、一个结束前被 handled 的 attempt、一个旧的结果与 `snapshots/<sha>` 路径；升级后旧 CLI 只能读不能写。
 - 不进数据库的：观察者的用量上限与主机健康观察写在独立的 `research/state/observer-limits.json` 与 `research/state/health.json`，各带自己的时间戳；闸门锁是新的锁文件。
 - `docs/configuration.md` 第 374 行“现在的格式是 6”改为 8，并写上 7 → 8 的迁移。
 
@@ -56,14 +56,14 @@
 - 一个总截止时间：闸门与数据锁合用 `LOCK_TIMEOUT_S`；超时报错照旧说明谁持有、什么也没写。异常或中断时 `finally` 关闭描述符即释放。
 - 效果与界限：写者拿到闸门后，新读者排在它后面，它只等已经持有数据锁的读者读完。写者之间仍按 flock 竞争，不保证顺序，不承诺上界。
 - 兼容：`--read-only` 不建闸门文件，只在存在时以只读方式打开并拿 `LOCK_SH`。仍在运行旧代码的进程（`rl upgrade --use-this` 只改变之后的调用，已在运行的观察者等进程要到下一次启动才换代码）不用闸门，与新进程之间回到旧行为，不会死锁。
-- 读锁内不做合并检查的 git 探测：`merge_state` 需要的 git 事实（`contains`、主线 tip）改为在锁外取得：调用方先在一次读里取出要探测的（任务, 提交）对，释放锁后调用 git，再在第二次读里算待办，git 事实按（提交, 主线 tip）为键传入；第二次读里键对不上的按 unknown 处理（这一次不出 merge 事项，下一次补上）。这样做的入口：`rl status`、`rl pack`、`rl inbox`、观察者每拍、钩子、研究页、交接（`cli.handoff`）。`flags.settled` 与 pack 的 worktree 路径解析不在本次范围：实现时先测 llm-opt 规模下各入口的持锁时间，若它们是主要耗时再一并移出。测试断言的是“合并检查的 git 探测不在锁内”，不是“锁内没有任何 git”。
+- 读锁内不做合并检查的 git 探测。`merge_state`/`test_state` 用到的 git 事实只有两类是可变的或耗时的：主线 tip（可变）与 `contains(a, b)`、`tree_of(c)`（对给定的提交 id 不变）。做法是一个“git 事实表”：主线 tip 在进锁之前取一次；锁内 `gitops.contains`/`tree_of` 先查表（键是它们的提交 id 操作数），查不到就记下所需的操作数并返回 None（unknown）；出锁后把记下的操作数全部算出、写进表，再读一次。不变的事实缓存在进程内，最多三遍。入口：`rl status`（含 `flags.settled` 的合并分支，它调用的也是 `merge_state`）、`rl pack`、`rl inbox`、观察者每拍、钩子、研究页、交接。pack 的 worktree 路径解析等其他 git 调用先测持锁时间再定。测试断言“合并检查与合并标记的 git 探测不在锁内”，并覆盖历史主线 tip 上的测试与同一 tree 的测试。
 
 ### 2.3 外部动作至多一次，记账写入不丢，按阶段报告
 
 - 外部动作（`start_agent` 开 pane、`herdr.submit` 键入）每次调用最多做一次，不重试整条 `wake`。
 - 外部动作**之前**的写入失败：什么也没发生，返回 `could not notify X ...; remedy: rl session open X`。
 - 外部动作**之后**的写入（`session.trusted` 事件、pane 绑定、`last_prompt_at`、told 与 notice 事件）：在一个通知预算内重试同一笔写入（共 90 秒，含第一次；重试时锁的等待缩短到预算剩余）；写入内容在第一次就定好，重试幂等；事件只在成功的那一次追加。`start_agent` 里 `session.trusted` 的写入失败不再让整次打开当作“could not open”。
-- pane 绑定写不上时，照样键入第一条提示（pane id 已知）；之后 `sessions.live` 的 `rebind` 按名字找回。
+- pane 绑定写不上时，键入第一条提示之前先确认这个 pane 上仍是本项目这个会话名的 agent（与 `launch.bound` 相同的身份判断，herdr 会重用 pane id），并照旧检查对话框；身份对不上就不键入，报告实际情况。之后 `sessions.live` 的 `rebind` 按名字找回。
 - 预算用完时，按实际到达的阶段如实报告，命令本身照常成功（记录已提交，退出码 0）：
   - `X: its pane was started (<pane>) but the record of it could not be written; its first prompt was typed|not typed`；
   - `X: typed, not confirmed (<why>), and the record of it could not be written`；
@@ -80,7 +80,7 @@
 4. 它不是被手动关闭的：最近一个会话的结束事件是 `rl session close`（`closed by hand`）时不打开，直到某条命令、`rl resume` 或 `rl session open` 再打开它。直接在 herdr 里关掉的 pane 记为 `its agent is gone`，与崩溃无法区分，按未关闭处理（第 8 节第 1 项）；要让观察者别再打开，用 `rl session close`（写进 SKILL.md 与 team.md）。从未有过会话的收件人（命令在开 pane 之前就失败）不受此条影响；
 5. 收件人不是 user、协调者和建树者。
 
-条件 1、2、4 在 `open_session` 的写事务里再判断一次（与它已有的“已有打开记录则不开”的检查同一个事务）；传入的事项在该事务里重读。事件沿用 `session.opened`，摘要加 `by the observer (undelivered <item>)`。
+条件 2 的 `live`（会读锁、问 herdr、可能写）在事务之外做。`open_session` 的写事务里（与它已有的“已有打开记录则不开”的检查同一个事务）只用该事务比较：没有打开记录、最近一个会话记录仍是事务外看到的那一个、最近的结束不是手动关闭、仍有未送达的工作事项（按 key 重算）；任一不符就不开，下一拍重新从事务外开始。事件沿用 `session.opened`，摘要加 `by the observer (undelivered <item>)`。
 
 不设每拍打开数的上限（原则 1）。打开失败的收件人记一行，观察者在内存里记下失败时间，10 分钟内不再试它，其他收件人照常处理。
 
@@ -111,14 +111,14 @@
 ### 3.2 修法
 
 1. **稳定的时长。** 登记时 `Attempt.minutes = --minutes`（每个 attempt 自己的），`expected_end = created_at + minutes`（与现在相同）。之后所有截止时间都由 `minutes` 与一个起点算出，不由当前 `expected_end` 反推。
-2. **从开始运行起算。** `started_at` 为空、且一条 running 观察被**采纳**时（`_project` 返回 `applied`，或一条更正把状态定为 running/ended），`started_at = 该观察的 observed_at`，`expected_end = started_at + minutes`；事件 `run.expected <ATT>: <旧> -> <新>`。陈旧、重复、冲突的观察不设 `started_at`；之前某条 running 观察被判为陈旧，不妨碍之后第一条被采纳的 running 起算。`minutes` 为空时没有截止时间，不判超时。
+2. **从开始运行起算。** 一条 running 观察被**采纳**（`_project` 返回 `applied`，或一条更正把状态定为 running），且该 attempt 的观察记录里此前没有被采纳的 running 观察时：`started_at = 该观察的 observed_at`，`expected_end = started_at + minutes`；事件 `run.expected <ATT>: <旧> -> <新>`。是否平移看观察历史，不看 `started_at`，所以迁移时找不到起点的旧 attempt 不会被错误平移。陈旧、重复、冲突、unknown 的观察与更正为 ended 都不设起点；之前某条 running 观察被判为陈旧，不妨碍之后第一条被采纳的 running 起算。`minutes` 为空时没有截止时间，不判超时。
 3. **只有 running 和 unknown 判超时。** `queued` 不判；`prepared` 不判，pack 与 `rl run show --active` 里标为“registered HH:MM, submission not recorded”。不加 24 小时排队提醒。
 4. **`handled` 按状态区分。**
-   - 已结束的 attempt：设 `disposed_at = now`（并照旧设 `handled_at`）。`job-ended` 与 `cleanup_waits`、第 4.5 节的清理都用同一个判断 `disposed(att) = disposed_at 非空 或 结果已导入 或 被 task test --record 记过`。结束之前的 handled 不再藏掉结束后的事项。
+   - 已结束的 attempt：设 `disposed_at = now`、`disposed_of = last_record_id`（并照旧设 `handled_at`）。`job-ended` 与 `cleanup_waits`、第 4.5 节的清理都用同一个判断 `disposed(att) = (disposed_of == last_record_id) 或 结果已导入 或 被 task test --record 记过`。确认性的观察不改 `last_record_id`；一条更正撤回了那次结束（改回 running、再结束）时 `last_record_id` 变了，处置随之失效，新的结束重新成为事项。结束之前的 handled 不再藏掉结束后的事项。
    - 未结束的 attempt：“查过了，还在跑”：`expected_end = now + (--minutes 或 minutes)`，不改 `minutes`，不设 `handled_at`/`disposed_at`；事件 `run.handled ... still running, expected end moved to HH:MM`。
 5. **超时事项的身份带截止时间。** `job-overdue` 的 `Item.extra["rev"] = expected_end`：顺延或起算后再次过期是新事项（钩子交一次），同一截止时间内无论查多少次都是同一个事项。
 6. **结束一定记下。**
-   - `compute._run_steps` 与 `_local_steps` 打印的运行步骤、以及 workflow.md 给 agent 自写包装的说明，统一为：作业结束时先在执行处写完整的观察 `<run_dir>/end.observation.json`（`record_id = end-<ATT>`、`source`、`observed_at` = 实际结束时间、`execution_state: ended`、`outcome`），再尝试送达：能运行 rl 的地方执行 `rl run record --observation @<file>`，失败重试 3 次（10、30、90 秒）；执行处没有 rl（远程）时，文件随取回步骤带回，由 agent 在本机送达。同一个文件、同一内容，重放只在暂时性失败时进行。
+   - `compute._run_steps` 与 `_local_steps` 打印的运行步骤、以及 workflow.md 给 agent 自写包装的说明，统一为：作业结束时先在执行处写完整的观察 `<run_dir>/end.observation.json`（`attempt_id`、`record_id = end-<ATT>`、`source`、`observed_at` = 实际结束时间、`execution_state: ended`、`outcome`），再尝试送达：能运行 rl 的地方执行 `rl run record --observation @<file>`，失败重试 3 次（10、30、90 秒）；执行处没有 rl（远程）时，文件随取回步骤带回，由 agent 在本机送达。同一个文件、同一内容，重放只在暂时性失败时进行。
    - `rl run record`：`--source` 不再有缺省值；命令行与文件都没给时才用 `local-shell`；命令行显式给出的照旧覆盖文件。
 7. **帮助文字。** `attempts` 的帮助写成 `comma-separated attempt ids (ATT-x,ATT-y)`。
 
@@ -170,9 +170,13 @@ check() {                                # 任何一步失败都让 check 失败
   [ -z "$st" ] || return 1
   ss=$(git -C "$src" submodule status --recursive) || return 1
   if printf '%s\n' "$ss" | grep -q '^[-+U]'; then return 1; fi          # 子模块都已初始化、在登记的版本
-  w=$(find "$src" -perm -u=w -print -quit) || return 1; [ -z "$w" ]     # 全部只读
+  w=$(find "$src" ! -type l -perm /222 -print -quit) || return 1; [ -z "$w" ]   # 文件与目录对谁都不可写（符号链接不算）
 }
-if [ -e "$mark" ]; then                  # 本脚本或删除脚本中断留下的：这是 rl 的暂存，可以清掉重来
+if [ -e "$mark" ]; then                  # 本脚本或删除脚本中断留下的：这是 rl 的暂存
+  if [ -d "$users" ]; then
+    u=$(ls -A "$users") || { echo "cannot list $users: kept" >&2; exit 1; }
+    [ -z "$u" ] || { echo "$src is marked in transition but used by $u: kept for inspection" >&2; exit 1; }
+  fi
   [ -e "$src" ] && { chmod -R u+w "$src"; rm -rf "$src"; }
   git -C "$repo" worktree prune; rm -f "$ready" "$mark"
 fi
@@ -191,7 +195,7 @@ mkdir -p "$users"; : > "$users/$att"     # 这个 attempt 占用它；作业结�
 echo "staged: $src"
 ```
 
-- 标记都在 worktree 外面，不影响 `status`。没有标记的已有目录一律保留待查，不删除。
+- 标记都在 worktree 外面，不影响 `status`。没有标记的已有目录一律保留待查，不删除。符号链接作为 git 条目检出，`chmod -R` 不跟随它们，权限检查也跳过它们。
 - 子模块的 URL 要在主机上可读；读不到时脚本失败，不回退到不含子模块的暂存。
 - 作业包装在启动程序前再执行一次 `check`，不通过就以非零退出、不运行程序（agent 自己的作业失败，rl 不拒绝任何东西）。只读 + 暂存时与启动时的校验，就是实验运行的代码保证；不再为实验结果做首尾校验与归属（没有观察到运行中被改的损失，原则 5）。
 - 共享文件系统上，这些暂存会出现在项目仓库的 `git worktree list` 里；第 5.3 节只看任务 worktree。
@@ -200,7 +204,7 @@ echo "staged: $src"
 
 - 用户决定：被测提交是任务工作树的 HEAD 时，测试作业直接在任务工作树里跑。
 - 作业包装在开始与结束（`trap ... EXIT`，含提前退出）各执行一次：`git rev-parse HEAD` 等于被测提交、`git status --porcelain --ignore-submodules=none` 为空，每一步检查 git 的退出状态；结果写 `<run_dir>/source_check.start` 与 `.end`（`ok` 或 `mismatch: <原因>`）。`run_dir` 在共享文件系统上，本机可读。
-- `rl task test --record pass|fail --attempt ATT`：从该 attempt 记下的 `run_dir` 读这两个文件，写进测试条目的 `source_check`：两个都 `ok` 为 `ok`；任一 `mismatch` 为 `mismatch: ...`；缺失或无法读为 `unverified`。`mismatch` 的条目照常记下（测试确实跑了），但 `tasks._matching`（`test_state` 与 `merge_state` 共用的唯一选择入口）跳过它，不计入任何提交；`unverified` 计入并留标记 `source-unverified`。同一 attempt 已记过时照旧返回已有记录。
+- `rl task test --record pass|fail --attempt ATT`：从该 attempt 记下的 `run_dir` 读这两个文件，写进测试条目的 `source_check`：两个都 `ok` 为 `ok`；任一 `mismatch` 为 `mismatch: ...`；缺失或无法读为 `unverified`。`mismatch` 的条目照常记下（测试确实跑了），但 `tasks._matching`（`test_state` 与 `merge_state` 共用的唯一选择入口）跳过它，不计入任何提交；`unverified` 计入并留标记 `source-unverified`，输出提示校验文件出现后再执行一次同一命令。同一 attempt 再次 `--record` 时：结果不同照旧拒绝；结果相同而存下的是 `unverified`、现在读到了校验文件，就把这条的 `source_check` 补上（`unverified` 是“还不知道”，补上不是改写事实），记事件 `task.test-source <ATT>: <结果>`，之后的判定随之改变；其余照旧返回已有记录。评审者的 pack（`pack.py:388`）列测试时标出 `source mismatch`/`unverified`。
 - 局限写进 workflow.md：首尾校验只抽查两个时刻，中途改了又改回测不到；需要隔离的测试，或被测提交不是 HEAD 的，按第 4.3 节暂存（`layout: worktree`，`rl task test` 打印的步骤按此选择）。
 
 ### 4.5 占用与删除
@@ -208,13 +212,17 @@ echo "staged: $src"
 - 占用：每个用暂存的 attempt 在暂存时写 `<src>.users/<ATT>`；没有 attempt 的 `steps --commit` 写 `manual-<时间>-<pid>`，并打印它的释放命令。作业包装的 `trap` 在作业结束时删掉自己的占用文件；只有使用者自己释放占用。
 - 删除脚本（在执行时、锁下判断；任何检查失败都保留）：
   ```sh
-  exec 9>"$ws/src/.stage.lock"; flock 9
-  [ -e "$ready" ] || { echo "$src is not a ready stage: nothing removed"; exit 0; }
-  u=$(ls -A "$users") || { echo "cannot list $users: $src kept" >&2; exit 1; }
-  [ -z "$u" ] || { echo "$src kept: used by $u"; exit 0; }
-  mv "$ready" "$mark"                    # 中断时留下 mark，下次暂存或删除把它清掉
-  chmod -R u+w "$src"; rm -rf "$src"; git -C "$repo" worktree prune
-  rmdir "$users"; rm -f "$mark"; echo "removed $src"
+  set -eu
+  exec 9>"$ws/src/.stage.lock"; flock 9  # set -e：拿不到锁就退出，什么也不删
+  if [ -e "$ready" ]; then mv "$ready" "$mark"   # 进入过渡状态；中断时留下 mark，下次暂存或删除接着做
+  elif [ ! -e "$mark" ]; then echo "$src is not a stage rl made: nothing removed"; exit 0; fi
+  if [ -d "$users" ]; then
+    u=$(ls -A "$users") || { mv "$mark" "$ready"; echo "cannot list $users: $src kept" >&2; exit 1; }
+    [ -z "$u" ] || { mv "$mark" "$ready"; echo "$src kept: used by $u"; exit 0; }
+  fi
+  [ -e "$src" ] && { chmod -R u+w "$src"; rm -rf "$src"; }
+  git -C "$repo" worktree prune
+  rm -rf "$users"; rm -f "$mark"; echo "removed $src"
   ```
   直接 `rm -rf` 加 `prune`，因为带已初始化子模块的 worktree 会被 `git worktree remove` 拒绝（llm-opt 11-30 实测）。打印出来的旧脚本过后执行也安全：判断在执行时做，新使用者已写了占用。
 - 何时打印：`rl run import-result`、对已结束 attempt 的 `rl run handled`、`rl task test --record --attempt` 之后，若记录里该位置已没有未处置（第 3.2 节第 4 条的 `disposed`，且 `execution_state` 为 ended）的 attempt。
@@ -232,7 +240,7 @@ echo "staged: $src"
 
 ## 5. 观察者新增的三项职责
 
-三项都遵守原则 3：观察者停了，研究照样推进，只是少了这些报告；②③ 只报告。观察结果写在独立文件里，各带自己的时间戳，不碰心跳：`watch once` 也可以写，但不因此显示为“观察者在运行”；`rl status` 与研究页按各自的时间戳判断新旧，过期（超过 3 拍）显示 unknown。
+三项都遵守原则 3：观察者停了，研究照样推进，只是少了这些报告；②③ 只报告。观察结果写在独立文件里，各带自己的时间戳，不碰心跳：`watch once` 也可以写，但不因此显示为“观察者在运行”；`rl status` 与研究页按各自的时间戳判断新旧：用量上限的观察超过 3 拍、健康样本超过 `health_minutes` 加 2 拍即显示 unknown。
 
 ### 5.1 用量上限停住的会话
 
@@ -253,7 +261,7 @@ echo "staged: $src"
 
 - herdr 看到它重新 `working`：结束，不键入（已有人唤醒它）。
 - pane 底部出现恢复文字，或再读时上限文字已不在：结束；若此时它 `idle`/`done`、有仍未处理的工作事项（含已 told、已 reminded 的），且没有对话框、不在用户对话的安静期内（`look` 已有的检查），键入一条提醒，每个 episode 一次。
-- 预计恢复时间已过但 pane 仍显示上限文字且无恢复文字：重新评估该宿主所有窗口（某个窗口已恢复而另一个仍为 0 时不算恢复）；读数显示全部恢复时视同结束并提醒一次，否则继续等。不周期性地键入去试探。
+- 预计恢复时间已过但 pane 仍显示上限文字且无恢复文字：只有一份比 `seen_since` 更新的实际读数（不是按 `resets_at` 推算的剩余）显示该宿主所有曾为 0 的窗口都已有余量时，视同结束并提醒一次，否则继续等。不周期性地键入去试探。
 
 这条提醒走 `type_items` 的一个不计数的变体：未确认时写 `notice ... reminder after usage limit: not confirmed`，不写计数用的 `typed, not taken up` 事件，不影响 `TYPE_TRIES`（计数来自不可变的事件，不清零）。不往 working 或 blocked 的 pane 键入，不发与待办无关的 “continue”。
 
@@ -298,19 +306,19 @@ echo "staged: $src"
 
 ### 6.2 规则（`cards.COMMON`，六个角色都带）
 
-- 运行中遇到看来是插件引起的错误（`rl` 的报错或 traceback、明显不对的拒绝或输出、钩子、观察者、通知与会话、合并与验收流程），在 pack 头部给出的目录里新建一个文件 `NNN-<short-english-slug>.md`，NNN 取已有最大编号 + 1。先 `mkdir -p` 目录，再用不覆盖的方式创建（`set -C; cat > file`）；文件已存在就换下一个编号。两个角色碰巧用了同一个编号也没关系，两份都保留；一份记录以完整文件名区分。
+- 运行中遇到看来是插件引起的错误（`rl` 的报错或 traceback、明显不对的拒绝或输出、钩子、观察者、通知与会话、合并与验收流程），在 pack 头部给出的目录（卡里不写死目录名）里新建一个文件 `NNN-<short-english-slug>.md`，NNN 取已有最大编号 + 1。先 `mkdir -p` 该目录，再用不覆盖的方式创建（`set -C; cat > file`）；文件已存在就换下一个编号。两个角色碰巧用了同一个编号也没关系，两份都保留；一份记录以完整文件名区分。
 - 内容：标题行 `# NNN <标题>`；发现者与时间；现象（报错的类型和关键信息，去掉凭据、令牌、带密钥的 URL 和无关的私人内容）；触发条件；相关记录 ID（不知道写 unknown）；插件构建与出错的组件（CLI、钩子、观察者；pack 头部给出 CLI 的构建，观察者的构建见 `rl status`）；影响；绕过办法；建议（可选）。
 - 不维护索引文件；目录本身就是索引。
-- 写在主 checkout，不写在任务 worktree 里，不随任务分支提交。协调者提交其他文件时可以一并提交：`git add docs/bug-reports && git commit -m ... -- docs/bug-reports`；没人等这次提交。
+- 写在主 checkout，不写在任务 worktree 里，不随任务分支提交。协调者提交其他文件时可以一并提交：`git add <该目录> && git commit -m ... -- <该目录>`；没人等这次提交。
 - 写不了文件时（例如 Claude 评审者没有 Edit/Write 工具，或目录不可写），把同样的内容简要写进自己已有的输出（评审结论的 note、`rl reply`、阻塞说明），照常继续，不为此请求权限或等待。
 - 不修改插件；记完照常工作，不等插件修好。研究代码自己的错误、插件按原则 2 正确拒绝的操作不算；拿不准就记。
 
 ### 6.3 让规则在需要时可用
 
-1. **目录。** `cards.bug_reports_dir(root)`：项目里已有 `docs/bug-report/`（单数）而没有 `docs/bug-reports/` 时用前者（llm-opt 正是如此，它的约束文件、角色卡与 pack 因此指向同一个目录），否则用 `docs/bug-reports/`。不加配置项。
+1. **目录。** `cards.bug_reports_dir(root)`：项目里已有 `docs/bug-report/`（单数）而没有 `docs/bug-reports/` 时用前者（llm-opt 正是如此，它的约束文件与 pack 因此指向同一个目录），否则用 `docs/bug-reports/`。查找是尽力而为：文件系统出错时用 `docs/bug-reports/`，不让 pack 或错误提示因此失败。不加配置项。
 2. **pack 头部。** `Plugin problems: <root>/<dir>/ (plugin build <build>; the rule is in your card).`，`<root>` 是主 checkout（`store.project.root`，在任务 worktree 里也是），`<build>` 是执行这条命令的 CLI 的构建（`upgrade.build()`）。不加 `rl --version`。
-3. **CLI 的未处理异常。** `cli.main` 的外层接住 `RLError` 以外的 `Exception`（覆盖命令、通知与输出）：traceback 打到 stderr，再加一行 `unexpected error in smooth-research (build <build>); if the command wrote records before it, check them (rl show / rl status) before running it again; if this looks like a plugin problem, record it in <root>/<dir>/ (your role card says how)`。只用已经知道的项目根（`args.store` 已建好时），不为此重新打开存储或查找项目；不知道时写 “the project's docs/bug-reports/”。退出码保持 1；参数错误（`SystemExit`，退出码 2）与 `RLError` 不变。提示是“看起来像”，不断言。
-4. **钩子。** `rl hook` 的任何未处理异常（SessionStart、读 stdin、分派之前）在 `cli.main` 的同一外层被接住：输出一个合法的 `{"systemMessage": ...}`、退出码 0，不 block；找项目根失败也不影响这个输出。Stop 与 UserPromptSubmit 在 `hooks.py` 里自己接住的异常：`RLError`（存储忙、不在项目里等）照旧静默返回空对象；其他异常返回带提示的 `systemMessage`（项目根取自事件的 `cwd`，查找失败就省去），不 block。
+3. **CLI 的未处理异常。** `cli.main` 的外层接住 `RLError` 以外的 `Exception`（覆盖命令、通知与输出）：traceback 打到 stderr，再加一行 `unexpected error in smooth-research (build <build>); if the command wrote records before it, check them (rl show / rl status) before running it again; if this looks like a plugin problem, record it in <root>/<dir>/ (your role card says how)`。只用已经知道的项目根（`args.store` 已建好时），不为此重新打开存储或查找项目；不知道时写 “in the directory your pack head names, or in your next note”。构造提示本身出错时退回这句固定文字，原 traceback 照旧在前。退出码保持 1；参数错误（`SystemExit`，退出码 2）与 `RLError` 不变。提示是“看起来像”，不断言。
+4. **钩子。** `rl hook` 的任何未处理异常（SessionStart、读 stdin、分派之前）在 `cli.main` 的同一外层被接住：输出一个合法的 `{"systemMessage": ...}`、退出码 0，不 block；找项目根失败也不影响这个输出。Stop 与 UserPromptSubmit 在 `hooks.py` 里自己接住的异常：`RLError`（存储忙、不在项目里等）照旧静默返回空对象；其他异常返回带提示的 `systemMessage`（项目根取自事件的 `cwd`，查找失败就省去），不 block。SessionStart 里记宿主会话 id 的步骤（`_note_host_session`）：`RLError` 照旧静默；其他异常不再吞掉，在照常的问候之后附一句提示。
 
 ### 6.4 不做的
 
@@ -323,13 +331,13 @@ echo "staged: $src"
 - 通知（2.3）：分别在外部动作之前、`session.trusted` 写入、pane 绑定、确认键入之后、未确认键入之后注入耗尽预算的 `LOCKED`：之前失败返回 `could not notify` 且没有 pane；其余各阶段不重复开 pane、不重复键入，输出说出实际到达的阶段，命令退出码 0；之后再 `wake` 时 `rebind` 找回同名 agent。
 - 观察者打开（2.4、2.5）：未送达工作事项、无会话的评审者两拍后被打开；只有报告事项的收件人不被打开，`rl resume` 与命令的 `wake` 也不为它打开或键入，Stop 钩子不因它 block；pane 已不在但记录仍打开的收件人先被 `live` 结束再打开；`rl session close` 之后不打开，命令再打开、再被 herdr 直接关掉后可以打开；在打开的写事务里发现刚被手动关闭时不打开；协调者、建树者、user 不被打开；一个总失败的收件人不妨碍同拍另一个，10 分钟内不再试。
 - 012（3.2）：登记 3 个 attempt（时长不同），只把第一个记 running：截止 = 开始 + 它自己的时长；之后 handled 顺延两次，截止 = now + 原时长（不累加）；prepared 与 queued 不出超时；先有一条陈旧的 running 观察、后有一条被采纳的，以后者起算；更正为 running 时起算；超时 → handled（未结束）→ 新截止再过期是钩子交付的新事项；running 时 handled → 结束且无结果 → `job-ended` 出现，`cleanup_waits` 也列出它；结束后 handled → 两处都消失；`--observation @file` 的来源不被缺省值覆盖，同一文件重放只记一次。
-- 迁移（第 0 节）：schema 7 样例加一个 queued 的重试、一个结束前被 handled 的、一个结束后同一秒被 handled 的、一个旧结果与 `snapshots/<sha>` 路径；升级后 `minutes`、`started_at`、`disposed_at`、`layout` 如设计回填；queued 的第一次 running 起算；旧 CLI（schema 7）对升级后的项目只读不写；5/6/7 样例照旧通过。
-- 暂存（4.3、4.5）：bare 仓库（含嵌套子模块）与全新 workspace：执行两次（第二次只校验）；`worktree add` 之后中断（有 mark）再执行能恢复；无标记的已有目录（含无关文件、或同一提交的非 detached 克隆）保留并报错；就绪暂存里有可写文件或改动时报错且不删；git 出错（损坏的索引）时 `check` 失败；有占用时删除脚本保留；占用目录不可列出时保留；无占用时删除并 `prune`，中断的删除（留下 mark）下一次被清掉；打印出来的旧删除脚本在新占用之后执行不删除；作业包装在 `check` 不过时不运行程序；`--cleanup` 只读、在 `--read-only` 下可用；旧 attempt 用记下的 `snapshots/<sha>`，配置改了 workspace 也不变；`connect: local` 的资源在 `compute sync`、show、pack、steps 中都不推送（打桩断言不调用 GitHub 创建与 push）。
-- 测试作业（4.4）：`source_check.*` 为 mismatch 时测试条目记下但不计入 `test_state` 与 `merge_state`；缺失时计入并留 `source-unverified`；被测提交不是 HEAD 时 `rl task test` 打印的是暂存步骤。
+- 迁移（第 0 节）：schema 7 样例加一个 queued 的重试、一个 running 后又结束的（`started_at` 取 running 那次，不是结束）、一个 queued 后有 unknown 观察的（不设起点，之后真正的 running 起算）、一个结束前被 handled 的、一个结束后同一秒被 handled 的、一个旧结果与 `snapshots/<sha>` 路径；升级后各字段如设计回填；旧 CLI（schema 7）对升级后的项目只读不写；5/6/7/8 样例都通过。正常记录中：结束 → handled → 更正为 running → 结束，新的结束重新成为事项。
+- 暂存（4.3、4.5）：bare 仓库（含嵌套子模块）与全新 workspace：执行两次（第二次只校验）；`worktree add` 之后中断（有 mark）再执行能恢复；无标记的已有目录（含无关文件、或同一提交的非 detached 克隆）保留并报错；就绪暂存里有可写文件（含只有组写位的）或改动时报错且不删；含符号链接的提交能暂存并通过校验；git 出错（损坏的索引）时 `check` 失败；有占用时删除脚本保留；占用目录不可列出时保留；拿不到锁时什么也不删；无占用时删除并 `prune`；在改名之后中断的删除，下一次删除或暂存都能接着完成；打印出来的旧删除脚本在新占用之后执行不删除；作业包装在 `check` 不过时不运行程序；`--cleanup` 只读、在 `--read-only` 下可用；旧 attempt 用记下的 `snapshots/<sha>`，配置改了 workspace 也不变；`connect: local` 的资源在 `compute sync`、show、pack、steps 中都不推送（打桩断言不调用 GitHub 创建与 push）。
+- 测试作业（4.4）：`source_check.*` 为 mismatch 时测试条目记下但不计入 `test_state` 与 `merge_state`；缺失时计入并留 `source-unverified`，文件出现后再记一次补上 mismatch，判定（含合并检查）随之改变；评审者 pack 标出；被测提交不是 HEAD 时 `rl task test` 打印的是暂存步骤。
 - 观察者 5.1：假的 pane 内容：两个宿主的上限文字被识别；对话中间引用的上限文字、“has reset”、读取失败不判；倒计时文字判为仍停住；两个窗口都为 0 时一个恢复不算恢复；恢复后对已 told 的未处理工作事项提醒一次，同一 episode 不再提醒；提醒未确认时不写计数事件；会话重新 working 时不键入；没有工作事项的 idle 会话不提醒。
 - 观察者 5.2：阈值高于当前剩余时报告一次，进入更高档再报，恢复后复位，再跌破再报；只按比例跌破的大卷进入 1 档；不存在的路径取祖先；一个设备出错不影响其他；样本过期显示 unknown；`watch once` 写样本不让状态显示“观察者在运行”。
 - 观察者 5.3：已合并、`cleanup_waits` 与 `_results_in` 都为空的任务给验收人 `cleanup-worktree`，不打开会话、不让 Stop 钩子拦；有结果读自该 worktree（含不确定的）时不出；目录删除后消失。
-- 问题记录（6）：六个角色的卡都含规则；pack（含在任务 worktree 里生成的）给出主 checkout 的绝对路径与构建；已有 `docs/bug-report/` 时用它；命令在写入记录之后抛出非 `RLError` 异常：stderr 有 traceback 与提示、退出码 1、记录已在；参数错误仍是 2；`rl hook session-start` 与 `rl hook stop` 在分派前与处理中抛出异常时都输出合法 JSON、带提示、不 block、退出码 0；钩子里的 `RLError` 静默；项目外调用时提示不带路径。
+- 问题记录（6）：六个角色的卡都含规则且不写死目录；pack（含在任务 worktree 里生成的）给出主 checkout 的绝对路径与构建；已有 `docs/bug-report/` 时整份 pack 都指向它；目录不可访问时 pack 照常生成、错误提示照常输出；SessionStart 记宿主会话 id 时的意外异常附提示；命令在写入记录之后抛出非 `RLError` 异常：stderr 有 traceback 与提示、退出码 1、记录已在；参数错误仍是 2；`rl hook session-start` 与 `rl hook stop` 在分派前与处理中抛出异常时都输出合法 JSON、带提示、不 block、退出码 0；钩子里的 `RLError` 静默；项目外调用时提示不带路径。
 
 ## 8. 待用户决定
 
@@ -374,3 +382,21 @@ echo "staged: $src"
 | J | Medium | 接受。只有 pane 显示上限才算停住，读数只估计恢复时间且所有窗口一起看；倒计时文字算仍停住；不计数的提醒变体；磁盘档位取 GB 与比例的较高者；样本与心跳分开 | 5.1、5.2 |
 | K | High | 接受。升 schema 8，迁移与测试如第 0 节 | 0 |
 | L | Medium | 接受。先 `mkdir -p`；提交前 `git add`；钩子在 `cli.main` 外层统一接住，含 SessionStart；已有单数目录时用它，第 8 节原第 1 项因此不再需要决定 | 6.2、6.3 |
+
+### 10.3 第三轮（`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`）
+
+| # | 级别 | 处理 | 位置 |
+|---|---|---|---|
+| 1 | High | 接受。删除脚本 `set -eu`、拿不到锁即退出；改名后中断的状态由下一次删除或暂存接着完成；暂存脚本在过渡状态下也先看占用 | 4.3、4.5 |
+| 2 | High | 接受。`live` 在事务外；事务内只比较记录 | 2.4 |
+| 3 | High | 接受。权限检查跳过符号链接、看所有写位 | 4.3 |
+| 4 | High | 接受。平移看观察历史；迁移的起点取第一条被采纳的 running；处置绑定到被处置的结束观察 | 0、3.2 |
+| 5 | Medium | 接受。观察文件含 `attempt_id` | 3.2 |
+| 6 | Medium | 接受。键入前确认 pane 上的身份 | 2.3 |
+| 7 | Medium | 接受。git 事实表，按不变的操作数为键，覆盖 `flags.settled` 的合并分支 | 2.2 |
+| 8 | High | 接受。同一 attempt 再记一次可补上校验结果；评审者 pack 标出 | 4.4 |
+| 9 | Medium | 接受。健康样本按采样周期判断新旧；恢复要求真实的新读数 | 5 |
+| 10 | Medium | 接受。随本次发布冻结 schema 8 样例 | 0 |
+| 11–13、Low | Medium/Low | 接受，已在第 6 节的实现中改 | 6.2、6.3 |
+
+三轮之后剩下的都是实现层面的细节，设计结构不再变。按 AGENTS.md 通用规则 5，设计评审到此为止（编写方判断），转入实现；实现完成后的代码评审会逐条核对这些修法。
