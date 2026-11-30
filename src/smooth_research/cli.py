@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import traceback
 from pathlib import Path
 
 from . import (compute, herdr, hooks, inbox, labels, launch, literature, messages, pack, page, refs, research,
@@ -1200,6 +1201,31 @@ def _accept_global_options_everywhere(parser: argparse.ArgumentParser) -> None:
 def main(argv: list[str] | None = None) -> int:
     launch.take_arrived()  # the bin/rl that forwarded here: read once, inherited by no child process
     args = build_parser().parse_args(argv)
+    try:
+        return _main(args)
+    except Exception:  # not a refusal rl reports: the traceback, and where a plugin problem is recorded
+        traceback.print_exc()
+        store = getattr(args, "store", None)
+        hint = unexpected_hint(store.project.root if store is not None else None)
+        if args.command == "hook":  # a hook never stops the agent (principle 3): one valid answer, exit 0
+            print(json.dumps({"systemMessage": f"smooth-research hook: {hint}"}))
+            return 0
+        print(hint, file=sys.stderr)
+        return 1
+
+
+def unexpected_hint(root) -> str:
+    """The line after an unexpected error (design 2026-11-30 bugfix 010-012, 6.3): it may be a plugin problem or
+    a malformed argument; a command may have written records before it failed."""
+    from .cards import BUG_REPORTS, bug_reports_dir
+    from .upgrade import build
+    where = f"{root}/{bug_reports_dir(root)}/" if root else f"the project's {BUG_REPORTS}/"
+    return (f"unexpected error in smooth-research (build {build()}); if the command wrote records before it, check "
+            f"them (rl show / rl status) before running it again; if this looks like a plugin problem, record it "
+            f"in {where} (your role card says how)")
+
+
+def _main(args) -> int:
     try:
         if args.read_only:
             _check_read_only(args)

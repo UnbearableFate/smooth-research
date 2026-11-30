@@ -9,7 +9,7 @@ from __future__ import annotations
 
 
 from . import documents, gitops, inbox, refs
-from .cards import card
+from .cards import bug_reports_line, card
 from .flags import line as flagline, open_flags
 from .project import constraint_tiers
 from .research import brief, task_design, task_experiment, tree_lines
@@ -90,7 +90,8 @@ def build(store: Store, actor: Actor) -> dict:
     from .launch import rl_command
     cli = rl_command(store.project)
     head = (f"# Pack · {actor.name} · {now_utc()[:16]} UTC\nRead from the records only; nothing was queried."
-            + (f"\nThe CLI is {cli}: write that path wherever this pack says `rl`." if cli != "rl" else ""))
+            + (f"\nThe CLI is {cli}: write that path wherever this pack says `rl`." if cli != "rl" else "")
+            + f"\n{bug_reports_line(store.project.root)}")
     text = head + "\n\n" + card(role) + "\n\n" + _fit(blocks, BUDGETS[role])
     return {"pack": text, "summary": text}
 

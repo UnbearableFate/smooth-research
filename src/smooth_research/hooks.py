@@ -139,8 +139,9 @@ def _lines(items) -> str:
 
 def stop(host: str, raw: str) -> dict:
     """Stop: hand the session the items it was not told of yet, once each (3.2, case 2)."""
+    event = _event(raw)
     try:
-        found = _untold(_event(raw))
+        found = _untold(event)
         if not found:
             return {}
         store, s, items = found
@@ -151,8 +152,10 @@ def stop(host: str, raw: str) -> dict:
         return {"decision": "block",
                 "reason": f"{NOTICE} New since you last looked (rl inbox lists all):\n{_lines(items)}\n"
                           "Handle these, then end your turn."}
-    except Exception:  # a hook lets the turn end as it would
+    except RLError:  # a refusal rl explains elsewhere (a busy store, no project): the turn ends as it would
         return {}
+    except Exception:  # a hook lets the turn end as it would, saying where a plugin problem is recorded
+        return _trouble(event)
 
 
 def user_prompt(host: str, raw: str) -> dict:
@@ -177,5 +180,19 @@ def user_prompt(host: str, raw: str) -> dict:
         mark_told(store, s["id"], items, "added to the user's prompt")
         return _out("UserPromptSubmit", f"{NOTICE} Also new for you since you last looked (rl inbox lists all):\n"
                                         f"{_lines(items)}")
-    except Exception:
+    except RLError:
         return {}
+    except Exception:
+        return _trouble(event)
+
+
+def _trouble(event: dict) -> dict:
+    """A hook's own failure (design 2026-11-30 bugfix 010-012, 6.3): no decision, only a message with the hint."""
+    import traceback
+    from .cli import unexpected_hint
+    traceback.print_exc()
+    try:
+        root = find_project(start=Path(event.get("cwd") or ".").resolve()).root
+    except Exception:
+        root = None
+    return {"systemMessage": f"smooth-research hook: {unexpected_hint(root)}"}

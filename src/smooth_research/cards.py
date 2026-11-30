@@ -18,6 +18,15 @@ COMMON = """Rules for every role:
 - `rl show ID` reads any record (DOC-x prints the document). `rl --help`, `rl <command> --help` give every flag.
 - Only the coordinator talks with the user, and the tree builder about the tree draft. Other roles put questions
   into records (a decision request, a blocker, a review discussion) and do not wait in their pane for the answer.
+- A plugin problem (an rl error or traceback, a refusal or output that is plainly wrong, a hook, the observer,
+  notices and sessions, acceptance and merging) gets a file in the directory the pack head names (docs/bug-reports/
+  in the project's main checkout, not your worktree): NNN-<short-english-slug>.md, NNN one above the highest there,
+  created without overwriting (`set -C; cat > file`; if it exists, take the next number). Write: `# NNN title`, who
+  you are and when, the symptom (error type and message, with credentials, tokens and private text removed), what
+  triggered it, the record ids (T-x, RV-x, ATT-x; unknown is fine), the plugin build and the part that failed, the
+  effect, your workaround, optionally a suggestion. Keep no index; do not commit it on a task branch. If you cannot
+  write the file, put the same in your next note or reply. Do not change the plugin; go on with your work. Errors of
+  the research code, and refusals the rules above explain, are not plugin problems; when unsure, record it.
 """
 
 AUTHOR = """Reviews of your work (a round: one target, one reviewer, at most limits.reviews_per_round
@@ -242,6 +251,24 @@ do not decide for the scientist and you do not edit code.
 
 CARDS = {"coordinator": COORDINATOR, "scientist": SCIENTIST + "\n" + AUTHOR, "researcher": RESEARCHER + "\n" + AUTHOR,
          "reviewer": REVIEWER, "advisor": ADVISOR, "tree": TREE}
+
+
+BUG_REPORTS = "docs/bug-reports"  # under the project root (design 2026-11-30 bugfix 010-012, section 6)
+OLDER_BUG_REPORTS = "docs/bug-report"  # where a project kept them before the rule came to the plugin (llm-opt)
+
+
+def bug_reports_dir(root) -> str:
+    """The project's directory for plugin problems: an existing docs/bug-report/ goes on being used (its project
+    rule names it), else docs/bug-reports/."""
+    from pathlib import Path
+    older = Path(root) / OLDER_BUG_REPORTS
+    return OLDER_BUG_REPORTS if older.is_dir() and not (Path(root) / BUG_REPORTS).exists() else BUG_REPORTS
+
+
+def bug_reports_line(root) -> str:
+    """The pack head's pointer for plugin problems: the main checkout's directory and the plugin build."""
+    from .upgrade import build
+    return f"Plugin problems: {root}/{bug_reports_dir(root)}/ (plugin build {build()}; the rule is in your card)."
 
 
 def card(role: str) -> str:
