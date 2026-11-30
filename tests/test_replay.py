@@ -59,6 +59,7 @@ def build_and_deliver(store, rl, tid: str, title: str) -> None:
     (wt / f"{title}.txt").write_text(title)
     git(wt, "add", "-A")
     git(wt, "commit", "-qm", title)
+    rl("task", "test", tid, who=f"researcher-{tid}")  # before delivering (llm-opt bugfix design 1.3)
     ok(rl("task", "deliver", tid, "--conclusion", f"{title} made", "--limitations", "none",
           who=f"researcher-{tid}"))
 
@@ -434,7 +435,7 @@ def test_status_lists_only_the_flags_in_use(project, rl):
                                         "by": "x"}]})
     out = ok(rl("status"))
     assert "not done by the process (0)" in out
-    assert "'code': 'role'" in ok(rl("show", "T-0001"))  # kept on the record
+    assert "[role] old" in ok(rl("show", "T-0001"))  # kept on the record
 
 
 def test_an_older_phase_task_delivered_after_its_report_does_not_ask_again(project, rl, fake):

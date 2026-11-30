@@ -188,8 +188,6 @@ class Rules:
         jobs = self.running_jobs(holder) if holder else []
         if jobs:
             return f"job {jobs[0]['id']} until {jobs[0]['expected_end'][11:16]}"
-        if any(k["state"] == "merging" for k in kids):
-            return "a merge test job"
         return None
 
     def unfinished_deps(self, task: dict) -> list[dict]:
@@ -269,7 +267,7 @@ class Rules:
                              extra={**({"rev": rev} if rev is not None else {}),
                                     **({"prerequisites": came} if came else {})},
                              since=self.since([t["id"]] + [k["id"] for k in self.children(t["id"])]),
-                             frm="coordinator", note=self.elsewhere(who, t, _with_flags(t, t.get("return_note"))))
+                             frm="coordinator", note=self.elsewhere(who, t, self.with_flags(t, t.get("return_note"))))
             elif t["kind"] == "prep" and t["creator"] == "coordinator" and t.get("scientist_session") \
                     and t["state"] not in TASK_DONE:
                 if t["state"] == "blocked":
@@ -278,6 +276,35 @@ class Rules:
                              ask="answer the blocker, change the requirement or done check, or cancel",
                              cmd=f"rl task answer {t['id']} | rl task cancel {t['id']}", since=self.since([t["id"]]),
                              frm="coordinator", note=t.get("block_note"))
+
+    def with_flags(self, rec: dict, note: str | None) -> str | None:
+        """A to-do note with the record's process flags after it, those not settled since (5.1; llm-opt bugfix
+        design 5.3): the receiver sees what still stands."""
+        from .flags import short
+        found = short(rec, self.tx, self.project)
+        return " · ".join(x for x in (note, found) if x) or None
+
+    def merge_check(self, t: dict) -> None:
+        """An accepted task whose merge commit nobody tested (llm-opt bugfix design 1.3): its acceptor tests the
+        mainline (merge-check), or, when the mainline failed its tests, repairs or reverts it (merge-failed)."""
+        from .tasks import decider, merge_flag, merge_state
+        if self.project is None or not merge_flag(t):
+            return
+        state = merge_state(self.tx, self.project, t)
+        if state is None or state.outcome in ("pass", "unknown"):
+            return
+        to = decider(t)
+        m = merge_flag(t)["about"]["commit"]
+        if state.outcome == "fail":
+            self.add(type="merge-failed", to=to, subject=t["id"], extra={"rev": state.key},
+                     ask=f"the mainline at {state.commit[:12]} fails {t['id']}'s tests: open a repair task, or revert "
+                         "the merge", cmd=f"rl task create .. | git revert -m 1 {m[:12]}",
+                     since=self.since([t["id"]]), frm=(state.record or {}).get("by") or "cli",
+                     note=f"{state.text()}: {(state.record or {}).get('detail') or ''}"[:300])
+            return
+        self.add(type="merge-check", to=to, subject=t["id"], ask=f"test the mainline: {t['id']}'s merge commit "
+                 f"{m[:12]} has no passing test", cmd=f"rl task test {t['id']}", since=self.since([t["id"]]),
+                 frm="cli", note=merge_check_steps(self.project, t, m))
 
     def researcher_tasks(self) -> None:
         for t in self.tasks:
@@ -314,33 +341,40 @@ class Rules:
                          ask="fix engineering findings, run, deliver"
                          if t["kind"] == "execute" else "write the code, pass the done check, deliver",
                          cmd=f"rl task deliver {t['id']}", since=self.since([t["id"]]), frm=t["creator"],
-                         note=_with_flags(t, note))
+                         note=self.with_flags(t, note))
 
     def task_results(self) -> None:
         """What comes back to the one who made a task: its conclusion, a merge conflict, a blocker, its
         prerequisites accepted."""
+        from .tasks import decider
         for t in self.tasks:
             if t["kind"] not in ("execute", "prep"):
                 continue
             sci = self.scientist_for(t)
             public = t["creator"] == "coordinator"
-            if t["state"] == "delivered" and (not public or t.get("merge_state") == "conflict"
-                                              or any(f["code"] == "done-check" for f in t.get("flags") or [])):
+            if t["state"] in ("delivered", "merging") and t.get("merge_state") == "merging":
+                # an acceptance that did not finish, of this version or an older one (llm-opt bugfix design 1.3,
+                # step 6): the one who accepts finishes it; it lasts seconds when nothing is interrupted
+                self.add(type="acceptance-unfinished", to=decider(t), subject=t["id"], extra={"rev": t["revision"]},
+                         ask=f"the acceptance of {t['id']} did not finish: rl task accept {t['id']} finishes it",
+                         cmd=f"rl task accept {t['id']}", since=self.since([t["id"]]), frm="cli",
+                         note=f"merge commit {(t.get('merge_commit') or '?')[:12]}")
+            elif t["state"] == "delivered":
                 conflict = t.get("merge_state") == "conflict"
-                # a public preparation task: its failed merge tests wait on the coordinator (tasks.decider); its
-                # failed done check on the one who receives it (the coordinator, or the scientist it was handed to)
-                to = sci if not public else "coordinator" if conflict else (t.get("scientist_session") or "coordinator")
+                # a public preparation task waits on the coordinator whatever its flags say (its automatic
+                # acceptance may have stopped before it began)
+                to = decider(t) if public else sci
                 self.add(type="merge-conflict" if conflict else "task-conclusion", to=to, subject=t["id"],
                          extra={"rev": t["revision"]},
                          ask=f"accept {t['id']} (it merges) or return it" if not conflict else
-                         "its tests fail on the merge commit: accept it all the same (--force --reason) or return it"
-                         if public else "open a small task to resolve it, or fix and accept again",
-                         cmd=f"rl task accept {t['id']} | rl task return {t['id']} --reason .." if not conflict
-                         else f"rl task accept {t['id']} --force --reason .. | rl task return {t['id']} --reason .."
-                         if public else f"rl task accept {t['id']} | rl task return {t['id']} --reason ..",
+                         "open a small task to resolve it, or fix and accept again" if not public else
+                         f"{t['id']} did not merge: accept it again or return it",
+                         cmd=f"rl task accept {t['id']} | rl task return {t['id']} --reason ..",
                          since=t.get("delivered_at") or now_utc(), frm=t.get("holder"),
-                         note=_with_flags(t, t.get("merge_note") if conflict else t.get("state_note")
-                                          or t.get("conclusion")))
+                         note=self.with_flags(t, t.get("merge_note") if conflict else t.get("state_note")
+                                              or t.get("conclusion")))
+            elif t["state"] == "accepted":
+                self.merge_check(t)
             elif t["state"] == "blocked":
                 self.add(type=f"{t.get('block_reason') or 'design'}-block", to=sci, subject=t["id"],
                          extra={"rev": t["revision"]},  # blocked again later: news again
@@ -401,7 +435,7 @@ class Rules:
                          ask=f"{'recheck' if n > 1 else 'review'} {r.get('target_id')} at {at} (review {n} of 2)",
                          cmd=f"rl review answer {r['id']} --at {at} --verdict pass|fail ..",
                          since=p.get("retargeted_at") or p.get("requested_at") or r["created_at"],
-                         frm=p.get("requested_by"), note=_with_flags(r, note), extra={"pass": pass_key(r)})
+                         frm=p.get("requested_by"), note=self.with_flags(r, note), extra={"pass": pass_key(r)})
                 continue
             if r.get("review_kind") not in ("design", "conclusion") or r["status"] == "escalated":
                 self.resting.add(r["id"])  # older records: tree rounds, escalated rounds
@@ -429,19 +463,19 @@ class Rules:
                                   "stay on the record") if left else
                              "it failed without findings: read the answer, fix, then ask for the recheck",
                              cmd=f"rl review request {work} --recheck-of {r['id']}",
-                             note=_with_flags(r, "; ".join(f"F{f['n']} {f['category']}/{f['severity']}/{f['status']}"
+                             note=self.with_flags(r, "; ".join(f"F{f['n']} {f['category']}/{f['severity']}/{f['status']}"
                                                            f": {f['text'][:80]}" for f in left[:4]) or None),
                              extra={"pass": pass_key(r)})
                 elif author.startswith("scientist-"):
                     self.add(type="review-verdict", to=author, subject=work, frm=reviewer, since=since,
                              ask=f"{how}: dispatch {work}", cmd=f"rl task dispatch {work} --note ..",
-                             note=_with_flags(r, None), extra={"pass": f"{r['id']}.{pass_key(r)}"})
+                             note=self.with_flags(r, None), extra={"pass": f"{r['id']}.{pass_key(r)}"})
                 else:
                     self.add(type="review-verdict", to=author, subject=work, frm=reviewer, since=since,
                              ask=f"{how}: go on with {work} ("
                                  + ("run, then deliver)" if task["kind"] == "execute" else "pass the done check, "
                                                                                           "deliver)"),
-                             cmd="rl pack", note=_with_flags(r, None), extra={"pass": f"{r['id']}.{pass_key(r)}"})
+                             cmd="rl pack", note=self.with_flags(r, None), extra={"pass": f"{r['id']}.{pass_key(r)}"})
                 continue
             d = decisions.get(p.get("target") or r.get("target_id") or "")
             newer = [x for x in self.decisions if r.get("task_id") and x.get("task_id") == r["task_id"] and d
@@ -455,7 +489,7 @@ class Rules:
                              f"recheck, or reject a finding with its reason (rl review reject {r['id']}#Fn --reason ..)"
                              "; or go on, and they stay on the record",
                          cmd=f"rl review request D-y --recheck-of {r['id']}",
-                         note=_with_flags(r, "; ".join(f"F{f['n']} {f['category']}/{f['severity']}/{f['status']}: "
+                         note=self.with_flags(r, "; ".join(f"F{f['n']} {f['category']}/{f['severity']}/{f['status']}: "
                                                        f"{f['text'][:80]}" for f in left[:4]) or None),
                          extra={"pass": pass_key(r)})
             else:
@@ -463,7 +497,7 @@ class Rules:
                          ask=f"{how}: finalize {d['id']}" + ("" if r["status"] == "passed" and not left else
                                                              " (the flags go with it), or write a new draft and "
                                                              "open a new round"),
-                         cmd=f"rl decide --final {d['id']}", note=_with_flags(r, None),
+                         cmd=f"rl decide --final {d['id']}", note=self.with_flags(r, None),
                          extra={"pass": f"{r['id']}.{pass_key(r)}"})
 
     def went_on(self, task_id: str, rv: str) -> bool:
@@ -498,7 +532,7 @@ class Rules:
             if t["status"] == "waiting":
                 self.add(type="consultation", to=session_name("advisor", t["id"]), subject=t["id"], ask="advise",
                          cmd=f"rl advise answer {t['id']} --doc ..", since=t["created_at"], frm=t["requested_by"],
-                         note=_with_flags(t, t.get("question")))
+                         note=self.with_flags(t, t.get("question")))
             elif t["status"] == "closed" and t.get("advice_kind") == "consult":
                 later = [d for d in self.decisions if d.get("author") == t["requested_by"]
                          and d["created_at"] > (t.get("answered_at") or "")]
@@ -509,20 +543,6 @@ class Rules:
                              since=t.get("answered_at") or now_utc(), frm=session_name("advisor", t["id"]))
 
     def jobs(self) -> None:
-        for t in self.tasks:  # an acceptance waits on a merge test that nobody registered for this round yet
-            if t["state"] != "merging" or not t.get("merge_commit"):
-                continue
-            rounds = [r for r in self.runs.values() if r["task_id"] == t["id"] and r.get("purpose") == "merge-test"
-                      and r.get("code_commit") == t["merge_commit"]
-                      and ((r.get("spec") or {}).get("acceptance") or {}).get("round") == t["revision"]]
-            if not rounds:
-                public = t["kind"] == "prep" and t["creator"] == "coordinator"
-                who = t.get("holder") if public else self.scientist_for(t)
-                if who:
-                    self.add(type="merge-test", to=who, subject=t["id"], ask="run the merge test of its acceptance "
-                             "as a short job", cmd=f"rl run register --task {t['id']} --request-id <new id> --purpose "
-                             "merge-test --minutes N [--resource R]", since=self.since([t["id"]]), frm="cli",
-                             note=f"candidate {t['merge_commit'][:12]} (rl compute sync pushes its branch)")
         for a in self.attempts:
             run = self.runs.get(a["run_id"]) or {}
             who = a.get("submitted_by")
@@ -530,9 +550,7 @@ class Rules:
                 continue
             if run.get("ticket_id"):
                 who = session_name("reviewer", run["ticket_id"])
-            if a["execution_state"] == "ended":
-                if run.get("purpose") == "merge-test":  # its end decides the acceptance (tasks.finish_merge)
-                    continue
+            if a["execution_state"] == "ended":  # an older merge-test job too: it decides nothing now (1.5)
                 newer = run.get("attempt_count", 1) > a["index"]
                 if not a.get("handled_at") and a["result_status"] == "absent" and not newer:
                     self.add(type="test-job-ended" if run.get("ticket_id") else "job-ended", to=who,
@@ -558,7 +576,7 @@ class Rules:
             self.add(type=kind, to="coordinator", subject=t["id"], ask=f"receive {t['id']} or return it",
                      extra={"rev": t["revision"]},  # each delivery (or a changed acceptance) is news
                      cmd=f"rl task accept {t['id']} | rl task return {t['id']} --reason ..",
-                     since=t.get("delivered_at") or now_utc(), frm=t.get("holder"), note=_with_flags(t, (
+                     since=t.get("delivered_at") or now_utc(), frm=t.get("holder"), note=self.with_flags(t, (
                          t.get("state_note") or t.get("conclusion") or "") + (
                          f" · the user reads its report ({report}); record what they say: rl request answer "
                          f"{report} --by user --text .." if report else "")))
@@ -841,6 +859,41 @@ def recipients(tx: Tx, config: dict, types: tuple[str, ...]) -> list[str]:
     return sorted({i.to for i in all_items(tx, config) if i.type in types and i.to != "user"})
 
 
+def merge_check_steps(project, task: dict, m: str) -> str:
+    """How the acceptor tests the mainline for a task's merge check (1.3; 009 design 2.3 when the worktree is gone):
+    in its worktree when tests run here, else as a design-test job at the mainline's commit."""
+    from . import gitops
+    from .project import tests_mode
+    tid = task["id"]
+    try:
+        tip = gitops.mainline_tip(project) or "<mainline>"
+        path = gitops.worktree_path(project, tid)
+        inner = gitops.checkout_in(project, tid)
+    except RLError:
+        return f"merge commit {m[:12]}; test a mainline commit that holds it (git cannot say more here)"
+    if tests_mode(project.config) == "job":
+        return (f"rl run register --task {tid} --request-id <new id> --purpose design-test --commit {tip[:12]} "
+                f"--minutes N [--resource R], then rl task test {tid} --record pass|fail --attempt <ATT>")
+    if not path.is_dir():
+        return (f"its worktree is gone: git worktree add {path} {task.get('branch') or gitops.branch_name(tid)}; "
+                f"git -C {path} checkout --detach {tip[:12]}"
+                + (f"; git -C {path} submodule update --init --recursive" if gitops.gitlinks(project, tip) else "")
+                + f"; then rl task test {tid} (in {inner})")
+    try:
+        changed = gitops.dirty(project, tid)
+        at = gitops.head(project, tid)
+    except RLError:
+        changed, at = [], None
+    if changed:
+        return (f"its worktree has uncommitted changes ({', '.join(changed[:5])}): deal with them before testing "
+                f"there (checking out the mainline would carry or clobber them), or test it as a design-test job")
+    if at != tip:
+        return (f"the task is accepted: git -C {path} checkout --detach {tip[:12]}"
+                + (f"; git -C {path} submodule update --init --recursive" if gitops.gitlinks(project, tip) else "")
+                + f", then rl task test {tid}")
+    return f"its worktree is at the mainline ({tip[:12]}): rl task test {tid}"
+
+
 def _with_flags(rec: dict, note: str | None) -> str | None:
     """A to-do note with the record's process flags after it (5.1: the receiver sees them)."""
     from .flags import short
@@ -890,8 +943,6 @@ def unwatched(tx: Tx, config: dict) -> list[str]:
             deps = [rules.by_id.get(e["id"]) for e in tx.out(t["id"], "depends_on")]
             if any(d and d["state"] != "accepted" for d in deps):
                 continue  # waits on its prerequisites
-        if t["state"] == "merging":
-            continue  # waits on its test job
         if t["state"] == "active" and t.get("holder") and t["holder"] in {i.to for i in items}:
             continue
         out.append(f"{t['id']} {t['kind']}/{t['state']} waits on nobody")
@@ -911,6 +962,7 @@ def unwatched(tx: Tx, config: dict) -> list[str]:
 
 
 ABOUT_SESSIONS = ("task-cancelled", "task-taken", "session-needs-decision")  # items about a session, not a record
+AFTER_ACCEPTANCE = ("merge-check", "merge-failed")  # items on an accepted task: its merge commit (1.3)
 
 
 def leftovers(tx: Tx, config: dict) -> list[str]:
@@ -918,7 +970,7 @@ def leftovers(tx: Tx, config: dict) -> list[str]:
     a round passed or closed, a request answered or closed)."""
     out = []
     for i in all_items(tx, config):
-        if i.type in ABOUT_SESSIONS:
+        if i.type in ABOUT_SESSIONS + AFTER_ACCEPTANCE:
             continue
         try:
             rec = tx.get(i.subject.split("#")[0])

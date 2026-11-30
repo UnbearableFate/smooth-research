@@ -170,6 +170,7 @@ def delivered(store, rl) -> None:
     wt = worktree(store, "T-0002")
     git(wt, "add", "research/work/T-0002")
     git(wt, "commit", "-qm", "results")
+    ok(rl("task", "test", "T-0002", who=r))  # in its worktree, before delivering (llm-opt bugfix design 1.3)
     ok(rl("task", "deliver", "T-0002", "--conclusion", "mean3 lowers the error (EV-0001)", "--limitations",
           "one seed", "--outputs", "research/work/T-0002/mean3-0.json", who=r))
 
@@ -186,3 +187,25 @@ def concluded(store, rl) -> None:
     ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", "D-0003", who="reviewer-RV-0002"))
     ok(rl("decide", "--final", "D-0003", who=s))
     ok(rl("task", "deliver", "T-0001", "--conclusion", "averaging helps", who=s))
+
+
+def legacy_merge_test(store, tid: str, commit: str, who: str = "scientist-H1", round_: int | None = None) -> str:
+    """A merge-test job of the older acceptance (schema 6) still out on candidate commit: its run and attempt as that
+    version wrote them (no new one can be registered). Returns the attempt."""
+    from smooth_research.util import digest_json
+    with store.write() as tx:
+        task = tx.require(tid, "Task")
+        rid = tx.next_id("Run")
+        spec = {"commit": commit, "acceptance": {"delivered": task.get("delivered_commit"),
+                                                 "round": round_ or task["revision"]}}
+        tx.create("Run", {"id": rid, "task_id": tid, "category": "trial", "request_id": f"legacy-{rid}",
+                          "spec": spec, "spec_digest": digest_json(spec), "attempt_count": 1, "code_commit": commit,
+                          "minutes": 5, "purpose": "merge-test"})
+        tx.link("of_task", rid, tid)
+        att = f"ATT-{rid.split('-')[1]}-1"
+        tx.create("Attempt", {"id": att, "run_id": rid, "index": 1, "request_id": f"legacy-{rid}",
+                              "execution_state": "running", "outcome": "unknown", "result_status": "absent",
+                              "issues": [], "submitted_by": who})
+        tx.link("of_run", att, rid)
+    return att
+

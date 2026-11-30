@@ -33,6 +33,8 @@ FULL_COMMIT = compute.FULL_COMMIT
 OBS_FIELDS = {"record_id", "attempt_id", "source", "observed_at", "occurred_at", "source_sequence", "execution_state",
               "outcome", "raw_state", "source_ref", "execution_ref", "usage", "correction_of", "note"}
 STALE_AFTER_H = 6.0
+# merge-test: older records, and a repeated request of one (it returns what it made); a new one is refused, since
+# no acceptance waits on a test job any more (llm-opt bugfix design 1.4, 1.5)
 PURPOSES = ("merge-test", "review-test", "design-test")
 
 
@@ -61,6 +63,10 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
                               "(compute.coordinator: login): it runs where it is started")
     if purpose and purpose not in PURPOSES:
         raise RLError("INVALID", f"--purpose is one of {', '.join(PURPOSES)}")
+    if purpose == "merge-test":
+        raise RLError("INVALID", "no acceptance waits on a merge test any more: test a mainline commit as a "
+                                 f"design-test job (rl run register --task {task_id} --purpose design-test --commit "
+                                 "<mainline commit> ..), then rl task test --record")
     if purpose:
         trial = True
     res = compute.resource(store.project, resource) if resource else None
@@ -68,14 +74,6 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
         task = tx.require(task_id, "Task")
         exp = task_design(tx, task_id)
         live = task_experiment(tx, task_id)
-    if purpose == "merge-test":
-        if task["state"] != "merging" or not task.get("merge_commit"):
-            raise RLError("CONFLICT", f"{task_id} is {task['state']}: a merge test is bound to an acceptance that "
-                                      "waits on it, and none does")
-        if commit and gitops.rev(store.project, commit) != task["merge_commit"]:
-            raise RLError("INVALID", f"a merge test of {task_id} tests its merge commit {task['merge_commit'][:12]}, "
-                                     f"not {commit[:12]}")
-        commit = task["merge_commit"]
     category = "trial" if trial else "prep" if task["kind"] == "prep" else "evidence" if task["kind"] == "execute" \
         else None
     if run_id:  # a retry is an attempt of the same run: its category is the run's, whatever flags it gives
@@ -88,7 +86,7 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
         raise RLError("INVALID", f"{task_id}'s worktree has uncommitted changes: the run would be recorded at "
                                  "a commit that is not the code it runs; commit first (trials are not checked)")
     if commit is None:
-        commit = task.get("merge_commit") if purpose == "merge-test" else gitops.head(store.project, task_id)
+        commit = gitops.head(store.project, task_id)
     resolved = gitops.rev(store.project, commit) if commit else None  # a full id too: it must name a commit here
     if not resolved:
         raise RLError("INVALID", f"--commit {commit!r} is not a commit of the repository")
@@ -113,19 +111,15 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
             design = {"experiment": exp["id"], "revision": exp["revision"], "manifest_digest": exp["manifest_digest"],
                       "design_commit": exp["design_commit"], "arm": manifest.arm(exp["manifest"], arm),
                       "allowed": list(exp["manifest"].get("allowed") or [])}
-    # a merge test is bound to the acceptance it tests: that delivery, that round (tasks.finish_merge); a test
-    # job to the command it runs (tasks.test --record)
-    acceptance = {"delivered": task["delivered_commit"], "round": task["revision"]} if purpose == "merge-test" \
-        else None
+    # a test job is bound to the command it runs (tasks.test --record)
     tested = None
-    if purpose in ("merge-test", "design-test", "review-test"):
+    if purpose in ("design-test", "review-test"):
         from .tasks import test_target
         with store.read() as tx:
             command, key = test_target(tx, tx.require(task_id, "Task"))
             tested = {"command": command, "design": key}
     spec = {"arm": arm, "seed": seed, "config": config, "split": split, "commit": commit, "params": params,
-            **({"design": design} if design else {}), **({"acceptance": acceptance} if acceptance else {}),
-            **({"test": tested} if tested else {})}
+            **({"design": design} if design else {}), **({"test": tested} if tested else {})}
     if category == "evidence" and not unsealed:  # every new attempt, a retry of a run too
         problems = manifest.check_run(exp["manifest"], arm, seed, config, split)
         with store.read() as tx:
@@ -141,11 +135,6 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
         if previous:
             return {**previous, "duplicate": True,
                     "summary": f"duplicate request {request_id}: {previous['run']} {previous['attempt']}"}
-        if purpose == "merge-test":  # again under the write lock: the acceptance it tests still waits
-            now = tx.require(task_id, "Task")
-            if now["state"] != "merging" or now.get("merge_commit") != commit or now["revision"] != acceptance["round"]:
-                raise RLError("CONFLICT", f"{task_id}'s acceptance changed meanwhile (now {now['state']}): nothing was "
-                                          "registered")
         if category == "evidence" and not unsealed:  # again under the write lock: a revision recorded meanwhile
             now = tx.require(task_id, "Task")
             sealed, live_now = task_design(tx, task_id), task_experiment(tx, task_id)
@@ -254,10 +243,9 @@ def ended(store: Store, raw: str | None = None, attempt: str | None = None, outc
         with store.write() as tx:
             tx.update(att_id, {"ended_note": (note or text)[:500] or None})
         done.append(att_id)
-    merged = _finish_merge_tests(store, [a for a, _ in found])  # also those ended before: acceptance may wait on them
-    return {"recorded": done, "pending": pending, "ambiguous": ambiguous, **_to_tell(store, done, merged),
+    return {"recorded": done, "pending": pending, "ambiguous": ambiguous, **_to_tell(store, done),
             "summary": f"ended: {', '.join(done) or 'nothing new'}"
-            + (f"; still running or unknown: {', '.join(pending)}" if pending else "") + unsure + merged["summary"]}
+            + (f"; still running or unknown: {', '.join(pending)}" if pending else "") + unsure}
 
 
 TERMINAL = ("success", "failed", "cancelled")
@@ -292,36 +280,17 @@ def _comparable(spec: dict, other: dict) -> str:
     return digest_json({k: v for k, v in spec.items() if keep_design or k != "design"})
 
 
-def _finish_merge_tests(store: Store, attempts: list[str]) -> dict:
-    """Acceptance that waits on a merge test: an ended attempt of the run registered for it decides it (tasks.py
-    checks the acceptance, the round and the merge commit). What the acceptances hand on (tasks._after_accept)."""
-    from .tasks import _add_after, _after_accept, decider, finish_merge
-    out: dict = {"summary": ""}
-    for att_id in attempts:
-        said = finish_merge(store, att_id)
-        if not said:
-            continue
-        out["summary"] += f"\n{said}"
-        with store.read() as tx:
-            task = tx.require(tx.require(tx.require(att_id, "Attempt")["run_id"], "Run")["task_id"], "Task")
-        if task["state"] == "accepted":
-            _add_after(out, _after_accept(store, task["id"]))
-        elif task["state"] == "delivered" and task.get("merge_state") == "conflict":  # its job failed: who decides
-            out["wake"] = list(out.get("wake") or []) + [decider(task)]
-    return out
-
-
-def _to_tell(store: Store, attempts: list[str], merged: dict) -> dict:
-    """The sessions an attempt's end is news to (3.2): its submitter (a test job of a review round: its reviewer),
-    and those an acceptance it finished hands work to. The caller itself is left out by rl."""
+def _to_tell(store: Store, attempts: list[str]) -> dict:
+    """The sessions an attempt's end is news to (3.2): its submitter (a test job of a review round: its reviewer).
+    The caller itself is left out by rl. (An older merge-test job's end moves no mainline any more: its submitter
+    hears of it like of any other job, llm-opt bugfix design 1.5.)"""
     with store.read() as tx:
         names = []
         for a in attempts:
             att = tx.require(a, "Attempt")
             run = tx.require(att["run_id"], "Run")
             names.append(f"reviewer-{run['ticket_id']}" if run.get("ticket_id") else att.get("submitted_by"))
-    return {"wake": [n for n in names if n] + list(merged.get("wake") or []), "close": merged.get("close"),
-            "next": merged.get("next")}
+    return {"wake": [n for n in names if n]}
 
 
 def handled(store: Store, actor: Actor, attempts: list[str], note: str) -> dict:
@@ -493,14 +462,12 @@ def record(store: Store, obs: dict) -> dict:
             usage = _usage(tx, obs["usage"], [att["id"]])
         tx.event("run.record", att["id"], f"{obs['record_id']} {obs['execution_state']}/{obs['outcome']} -> {effect}")
     tell: dict = {}
-    merged = {"summary": ""}
     if att["execution_state"] == "ended":
-        merged = _finish_merge_tests(store, [att["id"]])
-        tell = _to_tell(store, [att["id"]], merged)
+        tell = _to_tell(store, [att["id"]])
     return {"record_id": obs["record_id"], "effect": effect, "attempt": brief(att), "execution_ref": xid,
             "usage": usage, "warnings": warnings, **tell,
             "summary": f"{obs['record_id']} {effect}; {brief(att)}" + (f"; {issues[0]}" if issues else "")
-                       + (f"; bound to {xid} now, in place of {replaced}" if replaced else "") + merged["summary"]}
+                       + (f"; bound to {xid} now, in place of {replaced}" if replaced else "")}
 
 
 def executor_hint(store: Store, attempt: str) -> str | None:

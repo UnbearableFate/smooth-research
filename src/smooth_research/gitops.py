@@ -2,19 +2,16 @@
 
 Every task that is claimed gets the branch sr/T-xxxx and the worktree <project>-worktrees/T-xxxx, made from the
 mainline at that moment. Acceptance merges: a merge commit of the delivered commit and the mainline is made
-without touching any checkout, the task's tests run on it in a temporary checkout, and only when they pass does
-the mainline move to it (a fast-forward of the main checkout); the task branch then follows. Only the CLI moves
-the mainline.
+without touching any checkout and the mainline moves to it (a fast-forward of the main checkout); the task branch
+then follows. No test runs at acceptance (llm-opt bugfix design 1.3): the researcher tests in its own worktree
+before delivering, and a merge commit nobody tested is flagged for its acceptor to test. Only the CLI moves the
+mainline.
 """
 
 from __future__ import annotations
 
 import ast
-import shutil
 import subprocess
-import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
 from .project import Project, linked_worktree, repo_top
@@ -226,10 +223,10 @@ def candidate_refs(project: Project) -> dict[str, str]:
 
 
 def set_candidates(project: Project, wanted: dict[str, str]) -> None:
-    """Make this project's candidate branches exactly wanted (task id -> the candidate its acceptance waits on with
-    a test job): a remote job fetches its candidate through it (compute sync pushes these branches). The caller
-    holds the records' write lock and derives wanted from them, so the branches follow the records, never a stale
-    process. A branch that cannot be set or removed raises (nothing is pushed then)."""
+    """Make this project's candidate branches exactly wanted (task id -> the candidate of an older merge-test job
+    still out: a remote job fetches its candidate through it, compute sync pushes these branches; acceptance makes
+    no new ones). The caller holds the records' write lock and derives wanted from them, so the branches follow the
+    records, never a stale process. A branch that cannot be set or removed raises (nothing is pushed then)."""
     root = top(project)
     have = candidate_refs(project)
     for tid, commit in wanted.items():
@@ -237,20 +234,6 @@ def set_candidates(project: Project, wanted: dict[str, str]) -> None:
             git(root, "update-ref", f"refs/heads/{candidate_branch(project, tid)}", commit)
     for tid in set(have) - set(wanted):
         git(root, "update-ref", "-d", f"refs/heads/{candidate_branch(project, tid)}", have[tid])
-
-
-@contextmanager
-def temp_checkout(project: Project, commit: str) -> Iterator[Path]:
-    """A detached checkout of commit for a test run, removed afterwards; yields the project's directory in it."""
-    root = top(project)
-    base = Path(tempfile.mkdtemp(prefix="sr-accept-", dir=project.worktrees_dir.parent))
-    path = base / "co"
-    git(root, "worktree", "add", "--detach", str(path), commit)
-    try:
-        yield path / prefix(project)
-    finally:
-        git(root, "worktree", "remove", "--force", str(path), check=False)
-        shutil.rmtree(base, ignore_errors=True)
 
 
 def follow(project: Project, task_id: str, delivered: str, commit: str) -> None:
@@ -281,12 +264,6 @@ def fork_point(project: Project, task_id: str) -> str | None:
     return git(top(project), "merge-base", mainline(project), branch_name(task_id), check=False) or None
 
 
-def remove_worktree(project: Project, task_id: str) -> None:
-    path = worktree_path(project, task_id)
-    if path.exists():
-        git(top(project), "worktree", "remove", str(path), check=False)
-
-
 def tracked_and_committed(project: Project, task_id: str, paths: list[str]) -> list[str]:
     """Of the project-relative paths, those not committed unchanged at the task's head."""
     wt = checkout_in(project, task_id)
@@ -308,6 +285,53 @@ def commit_paths(project: Project, paths: list[str], message: str) -> str:
         return git(root, "rev-parse", "HEAD")
     git(root, "commit", "-m", message, "--", *rels)
     return git(root, "rev-parse", "HEAD")
+
+
+def tree_of(project: Project, commit: str) -> str | None:
+    """The tree a commit records, or None when git cannot say (no repository, a commit it does not have)."""
+    try:
+        return git(top(project), "rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}", check=False) or None
+    except RLError:
+        return None
+
+
+def mainline_tip(project: Project) -> str | None:
+    """The commit the mainline is at, or None when git cannot say."""
+    try:
+        return rev(project, mainline(project))
+    except RLError:
+        return None
+
+
+def gitlinks(project: Project, commit: str) -> list[str]:
+    """The submodule paths (gitlinks) a commit records, relative to the repository."""
+    try:
+        out = git(top(project), "ls-tree", "-r", "--full-tree", commit, check=False)
+    except RLError:
+        return []
+    return [line.split("\t", 1)[1] for line in out.splitlines() if line.startswith("160000 ")]
+
+
+def uninitialized_submodules(project: Project, task_id: str) -> list[str]:
+    """The submodules of a task's worktree that are not initialized there (git submodule status marks them '-').
+    Local only: nothing is fetched, so it may run anywhere, and it is called outside the records' write lock."""
+    path = worktree_path(project, task_id)
+    if not path.is_dir() or not (path / ".gitmodules").exists():
+        return []
+    try:
+        out = git(path, "submodule", "status", "--recursive", check=False, timeout=30)
+    except RLError:
+        return []
+    return [line[1:].split()[1] for line in out.splitlines() if line.startswith("-") and len(line[1:].split()) > 1]
+
+
+def submodule_hint(project: Project, task_id: str) -> str | None:
+    """The next step for a worktree whose submodules are not initialized (llm-opt bugfix design 1.3), or None."""
+    missing = uninitialized_submodules(project, task_id)
+    if not missing:
+        return None
+    return (f"{task_id}'s worktree has submodules not initialized ({', '.join(missing[:4])}): git -C "
+            f"{worktree_path(project, task_id)} submodule update --init --recursive")
 
 
 def is_ancestor(project: Project, commit: str, tip: str) -> bool:

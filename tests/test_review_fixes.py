@@ -18,10 +18,9 @@ import yaml
 from conftest import git
 from test_watch import fake  # noqa: F401  (the fixture)
 
-from smooth_research import adapters, gitops, reviews, sessions, tasks, watch
+from smooth_research import adapters, gitops, reviews, sessions, watch
 from smooth_research import tree as tree_draft
 from smooth_research.project import find_project
-from smooth_research.roles import parse
 from smooth_research.store import Store
 from smooth_research.util import now_utc
 
@@ -200,34 +199,6 @@ def _prep(project, rl, check: str) -> None:
     git(wt, "commit", "-qm", "work")
 
 
-def test_a_delivery_check_runs_on_the_delivered_commit_not_on_files_left_uncommitted(project, rl):
-    _prep(project, rl, "test -f marker")
-    (flow.worktree(project, "T-0002") / "marker").write_text("only in the worktree")
-    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "made", "--limitations", "none", who=R))
-    assert "flag: [done-check]" in out
-    t = task(project, "T-0002")
-    assert t["state"] == "delivered" and t["tests"][-1]["commit"] == t["delivered_commit"]
-    assert t["tests"][-1]["outcome"] == "fail"
-
-
-def test_a_cancellation_while_the_delivery_check_runs_is_not_overwritten(project, rl, monkeypatch):
-    _prep(project, rl, "true")
-    real = tasks.run_check
-
-    def cancelled_meanwhile(*args, **kw):
-        tasks.cancel(project, parse(S), "T-0002", "not needed now")
-        return real(*args, **kw)
-    monkeypatch.setattr(tasks, "run_check", cancelled_meanwhile)
-    err = refused(rl("task", "deliver", "T-0002", "--conclusion", "made", "--limitations", "none", who=R))
-    assert "changed while it was being delivered" in err
-    assert task(project, "T-0002")["state"] == "cancelled"
-    with project.read() as tx:
-        assert not [e for e in tx.all("Event", entity_id="T-0002") if e["type"] == "task.delivered"]
-
-
-# -- 7. the code a run was registered at ---------------------------------------------------------------------------
-
-
 def _register(rl, *extra):
     return rl("--json", "run", "register", "--task", "T-0002", "--arm", "single", "--seed", "0", "--config",
               json.dumps({"k": 1}), "--minutes", "1", *extra, who=R)
@@ -266,68 +237,6 @@ def _interrupted(project, pid: int) -> str:
     return commit
 
 
-def test_a_pid_alive_after_the_tests_could_have_run_is_not_the_acceptance(project, rl, monkeypatch):
-    flow.delivered(project, rl)
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])  # the pid, reused since
-    try:
-        _interrupted(project, proc.pid)
-        monkeypatch.setattr(tasks, "STALE_MERGE_MINUTES", -1)  # its acceptance started longer ago than tests take
-        out = ok(rl("task", "accept", "T-0002", who=S))
-        assert "starts again" in out and task(project, "T-0002")["state"] == "accepted"
-    finally:
-        proc.kill()
-
-
-def test_an_interrupted_local_acceptance_starts_again_and_a_running_one_is_left_to_its_process(project, rl):
-    flow.delivered(project, rl)
-    main_before = main_at(project)
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    try:
-        _interrupted(project, proc.pid)
-        out = ok(rl("task", "accept", "T-0002", who=S))
-        assert f"runs in process {proc.pid}" in out and "job" not in out
-        assert task(project, "T-0002")["state"] == "delivered" and main_at(project) == main_before
-    finally:
-        proc.kill()
-        proc.wait()
-    out = ok(rl("task", "accept", "T-0002", who=S))  # its process is gone now
-    assert "interrupted before the mainline moved: it starts again" in out and "accepted and merged" in out
-    t = task(project, "T-0002")
-    assert t["state"] == "accepted" and t.get("merge_proc") is None
-    assert main_at(project) == t["merge_commit"]
-
-
-# -- 9. --force after failed tests only -------------------------------------------------------------------------------
-
-
-def test_a_public_preparation_whose_merge_tests_fail_waits_for_the_coordinators_force(project, rl):
-    ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check",
-          "test ! -f broken.txt", who=C))
-    ok(rl("task", "release", "T-0001", who=C))
-    top = gitops.top(project.project)
-    (top / "broken.txt").write_text("the mainline moved on\n")
-    git(top, "add", "-A")
-    git(top, "commit", "-qm", "main moves on")
-    wt = flow.worktree(project, "T-0001")
-    (wt / "f.txt").write_text("x")
-    git(wt, "add", "-A")
-    git(wt, "commit", "-qm", "work")
-    with project.write() as tx:  # a scientist answered its blockers
-        tx.update("T-0001", {"scientist_session": "scientist-T-0009"})
-    out = json.loads(ok(rl("--json", "task", "deliver", "T-0001", "--conclusion", "made", "--limitations", "none",
-                           who="researcher-T-0001")))
-    assert "NOT merged" in out["summary"] and "waits on the coordinator" in out["summary"]
-    assert out["wake"] == ["coordinator"]
-    t = task(project, "T-0001")
-    assert t["state"] == "delivered" and t["merge_state"] == "conflict"
-    item = next(i for i in flow.items(project, C) if i.subject == "T-0001")
-    assert item.type == "merge-conflict" and "--force" in item.cmd
-    assert not [i for i in flow.items(project, "scientist-T-0009") if i.subject == "T-0001"]
-    out = ok(rl("task", "accept", "T-0001", "--force", "--reason", "broken.txt is removed next", who=C))
-    assert "past failing tests" in out and "flag: [force]" in out
-    assert task(project, "T-0001")["state"] == "accepted"
-
-
 def _job_mode(project) -> Store:
     path = project.project.root / "smooth-research.yaml"
     config = yaml.safe_load(path.read_text())
@@ -335,42 +244,6 @@ def _job_mode(project) -> Store:
         "kind": "remote", "connect": "ssh", "host": "box", "jobs": "shell", "workspace": "/w", "code": "git"}}}
     path.write_text(yaml.safe_dump(config, sort_keys=False))
     return Store(find_project(), "test")
-
-
-def test_force_in_job_mode_runs_the_test_job_first_and_applies_once_it_failed(project, rl):
-    flow.delivered(project, rl)
-    project = _job_mode(project)
-    main_before = main_at(project)
-    out = ok(rl("task", "accept", "T-0002", "--force", "--reason", "slow cluster", who=S))
-    assert "none has failed for this delivery yet" in out and "run its tests as a short job" in out
-    assert task(project, "T-0002")["state"] == "merging" and main_at(project) == main_before
-    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m", "--purpose",
-                           "merge-test", "--minutes", "5", who=S)))["attempt"]
-    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "failed", who=S))
-    t = task(project, "T-0002")
-    assert t["state"] == "delivered" and t["merge_state"] == "conflict"
-    out = ok(rl("task", "accept", "T-0002", "--force", "--reason", "the job's node lacked a GPU", who=S))
-    assert f"its test job {att} failed" in json.dumps(task(project, "T-0002")["flags"]) and "flag: [force]" in out
-    assert task(project, "T-0002")["state"] == "accepted"
-
-
-def test_a_public_preparations_failed_test_job_is_handed_to_the_coordinator(project, rl):
-    project = _job_mode(project)
-    r = "researcher-T-0001"
-    ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", "true", who=C))
-    ok(rl("task", "release", "T-0001", who=C))
-    wt = flow.worktree(project, "T-0001")
-    (wt / "f.txt").write_text("x")
-    git(wt, "add", "-A")
-    git(wt, "commit", "-qm", "work")
-    ok(rl("task", "deliver", "T-0001", "--conclusion", "made", "--limitations", "none", who=r))
-    ok(rl("task", "accept", "T-0001", who=C))
-    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0001", "--request-id", "m", "--purpose",
-                           "merge-test", "--minutes", "5", who=r)))["attempt"]
-    out = json.loads(ok(rl("--json", "run", "record", "--attempt", att, "--state", "ended", "--outcome", "failed",
-                           who=r)))
-    assert "coordinator" in out["wake"]
-    assert any(i.type == "merge-conflict" and i.subject == "T-0001" for i in flow.items(project, C))
 
 
 def test_a_public_preparation_whose_done_check_fails_goes_to_the_coordinator(project, rl):

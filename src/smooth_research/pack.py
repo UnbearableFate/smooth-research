@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from . import documents, gitops, inbox, refs
 from .cards import card
-from .flags import line as flagline
+from .flags import line as flagline, open_flags
 from .project import constraint_tiers
 from .research import brief, task_design, task_experiment, tree_lines
 from .reviews import blocking, open_findings, per_round, round_ended, target_text, task_rounds
@@ -177,7 +177,7 @@ def _task_card(store: Store, tx: Tx, t: dict) -> list[str]:
             "do what does not need it, then end your turn; when it is accepted you are told: merge the mainline "
             "into the branch then" if t.get("worktree") else "its branch is made from the mainline when it is "
             "accepted, and its holder is told"))
-    lines += [f"flag: {flagline(f)}" for f in t.get("flags") or []]
+    lines += [f"flag: {flagline(f)}" for f in open_flags(tx, store.project, t)]  # the ones still standing (5.3)
     return lines
 
 
@@ -194,9 +194,11 @@ def source_lines(store: Store, h: dict) -> list[str]:
 def _worktree(store: Store, t: dict) -> str:
     """The task's worktree in this project (a project restored elsewhere has its own), as the watcher opens it."""
     try:
-        return str(gitops.checkout_in(store.project, t["id"]))
+        here = gitops.checkout_in(store.project, t["id"])
     except RLError:
         return t.get("worktree") or "-"
+    # removed by its acceptor, or a project moved: rl says only that it is not there (009 design 2.3)
+    return str(here) + ("" if here.is_dir() else " (missing)")
 
 
 def _compute(store: Store) -> list[str]:
@@ -245,7 +247,7 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
                   f"  tier: {tier}" + (f" ({ceiling}, docs/constraints.md)" if ceiling else "")
                   + f" · cost estimate: {h.get('cost') or '-'}"]
         cardl += source_lines(store, h)
-        cardl += [f"  flag: {flagline(f)}" for f in h.get("flags") or []]
+        cardl += [f"  flag: {flagline(f)}" for f in open_flags(tx, store.project, h)]
     cons = store.project.constraints_path
     cardl += [f"constraints: {store.project.rel(cons)}" + ("" if cons.is_file() else " (not found)")
               + " — what only the user may change: claims in scope, data and compute use, the resource ceiling, "
@@ -299,7 +301,7 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
             ("Decisions on this hypothesis and its ancestors", decs, True),
             ("Experiments and tasks under it", exps + work, True),
             ("Reusable outputs", reusable, True),
-            ("Compute (your test and merge-test jobs)", _compute(store), False), fetch]
+            ("Compute (your test jobs)", _compute(store), False), fetch]
 
 
 # -- researcher -----------------------------------------------------------------------------------------------

@@ -114,11 +114,16 @@ def _commit_all(root: Path) -> str:
 
 
 def _run_on(store: Store, focus: bool = False) -> list[str]:
-    """What rl resume and rl start share (3.3): finish interrupted acceptances, open the coordinator, tell every
-    session with work what it was not told (opening the ones not open), start the observer."""
+    """What rl resume and rl start share (3.3): bring the candidate branches of older merge-test jobs back to the
+    records, open the coordinator, tell every session with work what it was not told (opening the ones not open),
+    start the observer. An interrupted acceptance is its acceptor's to-do (rl task accept finishes it)."""
     from . import sessions
     done = [x for x in [watch.retire_older(store)] if x]
-    done += [f"acceptance: {x}" for x in tasks.reconcile_merges(store)]
+    try:
+        if tasks.repair_candidates(store):
+            done.append("candidate branches of older merge-test jobs brought back to the records")
+    except RLError as exc:
+        done.append(f"candidate branches not repaired: {exc.message[:200]}")
     terminal = sessions.terminal_coordinator(store)
     problem = herdr.problem()
     if problem and not terminal:
@@ -256,11 +261,15 @@ def status_lines(store: Store) -> list[str]:
         mine = [i for i in items if i.to == "user"]
         lines.append(f"waiting on you ({len(mine)}):")
         lines += [f"  {i.type} {i.subject}: {i.ask}" + (f" — {i.note}" if i.note else "") for i in mine]
-        flagged = [(rec, f) for rec, f in flagmod.flagged(tx) if f["code"] in flagmod.CODES]  # older codes: rl show
+        every = [(rec, f) for rec, f in flagmod.flagged(tx) if f["code"] in flagmod.CODES]  # older codes: rl show
+        flagged = [(rec, f) for rec, f in every if not flagmod.settled(tx, store.project, rec, f)]
         lines.append(f"not done by the process ({len(flagged)}):")
         lines += [f"  {rec['id']} {flagmod.line(f)}" for rec, f in flagged[-20:]]
         if len(flagged) > 20:
             lines.append(f"  … {len(flagged) - 20} earlier: rl show <id> on the records")
+        if len(every) > len(flagged):
+            later = sorted({rec["id"] for rec, f in every if not any(f is g for _, g in flagged)})
+            lines.append(f"  {len(every) - len(flagged)} settled later: rl show {' '.join(later[:6])}")
         opened = {x["name"]: x for x in tx.all("Session") if x["status"] == "open"}
         idle = sorted({i.to for i in items if i.to not in opened and i.to != "user"})
         lines.append(f"work but no open session ({len(idle)}):")
@@ -525,7 +534,7 @@ def cmd_task(args):
         return tasks.deliver(store, actor, args.id, args.conclusion, args.limitations, L(args.outputs),
                              args.reusable, args.note)
     if a == "accept":
-        return tasks.accept(store, actor, args.id, args.force, args.reason)
+        return tasks.accept(store, actor, args.id)
     if a == "return":
         return tasks.return_task(store, actor, args.id, args.reason)
     if a == "check":
@@ -903,9 +912,6 @@ def build_parser() -> argparse.ArgumentParser:
         ss.add_parser(name).add_argument("id")
     s = ss.add_parser("accept")
     s.add_argument("id")
-    s.add_argument("--force", action="store_true", help="move the mainline although the tests on the merge commit "
-                                                        "fail (with --reason; flagged)")
-    s.add_argument("--reason")
     s = ss.add_parser("release")
     s.add_argument("id")
     for name in ("cancel", "return"):

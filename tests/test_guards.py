@@ -1,7 +1,7 @@
 """What the records refuse, so that the mainline, the evidence and the verdicts rest on what was reviewed and tested:
-the accepted code is the delivered code, a test pass is that of the current test at that commit, a merge test
-decides only its own merge commit, a result is checked against the design its run was registered with, a known
-finding blocks every new evidence attempt, and a verdict is final only for the statement it was reviewed for."""
+the accepted code is the delivered code, a test pass is that of the current test at that commit, a result is
+checked against the design its run was registered with, a known finding blocks every new evidence attempt, and a
+verdict is final only for the statement it was reviewed for."""
 
 import json
 
@@ -63,33 +63,6 @@ def _job_tests(project) -> None:
     config = yaml.safe_load(path.read_text())
     config.setdefault("compute", {})["tests"] = "job"
     path.write_text(yaml.safe_dump(config, sort_keys=False))
-
-
-def test_a_merge_test_job_decides_only_its_own_merge_commit(project, rl, monkeypatch):
-    flow.delivered(project, rl)
-    s = "scientist-H1"
-    _job_tests(project)
-    from smooth_research.project import find_project
-    from smooth_research.store import Store
-    project = Store(find_project(), "test")
-    out = ok(rl("task", "accept", "T-0002", who=s))
-    assert "run its tests as a short job" in out
-    top = gitops.top(project.project)
-    main_before = git(top, "rev-parse", "HEAD")
-    code, _, err = rl("run", "register", "--task", "T-0002", "--request-id", "m0", "--purpose", "merge-test",
-                      "--minutes", "5", "--commit", main_before, who=s)
-    assert code == 1 and "tests its merge commit" in err
-    out = ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m1", "--purpose", "merge-test",
-                "--minutes", "5", who=s))
-    att = json.loads(out)["attempt"]
-    # the end comes through an observation, not the executor's delivery: acceptance still finishes
-    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who=s))
-    with project.read() as tx:
-        task = tx.require("T-0002")
-    assert task["state"] == "accepted" and git(top, "rev-parse", "HEAD") == task["merge_commit"]
-    ok(rl("run", "ended", "--attempt", att, "--outcome", "success"))  # again: nothing more happens
-    with project.read() as tx:
-        assert len([e for e in tx.all("Event", entity_id="T-0002") if e["type"] == "task.accepted"]) == 1
 
 
 def test_a_run_that_names_only_its_arm_runs_the_arm_and_a_split_is_always_checked():
@@ -193,34 +166,6 @@ def test_one_accounting_record_over_two_attempts_counts_once(project, rl):
         assert usage_view.task_usage(tx, tx.require("T-0002"))["used"] == {"gpu_hours": 3.0}
 
 
-def test_a_new_acceptance_is_not_decided_by_the_test_job_of_an_earlier_one(project, rl):
-    flow.delivered(project, rl)
-    s = "scientist-H1"
-    _job_tests(project)
-    from smooth_research import tasks
-    from smooth_research.project import find_project
-    from smooth_research.store import Store
-    project = Store(find_project(), "test")
-    ok(rl("task", "accept", "T-0002", who=s))
-    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m1", "--purpose",
-                           "merge-test", "--minutes", "5", who=s)))["attempt"]
-    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "failed", who=s))
-    with project.read() as tx:
-        assert tx.require("T-0002")["merge_state"] == "conflict"
-    ok(rl("task", "accept", "T-0002", who=s))  # a second acceptance of the same delivery
-    assert tasks.reconcile_merges(project) == []  # the old failed job does not decide it
-    with project.read() as tx:
-        assert tx.require("T-0002")["state"] == "merging"
-    att2 = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m2", "--purpose",
-                            "merge-test", "--minutes", "5", who=s)))["attempt"]
-    ok(rl("run", "record", "--attempt", att2, "--state", "ended", "--outcome", "success", who=s))
-    with project.read() as tx:
-        assert tx.require("T-0002")["state"] == "accepted"
-    # the first request again returns what it made, though the task is no longer merging
-    assert "duplicate request" in ok(rl("run", "register", "--task", "T-0002", "--request-id", "m1", "--purpose",
-                                        "merge-test", "--minutes", "5", who=s))
-
-
 def test_a_delivery_already_on_the_mainline_is_accepted_without_a_merge(project, rl):
     flow.delivered(project, rl)
     s = "scientist-H1"
@@ -286,29 +231,7 @@ def test_a_null_config_is_not_a_reported_config(project, rl):
     assert "unverified" in json.loads(out)["summary"]
 
 
-def test_a_pending_candidate_has_a_branch_until_its_acceptance_ends(project, rl):
-    flow.delivered(project, rl)
-    s = "scientist-H1"
-    _job_tests(project)
-    from smooth_research.project import find_project
-    from smooth_research.store import Store
-    project = Store(find_project(), "test")
-    top = gitops.top(project.project)
-    (top / "other.txt").write_text("main moved\n")  # so the candidate is a new merge commit
-    git(top, "add", "-A")
-    git(top, "commit", "-qm", "main moves on")
-    ok(rl("task", "accept", "T-0002", who=s))
-    with project.read() as tx:
-        cand = tx.require("T-0002")["merge_commit"]
-    assert gitops.candidate_refs(project.project) == {"T-0002": cand}
-    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m", "--purpose",
-                           "merge-test", "--minutes", "5", who=s)))["attempt"]
-    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who=s))
-    assert gitops.candidate_refs(project.project) == {}
-
-
 def test_an_acceptance_interrupted_after_the_mainline_moved_is_finished_as_tested(project, rl):
-    from smooth_research import tasks
     flow.delivered(project, rl)
     top = gitops.top(project.project)
     with project.read() as tx:
@@ -320,10 +243,15 @@ def test_an_acceptance_interrupted_after_the_mainline_moved_is_finished_as_teste
     (top / "later.txt").write_text("another task merged since\n")
     git(top, "add", "-A")
     git(top, "commit", "-qm", "later work on main")
-    assert any("T-0002" in x for x in tasks.reconcile_merges(project))
+    assert "acceptance-unfinished" in flow.types(project, "scientist-H1")
+    out = ok(rl("task", "accept", "T-0002", who="scientist-H1"))
+    assert "accepted" in out
     with project.read() as tx:
         task = tx.require("T-0002")
-    assert task["state"] == "accepted" and task["merge_commit"] == commit
+        [event] = [e for e in tx.all("Event", entity_id="T-0002") if e["type"] == "task.accepted"]
+    assert task["state"] == "accepted" and task["merge_commit"] == commit  # kept, though main moved on since
+    assert event["summary"].startswith("finished after an interruption")
+    assert "acceptance-unfinished" not in flow.types(project, "scientist-H1")
 
 
 def test_an_acceptance_on_an_old_reading_of_the_task_is_refused(project, rl):
@@ -337,7 +265,7 @@ def test_an_acceptance_on_an_old_reading_of_the_task_is_refused(project, rl):
     import pytest
     from smooth_research.util import RLError
     with pytest.raises(RLError, match="changed since you read it"):
-        tasks._merge(project, "T-0002", run_tests=True, seen=seen)
+        tasks._merge(project, "T-0002", seen, "scientist-H1", "merged by hand")
 
 
 def test_one_test_job_gives_one_result(project, rl):
@@ -398,36 +326,6 @@ def test_a_draft_changed_after_its_review_needs_a_new_review(project, rl):
 
 
 
-def test_a_failure_in_the_same_second_as_the_pass_needs_another_pass():
-    from smooth_research.tasks import passed_at
-    t = {"tests": [{"commit": "c", "command": "x", "outcome": "fail", "at": "2026-11-25T01:00:00+00:00"},
-                   {"commit": "c", "command": "x", "outcome": "pass", "at": "2026-11-25T01:00:00+00:00"}]}
-    assert not passed_at(t, "c", "x")
-
-
-def test_recovery_waits_for_a_merge_test_still_out(project, rl):
-    from smooth_research import tasks
-    flow.delivered(project, rl)
-    s = "scientist-H1"
-    _job_tests(project)
-    from smooth_research.project import find_project
-    from smooth_research.store import Store
-    project = Store(find_project(), "test")
-    top = gitops.top(project.project)
-    (top / "other.txt").write_text("main moved\n")
-    git(top, "add", "-A")
-    git(top, "commit", "-qm", "main moves on")
-    ok(rl("task", "accept", "T-0002", who=s))
-    ok(rl("run", "register", "--task", "T-0002", "--request-id", "m", "--purpose", "merge-test", "--minutes", "5",
-          who=s))
-    with project.read() as tx:
-        cand = tx.require("T-0002")["merge_commit"]
-    git(top, "merge", "-q", "--ff-only", cand)  # the candidate reached main some other way
-    assert tasks.reconcile_merges(project) == []
-    with project.read() as tx:
-        assert tx.require("T-0002")["state"] == "merging"
-
-
 def test_candidate_branches_follow_the_records(project, rl):
     from smooth_research import tasks
     flow.delivered(project, rl)
@@ -435,30 +333,13 @@ def test_candidate_branches_follow_the_records(project, rl):
     head = git(top, "rev-parse", "HEAD")
     git(top, "branch", gitops.candidate_branch(project.project, "T-0098"), head)  # left by a stopped process
     git(top, "branch", "sr-accept/otherproj/T-0002", head)  # another project's: never touched
-    with project.write() as tx:  # an acceptance recorded, its branch never made
+    with project.write() as tx:  # an older acceptance recorded, its job out, its branch never made
         tx.update("T-0002", {"state": "merging", "merge_state": "merging", "merge_commit": head})
+    flow.legacy_merge_test(project, "T-0002", head)
     assert tasks.repair_candidates(project)
     assert gitops.candidate_refs(project.project) == {"T-0002": head}
     assert git(top, "rev-parse", "sr-accept/otherproj/T-0002") == head
     assert not tasks.repair_candidates(project)  # nothing to repair: nothing written
-
-
-def test_a_waiting_merge_test_is_someones_item(project, rl):
-    flow.delivered(project, rl)
-    s = "scientist-H1"
-    _job_tests(project)
-    from smooth_research.project import find_project
-    from smooth_research.store import Store
-    project = Store(find_project(), "test")
-    top = gitops.top(project.project)
-    (top / "other.txt").write_text("main moved\n")
-    git(top, "add", "-A")
-    git(top, "commit", "-qm", "main moves on")
-    ok(rl("task", "accept", "T-0002", who=s))
-    assert "merge-test" in flow.types(project, s)
-    ok(rl("run", "register", "--task", "T-0002", "--request-id", "m", "--purpose", "merge-test", "--minutes", "5",
-          who=s))
-    assert "merge-test" not in flow.types(project, s)
 
 
 def test_a_test_credits_the_design_it_read(project, rl):
@@ -471,32 +352,21 @@ def test_a_test_credits_the_design_it_read(project, rl):
     assert task["tests"][-1]["design"].startswith("E-0001@1#")
 
 
-def test_results_are_ordered_as_instants_whatever_their_offset():
-    from smooth_research.tasks import passed_at
-    t = {"tests": [{"commit": "c", "command": "x", "outcome": "fail", "at": "2026-11-25T10:01:00+00:00"},
-                   {"commit": "c", "command": "x", "outcome": "pass", "at": "2026-11-25T19:00:00+09:00"}]}
-    assert not passed_at(t, "c", "x")  # the pass was at 10:00 UTC, before the failure
-
-
-def test_a_running_merge_test_can_be_overdue(project, rl):
+def test_an_older_merge_test_job_still_out_can_be_overdue_and_its_end_moves_nothing(project, rl):
+    """llm-opt bugfix design 1.5: an older acceptance's job ends like any job, reported to its submitter."""
     flow.delivered(project, rl)
     s = "scientist-H1"
-    _job_tests(project)
-    from smooth_research.project import find_project
-    from smooth_research.store import Store
-    project = Store(find_project(), "test")
     top = gitops.top(project.project)
-    (top / "other.txt").write_text("main moved\n")
-    git(top, "add", "-A")
-    git(top, "commit", "-qm", "main moves on")
-    ok(rl("task", "accept", "T-0002", who=s))
-    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m", "--purpose",
-                           "merge-test", "--minutes", "5", who=s)))["attempt"]
-    ok(rl("run", "record", "--attempt", att, "--state", "running", who=s))
+    before = git(top, "rev-parse", "HEAD")
+    att = flow.legacy_merge_test(project, "T-0002", before)
     with project.write() as tx:
         tx.update(att, {"expected_end": "2026-01-01T00:00:00+00:00"})
     assert "job-overdue" in flow.types(project, s)
-
+    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who=s))
+    assert "job-ended" in flow.types(project, s)
+    with project.read() as tx:
+        assert tx.require("T-0002")["state"] == "delivered"
+    assert git(top, "rev-parse", "HEAD") == before
 
 def test_a_researchers_passed_review_wakes_the_researcher(project, rl):
     flow.dispatched(project, rl)
@@ -529,14 +399,13 @@ def test_compute_sync_publishes_the_candidates_the_records_wait_on_and_retires_t
     (top / "other.txt").write_text("main moved\n")
     git(top, "add", "-A")
     git(top, "commit", "-qm", "main moves on")
-    ok(rl("task", "accept", "T-0002", who="scientist-H1"))
-    with project.read() as tx:
-        cand = tx.require("T-0002")["merge_commit"]
+    cand = git(top, "rev-parse", "HEAD")
+    att = flow.legacy_merge_test(project, "T-0002", cand)  # an older acceptance's job, still out
     gitops.git(top, "branch", gitops.candidate_branch(project.project, "T-0098"), cand)  # a stray local branch
     ok(rl("compute", "sync", who="scientist-H1"))
     remote = git(tmp_path, "--git-dir", str(origin), "for-each-ref", "--format=%(refname:short) %(objectname)")
     assert remote.count("sr-accept/") == 1 and f"/T-0002 {cand}" in remote
-    ok(rl("task", "cancel", "T-0002", "--reason", "no longer needed", who="scientist-H1"))
+    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who="scientist-H1"))
     ok(rl("compute", "sync", who="scientist-H1"))
     remote = git(tmp_path, "--git-dir", str(origin), "for-each-ref", "--format=%(refname:short)")
     assert "sr-accept/" not in remote
@@ -564,20 +433,19 @@ def test_candidates_go_to_the_push_destination_and_a_changed_branch_there_is_lef
     (top / "other.txt").write_text("main moved\n")
     git(top, "add", "-A")
     git(top, "commit", "-qm", "main moves on")
-    ok(rl("task", "accept", "T-0002", who="scientist-H1"))
-    with project.read() as tx:
-        cand = tx.require("T-0002")["merge_commit"]
+    cand = git(top, "rev-parse", "HEAD")
+    att = flow.legacy_merge_test(project, "T-0002", cand)
     ok(rl("compute", "sync", who="scientist-H1"))
     refs = lambda bare: git(tmp_path, "--git-dir", str(bare), "for-each-ref", "--format=%(refname) %(objectname)")
     assert f"/T-0002 {cand}" in refs(push) and "sr-accept/" not in refs(fetch)
     branch = "refs/heads/" + gitops.candidate_branch(project.project, "T-0002")
     # another writer moved the branch at the destination after this sync listed it: the lease refuses the removal
-    ok(rl("task", "cancel", "T-0002", "--reason", "no longer needed", who="scientist-H1"))
+    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who="scientist-H1"))
     real = compute._listed
 
     def moved_after_listing(checkout, url, prefix):
         found = real(checkout, url, prefix)
-        git(tmp_path, "--git-dir", str(push), "update-ref", branch, git(top, "rev-parse", "HEAD"))
+        git(tmp_path, "--git-dir", str(push), "update-ref", branch, git(top, "rev-parse", "HEAD~1"))
         return found
     lines, problems = [], []
     compute._listed = moved_after_listing
@@ -609,72 +477,6 @@ def test_a_draft_edited_and_restored_while_its_test_runs_is_not_credited(project
     monkeypatch.setattr(tasks, "run_check", edit_meanwhile)
     code, _, err = rl("task", "test", "T-0002", who="scientist-H1")
     assert code == 3 and "changed while the test ran" in err
-
-
-def test_an_attempt_corrected_to_running_during_the_failure_decision_does_not_reject_its_round(project, rl,
-                                                                                              monkeypatch):
-    from smooth_research import tasks
-    flow.delivered(project, rl)
-    s = "scientist-H1"
-    _job_tests(project)
-    from smooth_research.project import find_project
-    from smooth_research.store import Store
-    project = Store(find_project(), "test")
-    top = gitops.top(project.project)
-    (top / "other.txt").write_text("main moved\n")
-    git(top, "add", "-A")
-    git(top, "commit", "-qm", "main moves on")
-    main = git(top, "rev-parse", "HEAD")
-    ok(rl("task", "accept", "T-0002", who=s))
-    run = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m1", "--purpose",
-                           "merge-test", "--minutes", "5", who=s)))
-    real = tasks._advance
-
-    def corrected_meanwhile(*args, **kw):  # the failure was read; a correction lands before the decision
-        with project.write() as tx:
-            tx.update(run["attempt"], {"execution_state": "running", "outcome": "unknown", "closed_at": None})
-        monkeypatch.setattr(tasks, "_advance", real)
-        return real(*args, **kw)
-    monkeypatch.setattr(tasks, "_advance", corrected_meanwhile)
-    ok(rl("run", "record", "--attempt", run["attempt"], "--state", "ended", "--outcome", "failed", who=s))
-    with project.read() as tx:
-        task = tx.require("T-0002")
-        version = tx.meta()["data_version"]
-    assert task["state"] == "merging" and task["merge_state"] == "merging"
-    assert tasks.reconcile_merges(project) == [] and tasks.reconcile_merges(project) == []
-    with project.read() as tx:
-        assert tx.meta()["data_version"] == version  # beats with nothing to decide write nothing
-    with project.write() as tx:  # it ends well after all
-        tx.update(run["attempt"], {"execution_state": "ended", "outcome": "success"})
-    tasks.finish_merge(project, run["attempt"])
-    with project.read() as tx:
-        assert tx.require("T-0002")["state"] == "accepted"
-    assert git(top, "rev-parse", "HEAD") != main
-
-
-def test_one_passed_attempt_waits_for_the_rest_of_its_round(project, rl):
-    flow.delivered(project, rl)
-    s = "scientist-H1"
-    _job_tests(project)
-    from smooth_research.project import find_project
-    from smooth_research.store import Store
-    project = Store(find_project(), "test")
-    top = gitops.top(project.project)
-    (top / "other.txt").write_text("main moved\n")
-    git(top, "add", "-A")
-    git(top, "commit", "-qm", "main moves on")
-    main = git(top, "rev-parse", "HEAD")
-    ok(rl("task", "accept", "T-0002", who=s))
-    run = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m1", "--purpose",
-                           "merge-test", "--minutes", "5", who=s)))
-    retry = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m2", "--purpose",
-                             "merge-test", "--minutes", "5", "--run", run["run"], who=s)))
-    out = ok(rl("run", "record", "--attempt", run["attempt"], "--state", "ended", "--outcome", "success", who=s))
-    assert git(top, "rev-parse", "HEAD") == main and "error" not in out.lower()
-    ok(rl("run", "record", "--attempt", retry["attempt"], "--state", "ended", "--outcome", "failed", who=s))
-    with project.read() as tx:
-        assert tx.require("T-0002")["merge_state"] == "conflict"
-    assert git(top, "rev-parse", "HEAD") == main
 
 
 def test_a_manifest_with_top_level_arm_keys_is_warned_about_when_tested(project, rl):
@@ -732,9 +534,8 @@ def test_candidates_reach_every_push_destination_and_no_credential_is_printed(pr
     (top / "other.txt").write_text("main moved\n")
     git(top, "add", "-A")
     git(top, "commit", "-qm", "main moves on")
-    ok(rl("task", "accept", "T-0002", who="scientist-H1"))
-    with project.read() as tx:
-        cand = tx.require("T-0002")["merge_commit"]
+    cand = git(top, "rev-parse", "HEAD")
+    flow.legacy_merge_test(project, "T-0002", cand)
     lines, problems = [], []
     compute._push_candidates(project, project.project.checkout, "origin", lines, problems)
     assert problems == []

@@ -306,6 +306,7 @@ def test_end_to_end_without_the_observer_prep_and_execute_at_once(project, rl):
     (prep / "data.txt").write_text("0\n")
     git(prep, "add", "-A")
     git(prep, "commit", "-qm", "data")
+    ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "data.txt written", "--limitations", "one seed", "--outputs",
           "data.txt", who="researcher-T-0002"))
     assert "task-conclusion" in types(project, s)
@@ -353,6 +354,7 @@ def test_end_to_end_without_the_observer_prep_and_execute_at_once(project, rl):
           "--results", ",".join(results), who=r))
     git(wt, "add", "research/work/T-0003")
     git(wt, "commit", "-qm", "results")
+    ok(rl("task", "test", "T-0003", who=r))
     ok(rl("task", "deliver", "T-0003", "--conclusion", "mean3 lowers the error (EV-0001)", "--limitations",
           "one seed", "--outputs", "research/work/T-0003/mean3-0.json", who=r))
     ok(rl("task", "accept", "T-0003", who=s))

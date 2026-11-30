@@ -102,6 +102,7 @@ def test_a_released_task_waiting_on_its_prerequisite_is_handed_on_when_it_is_acc
     with project.read() as tx:
         assert tx.require("T-0002")["state"] == "open" and not tx.require("T-0002").get("holder")
     commit_in(project, "T-0001")
+    ok(rl("task", "test", "T-0001", who="researcher-T-0001"))  # before delivering: its done check passes there
     out = ok(rl("task", "deliver", "T-0001", "--conclusion", "a", "--limitations", "none", who="researcher-T-0001"))
     assert "accepted and merged" in out and "T-0002 goes to researcher-T-0002" in out
     with project.read() as tx:
@@ -201,25 +202,24 @@ def test_scientist_T_0002_recheck_not_retargetable_outside_work_dir(project, rl)
     assert "delivered" in out
 
 
-def test_force_moves_the_mainline_past_failing_tests_with_a_reason(project, rl):
+def test_an_untested_delivery_merges_and_is_flagged_and_force_is_gone(project, rl):
+    """llm-opt bugfix design 1.3, 1.4: acceptance runs no test and none stops it; the merge commit without a passing
+    test is flagged untested and its acceptor has the merge-check to-do."""
     released(project, rl)
     s = "scientist-H1"
     ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check",
           "test -f must-exist.txt", who=s))
     ok(rl("task", "dispatch", "T-0002", who=s))
     commit_in(project, "T-0002")
-    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who="researcher-T-0002"))
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who="researcher-T-0002"))
+    assert "flag: [done-check]" in out
     out = ok(rl("task", "accept", "T-0002", who=s))
-    assert "NOT merged" in out and "--force" in out
-    with project.read() as tx:
-        assert tx.require("T-0002")["state"] == "delivered"
-    code, _, err = rl("task", "accept", "T-0002", "--force", who=s)
-    assert code == 1 and "--reason" in err
-    out = ok(rl("task", "accept", "T-0002", "--force", "--reason", "the check needs the cluster", who=s))
-    assert "past failing tests" in out and "flag: [force]" in out
+    assert "accepted and merged" in out and "[untested]" in out
     with project.read() as tx:
         assert tx.require("T-0002")["state"] == "accepted"
-
+    assert "merge-check" in types(project, s)
+    with pytest.raises(SystemExit):  # no such option any more
+        rl("task", "accept", "T-0002", "--force", who=s)
 
 def test_a_takeover_is_recorded_and_the_earlier_holder_is_told(project, rl):
     released(project, rl)

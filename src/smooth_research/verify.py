@@ -14,6 +14,9 @@ from .usage_view import usage_line
 from .util import RLError
 
 
+UNKNOWN = "unknown from these records"
+
+
 def _safe(fn, *args, default: str = "unknown") -> str:
     try:
         return fn(*args)
@@ -21,14 +24,62 @@ def _safe(fn, *args, default: str = "unknown") -> str:
         return f"{default} ({exc.message[:80]})"
 
 
+def acceptance_text(tx: Tx, task: dict) -> str:
+    """Who accepted a task and how, from its last task.accepted event (llm-opt bugfix design 3); the holder is shown
+    apart, since the one who delivered is not the one who accepted."""
+    events = [e for e in tx.all("Event", entity_id=task["id"]) if e["type"] == "task.accepted"]
+    if not events:
+        return "accepted"
+    e = events[-1]
+    text, who, at = e.get("summary") or "", e.get("actor") or "?", (e.get("created_at") or "")[11:16]
+    sha = text.rsplit(" at ", 1)[-1].split()[0] if " at " in text else "?"
+    if text.startswith("merged by hand"):
+        return f"accepted by {who} ({at}, merged {sha})"
+    if text.startswith("merged automatically on delivery"):
+        return f"accepted automatically on delivery ({at}, merged {sha})"
+    if text.startswith("finished after an interruption"):
+        return f"accepted (finished after an interruption by {who}, {at}, merged {sha})"
+    if text.startswith("merged at "):  # older records: a hand acceptance and an automatic one read alike
+        return f"accepted ({text}), recorded by {who}"
+    return f"accepted ({text})" + (f", recorded by {who}" if who else "")
+
+
+def mainline_text(tx: Tx, project: Project, task: dict) -> str | None:
+    """How the commit the mainline moved to stands with the task's tests (llm-opt bugfix design 3), or None before
+    an acceptance."""
+    if task["state"] != "accepted" or not task.get("merge_commit"):
+        return None
+    from .tasks import merge_flag, merge_state, test_state
+    if merge_flag(task):
+        state = merge_state(tx, project, task)
+        if state is None or state.outcome == "unknown":
+            return UNKNOWN
+        if state.outcome == "pass":
+            return f"merge {state.commit[:12]} " + state.text()
+        if state.outcome == "fail":
+            return f"merge test FAILED on the mainline: {state.text()} (merge-failed)"
+        return f"merge {merge_flag(task)['about']['commit'][:12]} not tested (flag untested)"
+    accepted = [e for e in tx.all("Event", entity_id=task["id"]) if e["type"] == "task.accepted"]
+    newer = accepted and any(e["type"] == "task.merging" for e in tx.all("Event", entity_id=task["id"])
+                             if (e.get("summary") or "").startswith("merge commit "))
+    if not newer:
+        return "merge test result not recorded (older acceptance)"
+    state = test_state(tx, project, task, task["merge_commit"])
+    if state.outcome == "unknown":
+        return UNKNOWN
+    return f"merge {task['merge_commit'][:12]} " + (state.text() if state.record else "held the delivery already")
+
+
 def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
-    """9.2: for an execute or prep task."""
+    """9.2: for an execute or prep task. Every line that needs git says it does not know when git cannot say (a
+    snapshot of records only), and the others are written all the same."""
     tid = task["id"]
     tip = task.get("delivered_commit")
     base = task.get("design_commit")
-    head = f"{tid} {task['state']}" + (f" by {task['holder']}" if task.get("holder") else "")
+    head = f"{tid} " + (acceptance_text(tx, task) if task["state"] == "accepted" else task["state"]) \
+        + (f" · held by {task['holder']}" if task.get("holder") else "")
     if task.get("branch"):
-        n = gitops.commits_after(project, base, tip) if base and tip else 0
+        n = _safe(lambda: str(gitops.commits_after(project, base, tip)), default=UNKNOWN) if base and tip else None
         head += f" · branch {task['branch']}" + (f", {n} commit(s) after design {base[:9]}" if base else "")
     lines = [head]
     attempts = [a for r in tx.all("Run", task_id=tid) for a in tx.all("Attempt", run_id=r["id"])]
@@ -60,45 +111,51 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
     exp = task_design(tx, tid) if task["kind"] == "execute" else None  # as handed over to this task
     if exp and base and tip:
         units = list(exp.get("protected") or [])
-        changed = _safe(lambda: ", ".join(gitops.protected_changes(project, base, tip, units)) or "")
-        if changed:
-            stats = "; ".join(f"{u} {gitops.diffstat(project, base, tip, u)}" for u in changed.split(", "))
-            rechecked = [r["id"] for r in rounds if any(p.get("commit") == tip for p in r.get("passes") or [])]
-            lines.append(f"protected  {stats} changed after design"
-                         + (f", rechecked in {', '.join(rechecked)}" if rechecked else ", NOT rechecked"))
-        else:
-            lines.append("protected  unchanged since design")
-        from .research import design_key
-        from .tasks import passed_at, test_runs
-        command = exp.get("semantic_tests")
-        runs = test_runs(task, tip, command, design_key(exp))
-        state = "not recorded" if not runs else "passed" if passed_at(task, tip, command, design_key(exp)) \
-            else "FAILED (latest run, or a failure as late as the pass)"
-        lines.append(f"tests      semantic tests {state} at the delivered commit ({command})")
+        try:
+            changed = gitops.protected_changes(project, base, tip, units)
+            if changed:
+                stats = "; ".join(f"{u} {gitops.diffstat(project, base, tip, u)}" for u in changed)
+                rechecked = [r["id"] for r in rounds if any(p.get("commit") == tip for p in r.get("passes") or [])]
+                lines.append(f"protected  {stats} changed after design"
+                             + (f", rechecked in {', '.join(rechecked)}" if rechecked else ", NOT rechecked"))
+            else:
+                lines.append("protected  unchanged since design")
+        except RLError:
+            lines.append(f"protected  {UNKNOWN}")
+
         def on_main() -> str:
             main = gitops.mainline(project)
             fork = gitops.git(gitops.top(project), "merge-base", base, main, check=False)
-            return ", ".join(gitops.protected_changes(project, fork, main, units)) if fork else ""
-        main_changed = _safe(on_main)
-        lines.append("mainline   protected scope " + (f"changed on the mainline since design: {main_changed}"
-                                                       if main_changed else "unchanged on the mainline since design"))
+            found = ", ".join(gitops.protected_changes(project, fork, main, units)) if fork else ""
+            return (f"changed on the mainline since design: {found}" if found
+                    else "unchanged on the mainline since design")
+        lines.append("protected  on the mainline: " + _safe(on_main, default=UNKNOWN))
+    if tip and task["kind"] in ("execute", "prep"):
+        from .tasks import test_command, test_state
+        what = "semantic tests" if task["kind"] == "execute" else "done check"
+        lines.append(f"tests      {what} at the delivered commit: {test_state(tx, project, task, tip).text()} "
+                     f"({test_command(tx, task)})")
+    main_line = mainline_text(tx, project, task)
+    if main_line:
+        lines.append(f"mainline   {main_line}")
     lines.append("usage      " + usage_line(tx, task))
     outputs = task.get("outputs") or []
     lines.append(f"outputs    {len(outputs)} registered" + (f": {', '.join(o['path'] for o in outputs[:4])}"
                                                             + (" ..." if len(outputs) > 4 else "") if outputs else ""))
     if task.get("merge_state"):
         lines.append(f"merge      {task['merge_state']}" + (f": {task['merge_note']}" if task.get("merge_note") else ""))
-    lines += _flag_lines(task)
+    lines += _flag_lines(tx, project, task)
     return lines
 
 
-def _flag_lines(*recs: dict) -> list[str]:
-    """The process flags of the records (5.1): what was not done by the process, for the one who reads on."""
-    from .flags import line
-    return [f"flag       {r['id']} {line(f)}" for r in recs for f in r.get("flags") or []]
+def _flag_lines(tx: Tx, project: Project | None, *recs: dict) -> list[str]:
+    """The process flags of the records (5.1): what was not done by the process, for the one who reads on; each
+    one settled since says so (llm-opt bugfix design 5.3)."""
+    from .flags import line, settled
+    return [f"flag       {r['id']} {line(f, settled(tx, project, r, f))}" for r in recs for f in r.get("flags") or []]
 
 
-def hypothesis_lines(tx: Tx, task: dict) -> list[str]:
+def hypothesis_lines(tx: Tx, task: dict, project: Project | None = None) -> list[str]:
     """9.3: for a hypothesis task the coordinator receives."""
     hyps = [tx.require(e["id"]) for e in tx.out(task["id"], "targets") if e["id"].startswith("H-")]
     decs = [d for d in tx.all("Decision", task_id=task["id"]) if d["kind"] in ("verdict", "stop")]
@@ -153,5 +210,6 @@ def hypothesis_lines(tx: Tx, task: dict) -> list[str]:
     proposed = [p for p in proposed if p["disposition"] == "candidate"]
     if proposed:
         lines.append("next         proposed children " + ", ".join(p["id"] for p in proposed))
-    lines += _flag_lines(task, *hyps, *decs, *kids)
+    lines += _flag_lines(tx, project if project is not None else getattr(tx, "project", None),
+                         task, *hyps, *decs, *kids)
     return lines

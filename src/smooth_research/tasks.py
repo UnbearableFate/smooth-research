@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import shlex
 import subprocess
-from datetime import datetime, timezone
+from dataclasses import dataclass
 
 from . import documents, flags, gitops, manifest
 from .flags import Flags
@@ -303,8 +303,6 @@ def cancel(store: Store, actor: Actor, tid: str, reason: str) -> dict:
         tx.update(tid, {"state": "cancelled", "cancel_reason": reason, "revision": task["revision"] + 1})
         fl.write(tx, tid)
         tx.event("task.cancelled", tid, reason)
-        if task["state"] == "merging":  # the acceptance it abandons
-            sync_candidates(tx, store)
         # the tasks that waited on it and now wait on nothing: their holder goes on without it, or their creator
         # dispatches, claims or cancels one not started (nothing is handed on here: the choice is theirs)
         freed = [d for d in (tx.require(e["id"]) for e in tx.inc(tid, "depends_on"))
@@ -347,11 +345,13 @@ def test_target(tx: Tx, task: dict) -> tuple[str | None, str | None]:
 def run_check(store: Store, task_id: str, command: str, cwd=None) -> tuple[bool, str]:
     where = cwd or gitops.checkout_in(store.project, task_id)
     try:
-        out = subprocess.run(command, shell=True, cwd=where, capture_output=True, text=True, timeout=1800,
-                             env=_check_env(store))
+        # one stream in the order it was written: a test runner's summary, written last, stays at the end (an
+        # installer's log on stderr no longer follows it, llm-opt bugfix design 1.1)
+        out = subprocess.run(command, shell=True, cwd=where, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, timeout=1800, env=_check_env(store))
     except subprocess.TimeoutExpired:
         return False, "timed out after 30 minutes"
-    tail = (out.stdout + out.stderr).strip().splitlines()[-6:]
+    tail = (out.stdout or "").strip().splitlines()[-6:]
     return out.returncode == 0, " | ".join(tail)[-400:]
 
 
@@ -408,6 +408,13 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             command, design = test_target(tx, tx.require(tid, "Task"))
         ok, detail = run_check(store, tid, command)
         when = now_utc()
+        # what ran is the commit only if the worktree stayed there (llm-opt 008: it was edited during a test)
+        if gitops.head(store.project, tid) != at or gitops.dirty(store.project, tid):
+            raise RLError("CONFLICT", f"{tid}'s worktree changed while the test ran (its HEAD or tracked files): this "
+                                      f"result is not of {at[:12]}, so nothing was recorded; test again")
+    tip = gitops.mainline_tip(store.project)  # a result at the mainline's tip counts for a merge check (1.3)
+    with store.read() as tx:
+        before = merge_state(tx, store.project, tx.require(tid, "Task"))
     with store.write() as tx:
         task = tx.require(tid, "Task")
         outcome = "pass" if ok else "fail"
@@ -422,13 +429,29 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
                     "summary": f"{tid}: {attempt}'s result ({outcome}) is recorded already"}
         tests = list(task.get("tests") or []) + [{"commit": at, "command": command, "outcome": outcome, "at": when,
                                                   "by": actor.name, "detail": detail, "design": design,
-                                                  **({"attempt": attempt} if attempt else {})}]
+                                                  **({"attempt": attempt} if attempt else {}),
+                                                  **({"mainline": tip} if tip else {})}]
         tx.update(tid, {"tests": tests})
         fl.write(tx, tid)
         tx.event("task.tested", tid, f"{'pass' if ok else 'fail'} at {at[:12]}: {command}")
-    return {**_result(tid, f"{tid} tests {'pass' if ok else 'FAIL'} at {at[:12]} ({command})"
-                      + ("" if ok else f": {detail}") + _manifest_note(store, tid, at), fl, warnings=warnings),
-            "passed": ok}
+        task = tx.require(tid, "Task")
+        after = merge_state(tx, store.project, task)
+    out = {**_result(tid, f"{tid} tests {'pass' if ok else 'FAIL'} at {at[:12]} ({command})"
+                     + ("" if ok else f": {detail}") + _manifest_note(store, tid, at), fl, warnings=warnings),
+           "passed": ok}
+    if after and before and (after.outcome, after.key) != (before.outcome, before.key):
+        if after.outcome == "pass":
+            out["summary"] += f"\nthe merge check of {tid} is done: {after.settled_text()}"
+            hint = worktree_hint(store, tid)
+            if hint:
+                out["next"] = list(out.get("next") or []) + hint
+        elif after.outcome == "fail":
+            to = decider(task)
+            out["summary"] += (f"\nthe mainline at {after.commit[:12]} fails {tid}'s tests: {to} opens a repair task "
+                               "or reverts the merge (merge-failed)")
+            if to != actor.name:  # a failure recorded by another reaches the acceptor without the observer
+                out["wake"] = [to]
+    return out
 
 
 def _manifest_note(store: Store, tid: str, commit: str) -> str:
@@ -464,14 +487,119 @@ def _instant(t: dict) -> float:
         return 0.0
 
 
-def passed_at(task: dict, commit: str, command: str | None, design: str | None = None) -> bool:
-    """The latest recorded run of this test command at this commit (for this experiment revision) passed: a later
-    failure, a changed command or a new revision needs a new pass."""
-    runs = test_runs(task, commit, command, design)
-    if not runs or runs[-1]["outcome"] != "pass":
-        return False
-    # a failure that cannot be put before the latest pass (ended in the same second) needs another pass
-    return not any(t["outcome"] != "pass" and _instant(t) >= _instant(runs[-1]) for t in runs)
+def _latest(runs: list[dict]) -> dict | None:
+    """The result that stands among runs (in the order they ended): the latest, unless a failure ended as late."""
+    if not runs:
+        return None
+    last = runs[-1]
+    late = [t for t in runs if t["outcome"] != "pass" and _instant(t) >= _instant(last)]
+    return late[-1] if late else last
+
+
+def _when(t: dict) -> str:
+    return (t.get("at") or "")[11:16] or "?"
+
+
+@dataclass
+class TestState:
+    """How a commit stands with a task's tests (llm-opt bugfix design 1.2): outcome pass | fail | none | unknown, the
+    record chosen, the commit it is of, and whether it was inferred from another commit with the same tree."""
+    outcome: str
+    record: dict | None = None
+    commit: str | None = None
+    inferred: bool = False
+    key: str | None = None  # what changes when another result decides (a merge check's to-do is news then)
+
+    def text(self) -> str:
+        r = self.record
+        if self.outcome == "unknown":
+            return "unknown from these records"
+        if not r:
+            return "not recorded"
+        what = "passed" if r["outcome"] == "pass" else "FAILED"
+        if self.inferred:
+            return f"same tree as {self.commit[:12]}, which {what} at {_when(r)} by {r.get('by') or '?'}"
+        return f"tested {r['outcome']} at {_when(r)} by {r.get('by') or '?'} ({(self.commit or '')[:12]})"
+
+    def settled_text(self) -> str:
+        r = self.record or {}
+        return (f"passed at {_when(r)} by {r.get('by') or '?'}" + (f" (same tree as {self.commit[:12]})"
+                                                                     if self.inferred else
+                                                                     f" at {(self.commit or '')[:12]}"))
+
+
+def _matching(tx: Tx, task: dict) -> list[dict]:
+    command, design = test_target(tx, task)
+    if not command:
+        return []
+    return [t for t in task.get("tests") or [] if t.get("command") == command
+            and (design is None or t.get("design") == design)]
+
+
+def test_state(tx: Tx, project, task: dict, commit: str | None) -> TestState:
+    """The one rule for which result counts (1.2): the latest result of the task's test command (an execute task's
+    for its design revision) at the commit itself, a failure as late as the latest pass winning; only when the
+    commit itself has none, the latest at a commit with the same tree, marked inferred (the tree says nothing of
+    submodules, untracked files or parents, so a failure at the commit is never covered by a pass elsewhere).
+    unknown when git cannot say (a snapshot of records only)."""
+    mine = _matching(tx, task)
+    if not commit or not mine:
+        return TestState("none")
+    exact = _latest(sorted([t for t in mine if t["commit"] == commit], key=_instant))
+    if exact:
+        return TestState(exact["outcome"], exact, commit, False, f"{commit}@{exact.get('at')}")
+    others = [t for t in mine if t["commit"] != commit]
+    if not others:
+        return TestState("none")
+    tree = gitops.tree_of(project, commit) if project is not None else None
+    if tree is None:
+        return TestState("unknown")
+    trees: dict[str, str | None] = {}
+    same = [t for t in others if trees.setdefault(t["commit"], gitops.tree_of(project, t["commit"])) == tree]
+    chosen = _latest(sorted(same, key=_instant))
+    if not chosen:
+        return TestState("none")
+    return TestState(chosen["outcome"], chosen, chosen["commit"], True, f"{chosen['commit']}@{chosen.get('at')}")
+
+
+def merge_flag(task: dict) -> dict | None:
+    """The untested flag an acceptance wrote on the merge commit the mainline moved to (about.kind merge)."""
+    found = [f for f in task.get("flags") or [] if f.get("code") == "untested"
+             and (f.get("about") or {}).get("kind") == "merge" and (f.get("about") or {}).get("commit")]
+    return found[-1] if found else None
+
+
+def merge_state(tx: Tx, project, task: dict) -> TestState | None:
+    """Where the merge check of an accepted task stands (1.3), or None when its acceptance left none: pass (done),
+    fail (merge-failed) or none (merge-check), unknown when git cannot say. What counts: the merge commit M by
+    test_state (a failure at M itself before any pass at a commit with its tree), and results at commits that
+    really were the mainline's tip later and hold M (another task's merge commit, or a result recorded while the
+    mainline was at that very commit). A repair branch's commits become ancestors of the mainline without having
+    been it, so their results do not count, before the repair is merged or after. The latest of these decides."""
+    f = merge_flag(task)
+    if not f or task.get("state") != "accepted":
+        return None
+    m = f["about"]["commit"]
+    first = test_state(tx, project, task, m)
+    found = [(first.record, first)] if first.record else []
+    tips = {t["merge_commit"] for t in tx.all("Task") if t["id"] != task["id"] and t.get("merge_commit")
+            and t.get("merge_state") == "merged"}
+    unsure = first.outcome == "unknown"
+    for t in _matching(tx, task):
+        if t["commit"] == m or not (t["commit"] in tips or t.get("mainline") == t["commit"]):
+            continue
+        holds = gitops.contains(project, m, t["commit"]) if project is not None else None
+        if holds is None:
+            unsure = True
+        elif holds:
+            found.append((t, TestState(t["outcome"], t, t["commit"], False, f"{t['commit']}@{t.get('at')}")))
+    if not found:
+        return TestState("unknown" if unsure else "none", commit=m, key=f"{m}:none")
+    order = sorted(found, key=lambda rs: _instant(rs[0]))
+    last = order[-1]
+    late = [rs for rs in order if rs[0]["outcome"] != "pass" and _instant(rs[0]) >= _instant(last[0])]
+    record, state = late[-1] if late else last
+    return state
 
 
 def review_flags(store: Store, tx: Tx, tid: str, commit: str, fl: Flags) -> None:
@@ -491,9 +619,8 @@ def answerer(tx: Tx, task: dict) -> str:
 
 
 def decider(task: dict) -> str:
-    """Who decides a delivery whose tests fail on the merge commit: the coordinator for a public preparation task
-    (accept it with --force or return it), else the one who receives its delivery. (A public one whose done check
-    fails at delivery goes to the one who receives it: the coordinator, or the scientist it was handed to.)"""
+    """Who accepts a task, finishes an interrupted acceptance and tests a merge commit nobody tested (llm-opt bugfix
+    design 1.3): the coordinator for a public preparation task, else the one who receives its delivery."""
     return "coordinator" if _public(task) else answerer(None, task)
 
 
@@ -570,7 +697,101 @@ def _after_accept(store: Store, tid: str) -> dict:
                     parent = tx.get(p["id"], "Hypothesis")
                     if parent and parent.get("composite"):
                         nxt.append(f"{parent['id']} is composite: once its children are settled, conclude it")
+    nxt += worktree_hint(store, tid)
     return {"wake": wake, "close": [tid], "next": nxt, "notes": notes}
+
+
+# -- the worktree after acceptance (009 design 2.3: guided, never removed by rl) ------------------------------
+
+
+def cleanup_waits(tx: Tx, project, task: dict) -> list[str]:
+    """What the records still have to do in an accepted task's worktree: its merge check, tasks under it not ended
+    or with a merge check open, jobs not ended, ended jobs whose results are not imported (a test job whose result
+    rl task test --record took counts as handled). Empty when the records know of nothing."""
+    waits = []
+    state = merge_state(tx, project, task)
+    if state and state.outcome in ("none", "unknown"):
+        waits.append(f"the merge check of {state.commit[:12]}")
+    elif state and state.outcome == "fail":
+        waits.append(f"the failed merge check at {state.commit[:12]}")
+    for e in tx.inc(task["id"], "part_of"):
+        kid = tx.require(e["id"])
+        if kid["state"] not in TASK_DONE:
+            waits.append(f"{kid['id']} ({kid['state']})")
+        else:
+            ks = merge_state(tx, project, kid)
+            if ks and ks.outcome != "pass":
+                waits.append(f"the merge check of {kid['id']}")
+    recorded = {t.get("attempt") for t in task.get("tests") or [] if t.get("attempt")}
+    for r in tx.all("Run", task_id=task["id"]):
+        for a in tx.all("Attempt", run_id=r["id"]):
+            if a["execution_state"] != "ended":
+                waits.append(f"job {a['id']} ({a['execution_state']})")
+            elif not a.get("handled_at") and a["result_status"] == "absent" and r.get("attempt_count", 1) <= a["index"] \
+                    and a["id"] not in recorded:
+                waits.append(f"the results of {a['id']} (rl run import-result, or rl run handled)")
+    return waits
+
+
+def worktree_hint(store: Store, tid: str) -> list[str]:
+    """The lines about an accepted task's worktree for its acceptor (009 design 2.3): what the records still have
+    to do there, or the command that removes it with what to look at first; the registered results read from it.
+    rl never removes it: whether nobody works there and nothing in it is needed only its acceptor can see."""
+    try:
+        with store.read() as tx:
+            task = tx.require(tid, "Task")
+            if task["state"] != "accepted" or not task.get("worktree"):
+                return []
+            path = gitops.worktree_path(store.project, tid)
+            if not path.is_dir():
+                return []
+            waits = cleanup_waits(tx, store.project, task)
+            read_here, maybe = _results_in(tx, store.project, task, path)
+    except RLError:
+        return []
+    out = []
+    if waits:
+        out.append(f"keep {tid}'s worktree {path} for now (the acceptor decides): still to do there: "
+                   + "; ".join(waits[:6]))
+    else:
+        out.append(f"{tid}'s worktree {path}: the records know of no merge check, job or result handling left there. "
+                   f"The acceptor decides whether to remove it: git worktree remove {path} (no --force; it removes "
+                   f"ignored files such as .venv too; first make sure no session or background process still works "
+                   f"there; the branch {gitops.branch_name(tid)} stays). If git refuses (submodules, changes, "
+                   "untracked files), look at the worktree and its submodules and keep what is needed")
+    if read_here:
+        out.append(f"registered results read from {tid}'s worktree (keep a copy elsewhere or confirm they are not "
+                   "needed): " + "; ".join(read_here[:8]))
+    if maybe:
+        out.append("results whose file may have been read from it at import (the record kept no checkout): "
+                   + "; ".join(maybe[:8]))
+    return out
+
+
+def _results_in(tx: Tx, project, task: dict, path) -> tuple[list[str], list[str]]:
+    """The registered result files read from a task's worktree (path and digest), and those recorded as read from
+    'the caller's checkout' whose relative path is in it (maybe read from there: the record does not say which)."""
+    try:
+        inner = gitops.checkout_in(project, task["id"])
+    except RLError:
+        inner = path
+    runs = {r["id"]: r for r in tx.all("Run")}
+    attempts = {a["id"]: a for a in tx.all("Attempt")}
+    here, maybe = [], []
+    for res in tx.all("Result"):
+        run = runs.get((attempts.get(res["attempt_id"]) or {}).get("run_id")) or {}
+        for v in res.get("verification") or []:
+            where, rel = v.get("read_at"), v.get("path")
+            if not rel:
+                continue
+            digest = (v.get("local_digest") or "")[:24]
+            mine = (where == "task" and run.get("task_id") == task["id"]) or \
+                (where == "absolute" and str(rel).startswith(str(path).rstrip("/") + "/"))
+            if mine:
+                here.append(f"{rel} {digest} ({res['id']})")
+            elif where == "checkout" and (inner / rel).is_file():
+                maybe.append(f"{rel} {digest} ({res['id']})")
+    return here, maybe
 
 
 # -- dispatch -------------------------------------------------------------------------------------------------
@@ -640,8 +861,9 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
             if exp.get("design_commit") and exp.get("manifest_digest") != digest:
                 raise RLError("INVALID", f"{exp['id']}@{exp['revision']} was sealed with another manifest: a changed "
                                          f"manifest is a new revision (rl experiment set {exp['id']} --reason ..)")
-            if not passed_at(task, commit, exp["semantic_tests"], design_key(exp)):
-                fl.add("untested", f"no passing test of `{exp['semantic_tests']}` at {commit[:12]} is recorded")
+            if test_state(tx, store.project, task, commit).outcome != "pass":
+                fl.add("untested", f"no passing test of `{exp['semantic_tests']}` at {commit[:12]} is recorded",
+                       about={"kind": "dispatch", "commit": commit})
             review_flags(store, tx, tid, commit, fl)
             if not exp.get("design_commit"):
                 tx.update(exp["id"], {"design_commit": commit, "sealed_at": now_utc(), "sealed_by": tid,
@@ -762,19 +984,25 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
         if task["kind"] == "execute" and not tx.all("Evidence", task_id=tid):
             fl.add("no-evidence", f"{tid} was delivered without evidence (rl evidence add --task {tid})")
         command = test_command(tx, task)
+        state = test_state(tx, store.project, task, head)
     public = _public(task)
-    check = None
-    if task["kind"] == "prep":
-        if tests_mode(store.project.config) == "local":
-            with gitops.temp_checkout(store.project, head) as where:  # the delivered commit, not the worktree
-                ok, detail = run_check(store, tid, command, cwd=where)
-            check = {"commit": head, "command": command, "outcome": "pass" if ok else "fail", "at": now_utc(),
-                     "by": "cli", "detail": detail}
-            if not ok:
-                fl.add("done-check", f"the done check fails at {head[:12]}: {detail}"[:400])
-        elif not passed_at(task, head, command):
-            fl.add("done-check", f"no passing done check is recorded at {head[:12]} (run it as a job, then rl task "
-                                 f"test {tid} --record pass --attempt <ATT>)")
+    # no test runs here (llm-opt bugfix design 1.3): the records say whether the delivered commit passed, tested in
+    # the researcher's own worktree before delivering (rl task test)
+    if command and state.outcome != "pass":
+        how = (f"rl task test {tid} in its worktree" if tests_mode(store.project.config) == "local" else
+               f"a test job, then rl task test {tid} --record pass --attempt <ATT>")
+        if task["kind"] == "prep":
+            fl.add("done-check", f"no passing done check is recorded at {head[:12]} ({how})",
+                   about={"kind": "delivery", "commit": head})
+        else:
+            fl.add("untested", f"no passing test of `{command}` at {head[:12]} is recorded ({how})",
+                   about={"kind": "delivery", "commit": head})
+    tip = gitops.mainline_tip(store.project)
+    nxt = []
+    if tip and gitops.contains(store.project, tip, head) is False:
+        nxt.append(f"{head[:12]} does not hold the mainline: the acceptance merges it again and the merge commit is "
+                   f"to be tested then (merge the mainline into {gitops.branch_name(tid)}, rl task test {tid} and "
+                   "deliver again to spare that)")
     with store.write() as tx:
         task = tx.require(tid, "Task")
         _still(task, seen)
@@ -782,22 +1010,20 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
                    "delivered_commit": head, "delivered_at": now_utc(), "state_note": note, "return_note": None,
                    "outputs": [{"path": p, **({"reusable": reusable} if reusable else {})} for p in outputs] or None,
                    "revision": task["revision"] + 1, "merge_state": None, "merge_note": None}
-        if check:
-            changes["tests"] = list(task.get("tests") or []) + [check]
         tx.update(tid, changes)
         fl.write(tx, tid)
         tx.event("task.delivered", tid, conclusion)
-        to = answerer(tx, task)
-    out = _result(tid, f"{tid} delivered at {head[:12]}", fl, warnings=warnings, wake=[to])
+        task = tx.require(tid, "Task")
+    # a public preparation task is the coordinator's to decide, as its to-do says (inbox.task_results)
+    to = decider(task) if public else answerer(None, task)
+    out = _result(tid, f"{tid} delivered at {head[:12]}", fl, warnings=warnings, wake=[to], next=nxt)
     if public and not any(f["code"] == "done-check" for f in fl.items):
-        # the CLI accepts a public preparation task on its done check (6.4), then tells as rl task accept does
-        out["summary"] += "; " + _merge(store, tid, run_tests=False)
+        # the CLI accepts a public preparation task on its done check (6.4), as rl task accept would
+        out["summary"] += "; " + _merge(store, tid, task["revision"], "cli", "merged automatically on delivery")
         with store.read() as tx:
             now = tx.require(tid, "Task")
         if now["state"] == "accepted":
             _add_after(out, _after_accept(store, tid))
-        elif now["state"] == "delivered":  # its tests fail on the merge commit: the coordinator decides
-            out["wake"] = [decider(now)]
     elif public:
         out["summary"] += f"; not accepted on delivery since its done check does not pass: {to} accepts it or returns it"
     return out
@@ -860,142 +1086,106 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
 # -- acceptance -----------------------------------------------------------------------------------------------
 
 
-def accept(store: Store, actor: Actor, tid: str, force: bool = False, reason: str | None = None) -> dict:
+def accept(store: Store, actor: Actor, tid: str) -> dict:
     """A delivery is accepted, which merges it (6.5): usually by the one who made the task, a scientist the execute
-    and prep tasks under its hypothesis, the coordinator the hypothesis tasks. Run again on an acceptance in
-    progress, it goes on with it. --force --reason moves the mainline although the tests on the merge commit fail (the one
-    forced step, 5.1); a merge conflict is never forced."""
-    if force and not reason:
-        raise RLError("INVALID", "--force moves the mainline past failing tests: say why (--reason ..)")
+    and prep tasks under its hypothesis, the coordinator the hypothesis tasks. No test runs here and none stops it
+    (llm-opt bugfix design 1.3): a merge commit without a passing test is flagged untested and its acceptor tests it
+    (the merge-check to-do). Run again on an acceptance that was interrupted, it finishes it."""
     with store.read() as tx:
         task = tx.require(tid, "Task")
     mine = ("coordinator",) if task["kind"] in ("tree", "hypothesis", "phase") else ("scientist", "coordinator")
     fl = _check(actor, *mine, what=f"accepting a {task['kind']} task")
-    resumed = []
-    if task["state"] == "merging" or (task["state"] == "delivered" and task.get("merge_state") == "merging"):
-        resumed = [x for x in reconcile_merges(store, only=tid) if x]
-        with store.read() as tx:
-            task = tx.require(tid, "Task")
-        running = _local_merge_running(store, task)
-        if task["state"] != "delivered" or task.get("merge_state") != "merging" or running:
-            out = _result(tid, "; ".join(resumed) or (running if task["state"] == "delivered" else
-                                                      f"{tid} is {task['state']}: its acceptance waits on its "
-                                                      "merge-test job"))
-            if task["state"] == "accepted":
-                _add_after(out, _after_accept(store, tid))
-            return out
-        resumed.append(f"{tid}'s acceptance was interrupted before the mainline moved: it starts again")
-    if task["state"] != "delivered":
+    if task["state"] not in ("delivered", "merging"):  # merging: an acceptance of older records, waiting on its job
         raise RLError("CONFLICT", f"{tid} is {task['state']}, not delivered")
     if fl:
         with store.write() as tx:
             fl.write(tx, tid)
-    run_tests = task["kind"] in ("execute", "prep")
-    summary = "; ".join(resumed + [f"{tid}: " + _merge(store, tid, run_tests=run_tests, seen=task["revision"],
-                                                        force=reason if force else None, by=actor.name)])
+            task = tx.require(tid, "Task")
+    out = _result(tid, f"{tid}: " + _merge(store, tid, task["revision"], actor.name, "merged by hand"), fl)
     with store.read() as tx:
         task = tx.require(tid, "Task")
-    out = _result(tid, summary, fl)
     if task["state"] == "accepted":
         _add_after(out, _after_accept(store, tid))
-        if force and FORCED in summary:
-            out["flags"] = list(out.get("flags") or []) + [f for f in task.get("flags") or []
-                                                           if f["code"] == "force"][-1:]
     return out
 
 
-def _merge(store: Store, tid: str, run_tests: bool, seen: int | None = None, force: str | None = None,
-           by: str = "cli") -> str:
-    """Accept a delivery (6.5): a merge commit of the delivered commit and the mainline, the task's tests on it in a
-    temporary checkout, then the mainline moves to it. What merges is the delivered commit, whatever the branch
-    holds now. The acceptance is recorded first (its candidate and round), so a finish, a failure, a test job and
-    a restart all act on this acceptance only. A conflict or a failing test leaves the mainline where it was, unless
-    force (the reason) is given: then failing tests (or a test job not run) move it all the same, flagged `force`.
-    seen: the task's revision when the one accepting read it; a task returned and delivered again since (even at the
-    same commit, with another conclusion) is not accepted on that reading."""
+def _merge(store: Store, tid: str, seen: int, by: str, how: str) -> str:
+    """Accept a delivery (6.5): a merge commit of the delivered commit and the mainline, recorded first (merge_state
+    merging, its commit), then the mainline moves to it and the acceptance is recorded in the same write, flagged
+    untested when no passing test of that commit is recorded (test_state, read in that write). What merges is the
+    delivered commit, whatever the branch holds now. An acceptance whose recorded merge commit is on the mainline
+    already (interrupted after the move, or an older one whose job was out) is finished as it is. A conflict
+    leaves the mainline where it was: nothing could be recorded as merged. seen: the task's revision when the one
+    accepting read it; a task returned and delivered again since is not accepted on that reading."""
     with store.read() as tx:
         task = tx.require(tid, "Task")
-        command = test_command(tx, task) if run_tests or task["kind"] == "prep" else None
-    seen = task["revision"] if seen is None else seen
     if task["revision"] != seen:
         raise RLError("CONFLICT", f"{tid} changed since you read it (now {task['state']}): read it again")
     delivered = task.get("delivered_commit")
     if not delivered:
         raise RLError("INVALID", f"{tid} has no delivered commit: deliver it first")
     public = _public(task)
-    recovered = _recover(store, task, public)
-    if recovered:
-        return recovered
+    earlier = task.get("merge_commit") if task.get("merge_state") == "merging" else None
+    if earlier and gitops.exists(store.project, earlier) \
+            and gitops.is_ancestor(store.project, earlier, gitops.mainline(store.project)):
+        return _record_accept(store, tid, earlier, delivered, seen, by, "finished after an interruption")
     head = gitops.head(store.project, tid)
     if head != delivered:
         raise RLError("CONFLICT", f"{tid}'s branch is at {head[:12]}, not at its delivery {delivered[:12]}: what is "
                                   "accepted is what was delivered, so deliver it again (or reset the extra commits)")
     commit, conflicts, contained = gitops.merge_candidate(store.project, tid, delivered)
-    command = None if contained else command  # a delivery the mainline already holds: nothing new to test (6.5)
-    job_mode = bool(command) and tests_mode(store.project.config) == "job"
-    note = ""
-    if force and job_mode:  # --force moves the mainline past tests that failed, not past tests never run
-        with store.read() as tx:
-            earlier = _failed_tests(tx, task, delivered)
-        if not earlier:
-            note = ("--force applies once the tests on the merge commit have failed; none has failed for this "
-                    "delivery yet, so its test job runs first. ")
-            force = None
-    job = job_mode and not force
     with store.write() as tx:
         task = tx.require(tid, "Task")
-        if task["state"] != "delivered" or task.get("delivered_commit") != delivered or task["revision"] != seen:
+        if task["state"] not in ("delivered", "merging") or task.get("delivered_commit") != delivered \
+                or task["revision"] != seen:
             raise RLError("CONFLICT", f"{tid} changed meanwhile (now {task['state']}): nothing was merged")
-        rnd = task["revision"] + 1
         if conflicts:
             why = f"merge conflict in {', '.join(conflicts[:8])}"
             tx.update(tid, _conflict_changes(task, why, public))
             tx.event("task.merge_conflict", tid, why)
             return _conflict_text(why, public)
-        tx.update(tid, {"merge_commit": commit, "merge_state": "merging", "revision": rnd,
-                        **({"state": "merging"} if job else {"merge_proc": _this_process()})})
-        tx.event("task.merging", tid, f"candidate {commit[:12]} of delivery {delivered[:12]}"
-                                      + (": its tests run as a job" if job else ""))
-        if job:
-            sync_candidates(tx, store)
-    if job:
-        return note + (f"merge commit {commit[:12]} made (branch {gitops.candidate_branch(store.project, tid)}); run its "
-                f"tests as a short job: rl run register --task {tid} --request-id <new id> --purpose merge-test "
-                f"--minutes N [--resource R]; the mainline moves when it passes (rl task accept {tid} goes on with "
-                "it after the job's end is recorded)")
-    forced = None
-    if command and job_mode:  # forced past a test job of this delivery that failed (earlier, above)
-        forced = (f"its test job {earlier[-1]['id']} failed ({earlier[-1]['outcome']}); the tests were not run again "
-                  f"on the merge commit {commit[:12]} (--force): {force}")
-    elif command:
-        with gitops.temp_checkout(store.project, commit) as where:
-            ok, detail = run_check(store, tid, command, cwd=where)
-        if not ok and not force:
-            return _conflict(store, tid, f"tests fail on the merge commit {commit[:12]}: {detail}", public,
-                             delivered, rnd, tests=True) + f" (rl task accept {tid} --force --reason .. moves it " \
-                                                           "all the same)"
-        if not ok:
-            forced = f"tests fail on the merge commit {commit[:12]} ({detail[:200]}): {force}"
-    return _advance(store, tid, commit, delivered, rnd, public, "merged", forced=forced, by=by)
+        rnd = task["revision"] + 1
+        tx.update(tid, {"merge_commit": commit, "merge_state": "merging", "merge_proc": None, "revision": rnd})
+        tx.event("task.merging", tid, f"merge commit {commit[:12]} of delivery {delivered[:12]}"
+                                      + (" (the mainline holds the delivery)" if contained else ""))
+    return _record_accept(store, tid, commit, delivered, rnd, by, how, contained=contained)
 
 
-def _recover(store: Store, task: dict, public: bool) -> str | None:
-    """An acceptance whose record was interrupted after the mainline moved: its recorded candidate is on the
-    mainline, so it is finished as it was tested, whatever the mainline holds since."""
-    commit = task.get("merge_commit")
-    if task.get("merge_state") != "merging" or not commit or task["state"] not in ("delivered", "merging") \
-            or not gitops.exists(store.project, commit) \
-            or not gitops.is_ancestor(store.project, commit, gitops.mainline(store.project)):
-        return None
-    with store.read() as tx:  # a test job of this round that is still out, or did not pass, decides instead
-        jobs = [a for r in tx.all("Run", task_id=task["id"]) if r.get("purpose") == "merge-test"
-                and r.get("code_commit") == commit
-                and ((r.get("spec") or {}).get("acceptance") or {}).get("round") == task["revision"]
-                for a in tx.all("Attempt", run_id=r["id"])]
-    if any(a["execution_state"] != "ended" or a["outcome"] != "success" for a in jobs):
-        return None
-    return _advance(store, task["id"], commit, task["delivered_commit"], task["revision"], public,
-                    "merged (finished after an interruption)", needs_job=task["state"] == "merging")
+def _record_accept(store: Store, tid: str, commit: str, delivered: str, rnd: int, by: str, how: str,
+                   contained: bool = False) -> str:
+    """Move the mainline to commit (unless it holds it already) and record the acceptance, in one write and for the
+    acceptance that recorded commit only: a task returned, cancelled or delivered again meanwhile keeps the
+    mainline where it is. A merge commit without a passing test (test_state, read here) is flagged untested
+    (about.kind merge): its acceptor tests it (the merge-check to-do), the mainline stays."""
+    with store.write() as tx:
+        task = tx.require(tid, "Task")
+        if not _same(task, delivered, rnd) or task.get("merge_commit") != commit:
+            raise RLError("CONFLICT", f"{tid} changed during its acceptance (now {task['state']}): the mainline did "
+                                      "not move")
+        public = _public(task)
+        main = gitops.mainline(store.project)
+        why = None if gitops.is_ancestor(store.project, commit, main) else gitops.move_mainline(store.project, commit)
+        if why:
+            changes = _conflict_changes(task, f"the mainline could not move to {commit[:12]}: {why}", public)
+            tx.update(tid, changes)
+            tx.event("task.merge_conflict", tid, changes["merge_note"])
+            return _conflict_text(changes["merge_note"], public)
+        untested = None
+        if task["kind"] in ("execute", "prep") and not contained:
+            state = test_state(tx, store.project, task, commit)
+            if state.outcome != "pass":
+                untested = (f"the mainline moved to {commit[:12]}, which has no passing test recorded "
+                            f"({state.text()}): its acceptor tests it (rl task test {tid})")
+                flags.add(tx, tid, "untested", untested, by, about={"kind": "merge", "commit": commit})
+        tx.update(tid, {"state": "accepted", "merge_state": "merged", "merge_commit": commit, "merge_note": None,
+                        "merge_proc": None, "revision": task["revision"] + 1})
+        tx.event("task.accepted", tid, f"{how} at {commit[:12]}" + (" (the mainline held the delivery)"
+                                                                    if contained else ""))
+    gitops.follow(store.project, tid, delivered, commit)
+    if contained:
+        return f"accepted ({commit[:12]}): the mainline holds the delivery already"
+    return (f"accepted and merged ({commit[:12]}); the mainline moved"
+            + (f"; flag: [untested] {untested}" if untested else ""))
 
 
 def _same(task: dict, delivered: str, rnd: int) -> bool:
@@ -1004,16 +1194,15 @@ def _same(task: dict, delivered: str, rnd: int) -> bool:
         and task["revision"] == rnd
 
 
-def _round_jobs(tx: Tx, task: dict) -> list[dict]:
-    """The merge-test attempts of the task's current acceptance round (its candidate, its round)."""
-    return [a for r in tx.all("Run", task_id=task["id"]) if r.get("purpose") == "merge-test"
-            and r.get("code_commit") == task.get("merge_commit")
-            and ((r.get("spec") or {}).get("acceptance") or {}).get("round") == task["revision"]
-            for a in tx.all("Attempt", run_id=r["id"])]
-
-
 def _wanted(tx: Tx) -> dict[str, str]:
-    return {t["id"]: t["merge_commit"] for t in tx.all("Task") if t["state"] == "merging" and t.get("merge_commit")}
+    """The candidate branches to keep: an older merge-test job still out may fetch its candidate by branch (compute
+    sync pushes it); acceptance makes no new ones (llm-opt bugfix design 1.4)."""
+    out = {}
+    for r in tx.all("Run"):
+        if r.get("purpose") == "merge-test" and r.get("code_commit") and \
+                any(a["execution_state"] != "ended" for a in tx.all("Attempt", run_id=r["id"])):
+            out[r["task_id"]] = r["code_commit"]
+    return out
 
 
 def sync_candidates(tx: Tx, store: Store) -> None:
@@ -1022,214 +1211,35 @@ def sync_candidates(tx: Tx, store: Store) -> None:
 
 
 def repair_candidates(store: Store) -> bool:
-    """Bring the candidate branches back to the records (a process stopped between the two): only when they
-    differ, so a beat with nothing to repair writes nothing. True when something was repaired."""
+    """Bring the candidate branches back to the records: only when they differ, so a beat with nothing to repair
+    writes nothing. True when something was repaired."""
     with store.read() as tx:
         wanted = _wanted(tx)
-    if gitops.candidate_refs(store.project) == wanted:
+    try:
+        if gitops.candidate_refs(store.project) == wanted:
+            return False
+    except RLError:
         return False
     with store.write() as tx:
         sync_candidates(tx, store)
     return True
 
 
-def _advance(store: Store, tid: str, commit: str, delivered: str, rnd: int, public: bool, how: str,
-             needs_job: bool = False, forced: str | None = None, by: str = "cli") -> str:
-    """Move the mainline to the tested merge commit and accept the task, under the write lock and only for the
-    acceptance that tested it: a task returned, cancelled or delivered again meanwhile keeps the mainline where it
-    is. A mainline that already holds the commit (a move whose record was interrupted) is accepted as it is.
-    needs_job: the round's test jobs decide, as the records say under the write lock (a failure, also one recorded
-    after a success, rejects it; an attempt corrected to running meanwhile is waited on). forced: why the mainline
-    moves although the tests failed (a flag and an event)."""
-    if needs_job:  # a round that still waits changes nothing, so it writes nothing
-        with store.read() as tx:
-            task = tx.require(tid, "Task")
-            jobs = _round_jobs(tx, task) if _same(task, delivered, rnd) and task.get("merge_commit") == commit \
-                else None
-        if jobs is not None and not _failed(jobs) and not (jobs and all(a["execution_state"] == "ended"
-                                                                         for a in jobs)):
-            return f"{tid} waits on its other merge-test attempts of this round"
-    with store.write() as tx:
-        task = tx.require(tid, "Task")
-        if not _same(task, delivered, rnd) or task.get("merge_commit") != commit:
-            raise RLError("CONFLICT", f"{tid} changed during its acceptance (now {task['state']}): the mainline did "
-                                      "not move")
-        jobs = _round_jobs(tx, task) if needs_job else []
-        failed = _failed(jobs)
-        if failed:  # any test job of the round that did not pass decides it
-            why = (f"the test job {failed[0]['id']} on {commit[:12]} ended {failed[0]['outcome']}: "
-                   f"{failed[0].get('ended_note') or ''}")[:300]
-            tx.update(tid, _conflict_changes(task, why, public, tests=True))
-            tx.event("task.merge_conflict", tid, why)
-            sync_candidates(tx, store)
-            return _conflict_text(why, public, tests=True) + f" (rl task accept {tid} --force --reason .. moves it " \
-                                                             "all the same)"
-        if needs_job and not (jobs and all(a["execution_state"] == "ended" for a in jobs)):
-            return f"{tid} waits on its other merge-test attempts of this round"  # not an error: they decide later
-        main = gitops.mainline(store.project)
-        why = None if gitops.is_ancestor(store.project, commit, main) else gitops.move_mainline(store.project, commit)
-        if why:
-            changes = _conflict_changes(task, f"the mainline could not move to {commit[:12]}: {why}", public)
-            tx.update(tid, changes)
-            tx.event("task.merge_conflict", tid, changes["merge_note"])
-            sync_candidates(tx, store)
-            return _conflict_text(changes["merge_note"], public)
-        tx.update(tid, {"state": "accepted", "merge_state": "merged", "merge_commit": commit, "merge_note": None,
-                        "merge_proc": None, "revision": task["revision"] + 1})
-        if forced:
-            flags.add(tx, tid, "force", forced, by)
-            tx.event("task.forced", tid, forced[:300])
-        tx.event("task.accepted", tid, f"{how} at {commit[:12]}")
-        sync_candidates(tx, store)
-    gitops.follow(store.project, tid, delivered, commit)
-    return f"accepted and merged ({commit[:12]}); " + (FORCED if forced else "the mainline moved")
-
-
-def _failed(jobs: list[dict]) -> list[dict]:
-    return [a for a in jobs if a["execution_state"] == "ended" and a["outcome"] != "success"]
-
-
-FORCED = "the mainline moved past failing tests (--force)"
-
-
-def _conflict_changes(task: dict, why: str, public: bool, tests: bool = False) -> dict:
-    # a public preparation task with a merge conflict goes back to the researcher who delivered it (6.4); one whose
-    # tests failed stays delivered, so the coordinator can accept it with --force or return it
+def _conflict_changes(task: dict, why: str, public: bool) -> dict:
+    # a public preparation task with a merge conflict goes back to the researcher who delivered it (6.4)
     return {"merge_state": "conflict", "merge_note": why, "revision": task["revision"] + 1, "merge_proc": None,
-            "state": "active" if public and not tests else "delivered"}
+            "state": "active" if public else "delivered"}
 
 
-def _conflict_text(why: str, public: bool, tests: bool = False) -> str:
+def _conflict_text(why: str, public: bool) -> str:
     return (f"NOT merged, the mainline did not move: {why}. "
-            + ("It waits on the coordinator, who returns it to its researcher or accepts it with --force"
-               if public and tests else
-               "It is back with its researcher, who merges the mainline into the branch and delivers again"
+            + ("It is back with its researcher, who merges the mainline into the branch and delivers again"
                if public else "Open a small task for a researcher to resolve it, or fix it and accept again"))
-
-
-def _conflict(store: Store, tid: str, why: str, public: bool, delivered: str, rnd: int, tests: bool = False) -> str:
-    with store.write() as tx:
-        task = tx.require(tid, "Task")
-        if not _same(task, delivered, rnd):
-            return f"{why}; {tid} changed meanwhile (now {task['state']}), so nothing was recorded"
-        tx.update(tid, _conflict_changes(task, why, public, tests))
-        tx.event("task.merge_conflict", tid, why)
-        sync_candidates(tx, store)
-    return _conflict_text(why, public, tests)
-
-
-def _failed_tests(tx: Tx, task: dict, delivered: str) -> list[dict]:
-    """The merge-test attempts of this delivery (any round) that ended without success."""
-    return [a for r in tx.all("Run", task_id=task["id"]) if r.get("purpose") == "merge-test"
-            and ((r.get("spec") or {}).get("acceptance") or {}).get("delivered") == delivered
-            for a in tx.all("Attempt", run_id=r["id"])
-            if a["execution_state"] == "ended" and a["outcome"] != "success"]
-
-
-def _this_process() -> dict:
-    import os
-    import socket
-    return {"host": socket.gethostname(), "pid": os.getpid(), "at": now_utc()}
-
-
-def _local_merge_running(store: Store, task: dict) -> str | None:
-    """Why a local acceptance in progress (delivered, merging) is still running elsewhere, or None when it was
-    interrupted: it started longer ago than its tests may take (a live pid then is another process: pids are
-    reused), or its process is gone on this host."""
-    import os
-    import socket
-    proc = task.get("merge_proc") or {}
-    started = _minutes_since_event(store, task["id"], "task.merging")
-    if started > STALE_MERGE_MINUTES:  # its tests time out before this: a live pid now is another process
-        return None
-    if proc.get("host") == socket.gethostname() and proc.get("pid"):
-        try:
-            os.kill(int(proc["pid"]), 0)
-        except ProcessLookupError:
-            return None
-        except (PermissionError, OSError, ValueError):
-            pass
-        if int(proc["pid"]) != os.getpid():
-            return f"{task['id']}'s acceptance runs in process {proc['pid']} (started {proc.get('at')})"
-        return None
-    return (f"{task['id']}'s acceptance started less than {STALE_MERGE_MINUTES} minutes ago on "
-            f"{proc.get('host') or 'another process'}: rl task accept {task['id']} starts it again after that")
-
-
-def finish_merge(store: Store, attempt: str) -> str | None:
-    """The merge-test job of an acceptance ended (runs.py): move the mainline or record a conflict, for the
-    acceptance that job was registered for only (its candidate and round). Runs again harmlessly."""
-    with store.read() as tx:
-        att = tx.require(attempt, "Attempt")
-        run = tx.require(att["run_id"], "Run")
-        task = tx.require(run["task_id"], "Task")
-    acc = (run.get("spec") or {}).get("acceptance") or {}
-    if run.get("purpose") != "merge-test" or att["execution_state"] != "ended" or task["state"] != "merging" \
-            or not _same(task, acc.get("delivered"), acc.get("round")) or task.get("merge_commit") != run.get(
-                "code_commit"):
-        return None
-    public = task["kind"] == "prep" and task["creator"] == "coordinator"
-    # a failure and a success alike go to one decision under the write lock, on the attempts as they stand then
-    try:
-        return f"{task['id']}: " + _advance(store, task["id"], task["merge_commit"], acc["delivered"], acc["round"],
-                                            public, f"merged after its test job {attempt}", needs_job=True)
-    except RLError as exc:  # the acceptance ended meanwhile: this job no longer decides anything
-        if exc.code != "CONFLICT":
-            raise
-        return f"{task['id']}: {exc.message}"
-
-
-def reconcile_merges(store: Store, only: str | None = None) -> list[str]:
-    """Acceptances waiting on a test job whose end is already recorded (a crash between the two, or an end that came
-    through rl run record): finish them now; and acceptances interrupted after their candidate reached the mainline
-    (a public preparation task's too, which nobody accepts by hand). rl task accept runs it for its task (only),
-    rl resume for all."""
-    repair_candidates(store)
-    with store.read() as tx:
-        every = [t for t in tx.all("Task") if only is None or t["id"] == only]
-        merging = [t for t in every if t["state"] == "merging"]
-        ended = [a["id"] for t in merging for r in tx.all("Run", task_id=t["id"])
-                 if r.get("purpose") == "merge-test" and r.get("code_commit") == t.get("merge_commit")
-                 for a in tx.all("Attempt", run_id=r["id"]) if a["execution_state"] == "ended"]
-        stuck = [t for t in every if t["state"] in ("delivered", "merging") and (
-            t.get("merge_state") == "merging" or (_public(t) and t["state"] == "delivered"
-                                                  and t.get("merge_state") != "conflict"
-                                                  and not any(f["code"] == "done-check" for f in t.get("flags") or [])))]
-    with store.read() as tx:  # a failure decides a round before any success of it
-        ended.sort(key=lambda a: tx.require(a)["outcome"] == "success")
-    done = [x for x in (finish_merge(store, a) for a in ended) if x]
-    for t in stuck:
-        try:
-            got = _recover(store, t, _public(t))
-        except RLError:
-            continue
-        if got:
-            done.append(f"{t['id']}: {got}")
-        elif _public(t) and t["state"] == "delivered" and min(
-                _minutes_since_event(store, t["id"], "task.merging"),
-                _minutes_since_event(store, t["id"], "task.delivered")) > STALE_MERGE_MINUTES:
-            try:  # its automatic acceptance stopped before the mainline moved: start it again
-                done.append(f"{t['id']}: " + _merge(store, t["id"], run_tests=False))
-            except RLError as exc:
-                done.append(f"{t['id']}: {exc.message}")
-    return done
 
 
 def _public(task: dict) -> bool:
     """A public preparation task: the CLI accepts it on delivery, nobody accepts it by hand (6.4)."""
     return task["kind"] == "prep" and task["creator"] == "coordinator"
-
-
-STALE_MERGE_MINUTES = 30  # an acceptance in progress longer than this was interrupted (its tests time out at 30)
-
-
-def _minutes_since_event(store: Store, tid: str, kind: str) -> float:
-    with store.read() as tx:
-        found = [e for e in tx.all("Event", entity_id=tid) if e["type"] == kind]
-    try:
-        return (datetime.now(timezone.utc) - parse_time(found[-1]["created_at"])).total_seconds() / 60
-    except (IndexError, KeyError, RLError, TypeError):
-        return float("inf")
 
 
 def return_task(store: Store, actor: Actor, tid: str, reason: str) -> dict:

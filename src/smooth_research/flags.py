@@ -11,7 +11,9 @@ to-do notes, the research page, and the "not done by the process" part of rl sta
 
 from __future__ import annotations
 
-from .schema import FLAGGED
+import re
+
+from .schema import FINDING_CLOSED, FLAGGED
 from .store import Tx, label_of
 from .util import now_utc
 
@@ -34,6 +36,7 @@ CODES = {
     "deviates": "an evidence run that does not match the sealed manifest, registered as deviating",
     "done-check": "delivered while its done check fails",
     "no-basis": "a stop without the upstream decision or the answered request behind it",
+    # force: older records only (--force is gone with the tests at acceptance, llm-opt bugfix design 1.4)
     "force": "the mainline moved although the tests on the merge commit failed (--force --reason)",
     "round-ended": "a review asked for again after its round ended (a new round was opened instead)",
     "category": "an engineering finding inside the protected scope, without the reason it is not a method finding",
@@ -41,14 +44,16 @@ CODES = {
 }
 
 
-def entry(code: str, text: str, by: str) -> dict:
-    return {"code": code, "text": text, "at": now_utc(), "by": by}
+def entry(code: str, text: str, by: str, about: dict | None = None) -> dict:
+    """A flag; about says what it is about for the reader that judges later whether it was settled (schema 7: the
+    commit an untested or done-check flag is on, the findings an open-findings flag names)."""
+    return {"code": code, "text": text, "at": now_utc(), "by": by, **({"about": about} if about else {})}
 
 
-def add(tx: Tx, rec_id: str, code: str, text: str, by: str) -> dict:
+def add(tx: Tx, rec_id: str, code: str, text: str, by: str, about: dict | None = None) -> dict:
     """Write one flag on a record (its own flags list; the event log names it too)."""
     rec = tx.require(rec_id)
-    f = entry(code, text, by)
+    f = entry(code, text, by, about)
     if rec["_label"] in FLAGGED:
         tx.update(rec_id, {"flags": list(rec.get("flags") or []) + [f]})
     tx.event("flag", rec_id, f"[{code}] {text}"[:500])
@@ -62,9 +67,9 @@ class Flags:
         self.by = by
         self.items: list[dict] = []
 
-    def add(self, code: str, text: str) -> None:
+    def add(self, code: str, text: str, about: dict | None = None) -> None:
         if not any(i["code"] == code and i["text"] == text for i in self.items):
-            self.items.append(entry(code, text, self.by))
+            self.items.append(entry(code, text, self.by, about))
 
     def __bool__(self) -> bool:
         return bool(self.items)
@@ -78,13 +83,78 @@ class Flags:
         return self.items
 
 
-def line(f: dict) -> str:
-    return f"[{f['code']}] {f['text']} ({f.get('by') or '?'}, {(f.get('at') or '')[:16]})"
+def line(f: dict, settled_by: str | None = None) -> str:
+    return (f"[{f['code']}] {f['text']} ({f.get('by') or '?'}, {(f.get('at') or '')[:16]})"
+            + (f" (settled: {settled_by})" if settled_by else ""))
 
 
-def short(rec: dict) -> str | None:
-    """The flags of a record in one note ('' when it has none), for to-do notes and packs."""
-    found = rec.get("flags") or []
+HEX12 = re.compile(r"\bat ([0-9a-f]{12})\b")
+FINDING_REF = re.compile(r"\b(RV-\d+)#F(\d+)\b")
+
+
+def settled(tx: Tx, project, rec: dict, f: dict) -> str | None:
+    """Whether what a flag says is no longer so, by the records as they are now (llm-opt bugfix design 5): one
+    sentence saying by whom, when and from which record, or None. Computed, never written: a flag is a fact. Only
+    the codes seen settling later are judged (done-check, untested, open-findings); git that cannot say leaves it
+    unsettled."""
+    code, about = f.get("code"), f.get("about") or {}
+    try:
+        if code in ("done-check", "untested") and rec.get("_label") == "Task":
+            from .tasks import merge_state, test_state
+            if code == "untested" and about.get("kind") == "merge":
+                state = merge_state(tx, project, rec)
+                return state.settled_text() if state and state.outcome == "pass" else None
+            commit = rec.get("delivered_commit") if code == "done-check" else about.get("commit")
+            if not commit:
+                found = HEX12.search(f.get("text") or "")  # flags of older records name their commit in the text
+                commit = found[1] if found else None
+            commit = _full_commit(project, rec, commit)
+            state = test_state(tx, project, rec, commit) if commit else None
+            return state.settled_text() if state and state.outcome == "pass" else None
+        if code == "open-findings":
+            refs = about.get("findings") or [f"{m[1]}#F{m[2]}" for m in FINDING_REF.finditer(f.get("text") or "")]
+            if not refs:
+                return None
+            closed = []
+            for ref in refs:
+                rv, _, n = ref.partition("#F")
+                ticket = tx.get(rv, "Ticket")
+                finding = next((x for x in (ticket or {}).get("findings") or [] if str(x.get("n")) == n), None)
+                if not finding or finding.get("status") not in FINDING_CLOSED:
+                    return None
+                closed.append(f"{ref} {finding['status']}" + (f" by {finding['closed_by']}" if finding.get(
+                    "closed_by") else "") + (f" in {finding['closed_in']}" if finding.get("closed_in") else ""))
+            return "; ".join(closed)
+    except Exception:  # an advisory reading: what cannot be worked out stays unsettled
+        return None
+    return None
+
+
+def _full_commit(project, rec: dict, commit: str | None) -> str | None:
+    """A commit named by a prefix (older flag texts) as the full id a test record has, else as git knows it."""
+    if not commit or len(commit) >= 40:
+        return commit
+    for t in rec.get("tests") or []:
+        if (t.get("commit") or "").startswith(commit):
+            return t["commit"]
+    if project is None:
+        return None
+    from .gitops import rev
+    try:
+        return rev(project, commit)
+    except Exception:
+        return None
+
+
+def open_flags(tx: Tx, project, rec: dict) -> list[dict]:
+    """The flags of a record that are not settled: what the receiver's notes and packs carry."""
+    return [f for f in rec.get("flags") or [] if not settled(tx, project, rec, f)]
+
+
+def short(rec: dict, tx: Tx | None = None, project=None) -> str | None:
+    """The flags of a record in one note (None when it has none), for to-do notes and packs; with tx only the ones
+    not settled."""
+    found = open_flags(tx, project, rec) if tx is not None else rec.get("flags") or []
     return "flags: " + "; ".join(f"[{f['code']}] {f['text']}" for f in found) if found else None
 
 

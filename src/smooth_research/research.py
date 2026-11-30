@@ -690,7 +690,11 @@ def show(store: Store, entity_id: str) -> dict:
         out, inc = tx.out(rec["id"]), tx.inc(rec["id"])
         lines = [brief(rec)] + ([f"  id: {rec['id']}"] if rec.get("label") else [])
         for key, value in rec.items():
-            if key not in ("id", "_label", "title", "label") and value not in (None, "", []):
+            if key == "flags" and value:  # each with whether it was settled since (llm-opt bugfix design 5.3)
+                from .flags import line, settled
+                lines.append("  flags:")
+                lines += [f"    {line(f, settled(tx, store.project, rec, f))}" for f in value]
+            elif key not in ("id", "_label", "title", "label") and value not in (None, "", []):
                 lines.append(f"  {key}: {value}")
         for e in out:
             lines.append(f"  -> {e['rel']} {e['id']}" + (" (primary)" if e.get("primary") else ""))
