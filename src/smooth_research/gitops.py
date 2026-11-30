@@ -11,6 +11,8 @@ mainline.
 from __future__ import annotations
 
 import ast
+import contextvars
+import json
 import subprocess
 from pathlib import Path
 
@@ -287,12 +289,101 @@ def commit_paths(project: Project, paths: list[str], message: str) -> str:
     return git(root, "rev-parse", "HEAD")
 
 
+# -- facts that never change for the commits they name (design 2026-11-30 bugfix 010-012, 2.2) ------------------
+# Whether one commit holds another and which tree a commit records cannot change for full commit ids: they are kept
+# in research/state/git-facts.json, so a reader under the store lock asks git once per pair, ever. warm(store) runs
+# the to-do rules once with git deferred, then asks git for what they needed outside the lock.
+
+FULL = __import__("re").compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+_DEFER: contextvars.ContextVar = contextvars.ContextVar("git_defer", default=None)
+_known: dict[str, dict] = {}  # facts file path -> {key: value}
+
+
+def _facts_path(project: Project) -> Path:
+    return project.state_dir / "git-facts.json"
+
+
+def _facts(project: Project) -> dict:
+    path = str(_facts_path(project))
+    if path not in _known:
+        try:
+            _known[path] = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _known[path] = {}
+    return _known[path]
+
+
+def _keep(project: Project, key: str, value) -> None:
+    facts = _facts(project)
+    facts[key] = value
+    try:  # another process may have kept facts since this one read the file
+        facts.update({k: v for k, v in json.loads(_facts_path(project).read_text(encoding="utf-8")).items()
+                      if k not in facts})
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        from .util import atomic_write
+        atomic_write(_facts_path(project), json.dumps(facts, sort_keys=True).encode())
+    except OSError:
+        pass  # a cache: the next reader asks git again
+
+
+def _fact(project: Project, key: str, operands: tuple[str, ...], ask):
+    """A fact about full commit ids: from the cache, else deferred (in warm's first pass), else asked of git and
+    kept. Anything else (a short id, a ref) is asked of git each time."""
+    if not all(FULL.match(o or "") for o in operands):
+        return ask()
+    facts = _facts(project)
+    if key in facts:
+        return facts[key]
+    deferred = _DEFER.get()
+    if deferred is not None:
+        deferred[key] = ask
+        return None
+    value = ask()
+    if value is not None:
+        _keep(project, key, value)
+    return value
+
+
+def warm(store, passes: int = 3) -> None:
+    """Before a reader that computes the to-do list (rl status, rl inbox, rl pack, the observer's beat, the page, the
+    hooks, a handover): compute it with the git facts it lacks deferred, then ask git for those outside the store
+    lock, so the real read finds them kept. A fact can lead to the next one (a commit's tree before the trees of the
+    results to compare with it): at most `passes` rounds. Best effort: what is still missing is asked under the lock
+    as before."""
+    from . import inbox
+    tried: set[str] = set()
+    for _ in range(passes):
+        wanted: dict[str, object] = {}
+        token = _DEFER.set(wanted)
+        try:
+            with store.read() as tx:
+                inbox.all_items(tx, store.project.config)
+        except Exception:  # noqa: BLE001 -- a warm-up never fails the command
+            return
+        finally:
+            _DEFER.reset(token)
+        if not set(wanted) - tried:  # nothing new: git could not say these
+            return
+        tried |= set(wanted)
+        for key, ask in wanted.items():
+            try:
+                value = ask()
+            except Exception:  # noqa: BLE001
+                continue
+            if value is not None:
+                _keep(store.project, key, value)
+
+
 def tree_of(project: Project, commit: str) -> str | None:
     """The tree a commit records, or None when git cannot say (no repository, a commit it does not have)."""
-    try:
-        return git(top(project), "rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}", check=False) or None
-    except RLError:
-        return None
+    def ask():
+        try:
+            return git(top(project), "rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}", check=False) or None
+        except RLError:
+            return None
+    return _fact(project, f"tree {commit}", (commit,), ask)
 
 
 def mainline_tip(project: Project) -> str | None:
@@ -342,9 +433,11 @@ def is_ancestor(project: Project, commit: str, tip: str) -> bool:
 def contains(project: Project, commit: str, tip: str) -> bool | None:
     """Whether tip has commit: None when git cannot say (no repository, a ref or commit it does not have, as in a
     project restored elsewhere), so a reader that only advises says nothing rather than something false."""
-    try:
-        out = subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=top(project),
-                             capture_output=True, check=False)
-    except (RLError, OSError):
-        return None
-    return {0: True, 1: False}.get(out.returncode)
+    def ask():
+        try:
+            out = subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=top(project),
+                                 capture_output=True, check=False)
+        except (RLError, OSError):
+            return None
+        return {0: True, 1: False}.get(out.returncode)
+    return _fact(project, f"contains {tip} {commit}", (commit, tip), ask)

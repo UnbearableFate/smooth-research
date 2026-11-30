@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from . import herdr, inbox, launch, sessions, upgrade
+from . import gitops, herdr, inbox, launch, sessions, upgrade
 from .project import ENV_PROJECT, agents_value, deadline_minutes
 from .roles import TALKS_WITH_USER
 from .store import Store
@@ -308,6 +308,7 @@ def beat(store: Store) -> dict:
     config = store.project.config
     done = []
     if herdr.problem() is None:
+        gitops.warm(store)
         with store.read() as tx:
             items = inbox.all_items(tx, config)
             opened = [s for s in tx.all("Session") if s["status"] == "open"]

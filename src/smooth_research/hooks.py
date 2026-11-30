@@ -18,7 +18,7 @@ import json
 import os
 from pathlib import Path
 
-from . import launch
+from . import gitops, launch
 from .launch import rl_command
 from .project import find_project
 from .roles import ENV_SESSION, TALKS_WITH_USER
@@ -129,6 +129,7 @@ def _untold(event: dict, work_only: bool = True):
     cwd = Path(event.get("cwd") or ".").resolve()
     project = find_project(start=cwd)
     store = Store(project, name)
+    gitops.warm(store)
     with store.read() as tx:
         s = sessions.open_record(tx, name)
         if s is None:  # opened by hand (rl session open --print): no record of what it was told

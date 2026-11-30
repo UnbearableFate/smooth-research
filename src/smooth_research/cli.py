@@ -13,7 +13,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import (compute, herdr, hooks, inbox, labels, launch, literature, messages, pack, page, refs, research,
+from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, pack, page, refs, research,
                reviews, runs, snapshot, tasks, upgrade, usage, verify, watch)
 from .project import constraint_tiers, find_project
 from .roles import Actor, current, need
@@ -191,6 +191,7 @@ def cmd_inbox(args):
     who = pack.who_for(_actor(args), args.for_).name if (args.for_ or _actor(args)) else "user"
     if args.item:
         return pack.item(store, who, args.item)
+    gitops.warm(store)
     with store.read() as tx:
         items = inbox.for_recipient(tx, store.project.config, who)
     return {"items": [i.__dict__ for i in items], "summary": inbox.render(items, who)}
@@ -253,6 +254,7 @@ def status_lines(store: Store) -> list[str]:
     information."""
     from . import flags as flagmod
     from . import sessions
+    gitops.warm(store)
     with store.read() as tx:
         items = inbox.all_items(tx, store.project.config)
         lines = [f"project {store.project.root} · data_version {tx.meta().get('data_version')}"]

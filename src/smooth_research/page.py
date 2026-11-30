@@ -20,7 +20,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from importlib import resources
 
-from . import inbox, tree
+from . import gitops, inbox, tree
 from .project import agents_value
 from .research import children, parent_of
 from .reviews import open_findings
@@ -77,6 +77,7 @@ def _step(tx: Tx, t: dict) -> str:
 def collect(store: Store) -> dict:
     """Everything the page shows, read in one transaction."""
     config = store.project.config
+    gitops.warm(store)
     with store.read() as tx:
         items = inbox.all_items(tx, config)
         hyps = {h["id"]: h for h in tx.all("Hypothesis")}

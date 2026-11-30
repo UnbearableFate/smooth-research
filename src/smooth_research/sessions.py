@@ -538,6 +538,8 @@ def wake_all(store: Store, names: list[str]) -> list[str]:
     """wake for each recipient once, in order (the coordinator last: what the others do may be news to it)."""
     seen = list(dict.fromkeys(n for n in names if n))
     seen.sort(key=lambda n: n == "coordinator")
+    if seen:
+        gitops.warm(store)
     return [wake(store, n) for n in seen]
 
 

@@ -71,6 +71,7 @@ def _inbox(tx: Tx, store: Store, who: str) -> list[str]:
 
 def build(store: Store, actor: Actor) -> dict:
     role = actor.role
+    gitops.warm(store)
     with store.read() as tx:
         if role == "coordinator":
             body = _coordinator(store, tx)
