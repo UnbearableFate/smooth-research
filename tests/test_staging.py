@@ -1,0 +1,260 @@
+"""Remote code is staged as a detached worktree, shared by the attempts of one commit and removed once none uses it;
+a test job on a shared filesystem of the task worktree's HEAD runs there, checked at its start and end (design
+2026-11-30 bugfix 010-012, 4)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import flow
+import pytest
+import yaml
+from conftest import git
+from flow import ok
+
+from smooth_research import compute
+from smooth_research.project import find_project
+from smooth_research.store import Store
+
+R = "researcher-T-0002"
+
+
+def configure(project, ws: Path, **res) -> Store:
+    path = project.project.root / "smooth-research.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["compute"] = {"default": "shared", "tests": "job", "resources": {"shared": {
+        "kind": "remote", "connect": "local", "jobs": "mcp:pbs", "workspace": str(ws), **res}}}
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    return Store(find_project(), "test")
+
+
+def register(rl, rid: str, *extra) -> str:
+    return json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", rid, "--trial",
+                            "--resource", "shared", "--minutes", "5", *extra, who=R)))["attempt"]
+
+
+def placed(project, att: str) -> dict:
+    with project.read() as tx:
+        return tx.require(att, "Attempt")["resource"]
+
+
+def scripts(text: str) -> list[str]:
+    """The shell scripts printed as heredocs (sh -s <<'SR_EOF' ... SR_EOF), indented by three spaces."""
+    out, cur = [], None
+    for line in text.splitlines():
+        if line.rstrip().endswith("<<'SR_EOF'"):
+            cur = []
+        elif cur is not None and line == "SR_EOF":
+            out.append("\n".join(x[3:] if x.startswith("   ") else x for x in cur) + "\n")
+            cur = None
+        elif cur is not None:
+            cur.append(line)
+    return out
+
+
+def sh(script: str) -> subprocess.CompletedProcess:
+    """Run a printed script, with no rl on PATH (the wrapper would send its end observation with it)."""
+    return subprocess.run(["sh", "-s"], input=script, text=True, capture_output=True, timeout=60,
+                          env={**os.environ, "PATH": "/usr/bin:/bin"})
+
+
+def wrapped(text: str) -> str:
+    """The job wrapper printed in the steps, up to the program it wraps."""
+    body = text.split("writes the end observation however the job ends):\n", 1)[1]
+    return "\n".join(x[3:] for x in body.split("<your program>", 1)[0].splitlines()) + "\n<your program>\n"
+
+
+@pytest.fixture
+def shared(project, rl, tmp_path):
+    flow.dispatched(project, rl)
+    return configure(project, tmp_path / "ws"), tmp_path / "ws"
+
+
+def stage(rl, att: str) -> subprocess.CompletedProcess:
+    [script] = scripts(ok(rl("compute", "steps", "--attempt", att, who=R)))
+    return sh(script)
+
+
+def test_an_attempt_records_its_layout_and_its_steps_stage_a_read_only_worktree(project, rl, shared):
+    store, ws = shared
+    a = register(rl, "a")
+    rec = placed(project, a)
+    sha = git(store.project.root, "-C", str(flow.worktree(project, "T-0002")), "rev-parse", "HEAD")
+    assert rec["layout"] == "worktree" and rec["source"] == f"{ws}/src/{sha}"
+    assert rec["repo"] == str(store.project.root) and rec["run_dir"] == f"{ws}/runs/{a}"
+    done = stage(rl, a)
+    assert done.returncode == 0, done.stderr
+    src = ws / "src" / sha
+    assert (src / "plan.md").is_file() and not os.access(src / "plan.md", os.W_OK) or os.geteuid() == 0
+    assert not (src / "plan.md").stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+    assert (ws / "src" / f"{sha}.ready").exists() and (ws / "src" / f"{sha}.users" / a).exists()
+    assert subprocess.run(["git", "-C", str(src), "symbolic-ref", "-q", "HEAD"]).returncode != 0  # detached
+    b = register(rl, "b")
+    again = stage(rl, b)
+    assert again.returncode == 0 and sorted(os.listdir(ws / "src" / f"{sha}.users")) == sorted([a, b])
+    assert "Push it" not in ok(rl("compute", "steps", "--attempt", a, who=R))  # a shared filesystem: no push
+
+
+def test_the_cleanup_keeps_a_used_stage_and_removes_an_unused_one(project, rl, shared):
+    store, ws = shared
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    out = ok(rl("run", "handled", a, "--note", "nothing to import", who=R))
+    [cleanup] = scripts(out)
+    src = Path(placed(project, a)["source"])
+    kept = sh(cleanup)
+    assert "kept: used by" in kept.stdout and src.is_dir() and Path(f"{src}.ready").exists()
+    listed = ok(rl("--read-only", "compute", "steps", "--cleanup", who=R))
+    assert "1 removable" in listed and f"rm -f {src}.users/{a}" in listed
+    os.remove(f"{src}.users/{a}")
+    gone = sh(cleanup)
+    assert gone.returncode == 0 and "removed" in gone.stdout and not src.exists()
+    assert not Path(f"{src}.ready").exists() and not Path(f"{src}.users").exists()
+    assert str(src) not in git(store.project.root, "worktree", "list")
+    assert "nothing removed" in sh(cleanup).stdout  # an old script run again is harmless
+
+
+def test_a_stage_still_used_by_an_attempt_in_the_records_gets_no_cleanup_hint(project, rl, shared):
+    a, b = register(rl, "a"), register(rl, "b")
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    out = ok(rl("run", "handled", a, "--note", "nothing to import", who=R))
+    assert scripts(out) == []
+    assert f"in use by {b}" in ok(rl("compute", "steps", "--cleanup", who=R))
+
+
+def test_an_interrupted_staging_is_redone_and_an_unmarked_directory_kept(project, rl, shared):
+    store, ws = shared
+    a = register(rl, "a")
+    src = Path(placed(project, a)["source"])
+    src.mkdir(parents=True)
+    (src / "stray").write_text("x")
+    left = stage(rl, a)
+    assert left.returncode != 0 and "not staged by rl" in left.stderr and (src / "stray").exists()
+    Path(f"{src}.staging").touch()  # as an interrupted run of the script leaves it
+    redo = stage(rl, a)
+    assert redo.returncode == 0, redo.stderr
+    assert not (src / "stray").exists() and (src / "plan.md").exists() and not Path(f"{src}.staging").exists()
+
+
+def test_a_stage_that_fails_its_check_is_kept_for_inspection(project, rl, shared):
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    src = Path(placed(project, a)["source"])
+    os.chmod(src / "plan.md", 0o644)
+    again = stage(rl, a)
+    assert again.returncode != 0 and "fails its check" in again.stderr and (src / "plan.md").exists()
+
+
+def test_the_job_wrapper_runs_the_check_releases_its_use_and_writes_the_end(project, rl, shared):
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    wrapper = wrapped(text)
+    rec = placed(project, a)
+    done = sh(wrapper.replace("<your program>", "true"))
+    assert done.returncode == 0, done.stderr
+    end = json.loads(Path(rec["run_dir"], "end.observation.json").read_text())
+    assert end["attempt_id"] == a and end["record_id"] == f"end-{a}" and end["outcome"] == "success"
+    assert not Path(f"{rec['source']}.users/{a}").exists()
+    ok(rl("run", "record", "--observation", f"@{rec['run_dir']}/end.observation.json", who=R))
+    with project.read() as tx:
+        assert tx.require(a, "Attempt")["execution_state"] == "ended"
+
+
+def test_a_test_job_of_the_task_worktree_head_runs_there_and_its_check_decides_whether_it_counts(project, rl,
+                                                                                               shared):
+    store, ws = shared
+    wt = flow.worktree(project, "T-0002")
+    a = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "t", "--purpose",
+                         "design-test", "--resource", "shared", "--minutes", "5", who=R)))["attempt"]
+    rec = placed(project, a)
+    assert rec["layout"] == "task-worktree" and rec["source"] == str(wt)
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    assert "nothing to stage" in text and "source_check.start" in text
+    run_dir = Path(rec["run_dir"])
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "success", who=R))
+    out = ok(rl("task", "test", "T-0002", "--record", "pass", "--attempt", a, who=R))
+    assert "could not be read" in out
+    with project.read() as tx:
+        t = tx.require("T-0002")
+        assert t["tests"][-1]["source_check"] == "unverified"
+        assert any(f["code"] == "source-unverified" for f in t.get("flags") or [])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "source_check.start").write_text("ok\n")
+    (run_dir / "source_check.end").write_text("mismatch: uncommitted changes\n")
+    again = ok(rl("task", "test", "T-0002", "--record", "pass", "--attempt", a, who=R))
+    assert "now mismatch: uncommitted changes" in again and "no longer counts" in again
+    with project.read() as tx:
+        from smooth_research.tasks import _matching
+        t = tx.require("T-0002")
+        assert t["tests"][-1]["source_check"].startswith("mismatch") and not [
+            x for x in _matching(tx, t) if x.get("attempt") == a]
+        assert "task.test-source" in [e["type"] for e in tx.all("Event", entity_id="T-0002")]
+
+
+def test_a_test_job_whose_checks_both_say_ok_counts(project, rl, shared):
+    a = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "t", "--purpose",
+                         "design-test", "--resource", "shared", "--minutes", "5", who=R)))["attempt"]
+    run_dir = Path(placed(project, a)["run_dir"])
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    wrapper = wrapped(text)
+    assert sh(wrapper.replace("<your program>", "true")).returncode == 0
+    assert (run_dir / "source_check.start").read_text() == "ok\n" == (run_dir / "source_check.end").read_text()
+    out = ok(rl("task", "test", "T-0002", "--record", "pass", "--attempt", a, who=R))
+    assert "source check" not in out
+    with project.read() as tx:
+        assert tx.require("T-0002")["tests"][-1]["source_check"] == "ok"
+
+
+def test_a_resource_removed_since_registration_keeps_its_recorded_steps(project, rl, shared, tmp_path):
+    store, ws = shared
+    a = register(rl, "a")
+    configure(project, tmp_path / "elsewhere")
+    path = project.project.root / "smooth-research.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["compute"]["resources"] = {"other": config["compute"]["resources"]["shared"]}
+    config["compute"]["default"] = "other"
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    assert "no longer in compute.resources" in text and f"{ws}/src/" in text
+
+
+def test_ssh_with_code_git_fetches_then_stages_a_worktree_and_archive_keeps_a_snapshot(project, rl, tmp_path):
+    flow.dispatched(project, rl)
+    configure(project, tmp_path / "ws", connect="ssh", host="box", jobs="shell", code="git")
+    a = register(rl, "a")
+    assert placed(project, a)["layout"] == "worktree" and placed(project, a)["repo"] == f"{tmp_path}/ws/repo.git"
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    assert "repo.git" in text and "worktree add --detach" in text and "git push" in text
+    configure(project, tmp_path / "ws", connect="ssh", host="box", jobs="shell", code="archive")
+    b = register(rl, "b")
+    assert placed(project, b)["layout"] == "snapshot"
+    assert "code: git stages a worktree" in ok(rl("compute", "steps", "--attempt", b, who=R))
+
+
+def test_a_new_project_fetches_code_by_git_into_a_private_repository(tmp_path, monkeypatch):
+    from smooth_research.project import write_default_config
+    path = write_default_config(tmp_path)
+    assert yaml.safe_load(path.read_text())["compute"]["repository"] == "github-private"
+    assert compute  # (the module under test)
+
+
+def test_the_host_script_fetches_the_pushed_commit_and_stages_it_from_repo_git(project, rl, tmp_path):
+    flow.dispatched(project, rl)
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", str(origin))
+    configure(project, tmp_path / "ws", connect="ssh", host="box", jobs="shell", code="git", git_url=str(origin))
+    a = register(rl, "a")
+    wt = flow.worktree(project, "T-0002")
+    git(wt, "push", "-q", str(origin), "HEAD:refs/heads/sr/T-0002")
+    [script] = scripts(ok(rl("compute", "steps", "--attempt", a, who=R)))
+    done = sh(script)
+    assert done.returncode == 0, done.stderr
+    src = Path(placed(project, a)["source"])
+    assert (src / "plan.md").is_file() and (tmp_path / "ws" / "repo.git").is_dir()
+    assert (Path(f"{src}.users") / a).exists()

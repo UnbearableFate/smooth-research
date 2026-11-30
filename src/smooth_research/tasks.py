@@ -20,8 +20,9 @@ from __future__ import annotations
 import shlex
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
-from . import documents, flags, gitops, manifest
+from . import compute, documents, flags, gitops, manifest
 from .flags import Flags
 from .project import tests_mode
 from .research import design_key, sealed_copy, task_design, task_experiment
@@ -406,10 +407,12 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             raise RLError("INVALID", f"{attempt} tested {run['code_commit'][:12]}, not {commit[:12]}")
         command, at, design = ran["command"], run["code_commit"], ran.get("design")
         ok, detail = record == "pass", f"job {attempt}, log {log or 'not given'}"
+        checked = source_check(att)
         # results are ordered by when the job ended as observed (the executor's time), else when rl heard of it
         when = att.get("last_trusted_at") if att.get("execution_state") == "ended" else None
         when = when or att.get("closed_at") or now_utc()
     else:
+        checked = None
         if tests_mode(store.project.config) == "job":
             warnings.append(f"compute.tests is job: the tests ran here; usually they run as a short job (rl run "
                             f"register --task {tid} --request-id <new id> --purpose design-test --minutes N), then rl "
@@ -435,22 +438,40 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             raise RLError("CONFLICT", f"{tid}'s design or test command changed while the test ran: nothing was "
                                       "recorded; test again")
         same = [t for t in task.get("tests") or [] if attempt and t.get("attempt") == attempt]
-        if same:  # one job, one result: a repeated report changes nothing
+        if same:  # one job, one result: a repeated report changes nothing, but fills in a check not read before
             if same[0]["outcome"] != outcome:
                 raise RLError("CONFLICT", f"{attempt}'s result is recorded as {same[0]['outcome']} already")
+            if same[0].get("source_check") == "unverified" and checked and checked != "unverified":
+                tests = [{**t, "source_check": checked} if t is same[0] else t for t in task.get("tests") or []]
+                tx.update(tid, {"tests": tests})
+                tx.event("task.test-source", tid, f"{attempt}: {checked}")
+                return {"id": tid, "passed": ok, "duplicate": True,
+                        "summary": f"{tid}: {attempt}'s result ({outcome}) is recorded already; its source check is "
+                                   f"now {checked}" + ("" if checked == "ok" else
+                                                       ": it no longer counts for any commit")}
             return {"id": tid, "passed": ok, "duplicate": True,
                     "summary": f"{tid}: {attempt}'s result ({outcome}) is recorded already"}
+        if checked == "unverified":
+            fl.add("source-unverified", f"{attempt} ran in {tid}'s worktree and its source check files were not "
+                                        "readable when its result was recorded", {"attempt": attempt})
         tests = list(task.get("tests") or []) + [{"commit": at, "command": command, "outcome": outcome, "at": when,
                                                   "by": actor.name, "detail": detail, "design": design,
                                                   **({"attempt": attempt} if attempt else {}),
+                                                  **({"source_check": checked} if checked else {}),
                                                   **({"mainline": tip} if tip else {})}]
         tx.update(tid, {"tests": tests})
         fl.write(tx, tid)
         tx.event("task.tested", tid, f"{'pass' if ok else 'fail'} at {at[:12]}: {command}")
         task = tx.require(tid, "Task")
         after = merge_state(tx, store.project, task)
+        tidy = compute.cleanup_hint(tx, store.project, [attempt]) if attempt else []
+    said = {"unverified": "\nits source check could not be read (source_check.start/.end in the run directory): "
+                          "it counts for now and is flagged; once the files are there, run this command again",
+            None: "", "ok": ""}.get(checked, f"\nits source check says {checked}: recorded, and it counts for no "
+                                             "commit (the task worktree was not the commit it tested)")
     out = {**_result(tid, f"{tid} tests {'pass' if ok else 'FAIL'} at {at[:12]} ({command})"
-                     + ("" if ok else f": {detail}") + _manifest_note(store, tid, at), fl, warnings=warnings),
+                     + ("" if ok else f": {detail}") + _manifest_note(store, tid, at) + said
+                     + "".join(f"\n{t}" for t in tidy), fl, warnings=warnings),
            "passed": ok}
     seen = (before.outcome, before.key) if before else ("pass", None)  # no merge check owed before: as if passed
     if after and (after.outcome, after.key) != seen and (before or after.outcome == "fail"):
@@ -466,6 +487,24 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             if to != actor.name:  # a failure recorded by another reaches the acceptor without the observer
                 out["wake"] = [to]
     return out
+
+
+def source_check(att: dict) -> str | None:
+    """What the start and end checks of a test job run in the task worktree say (design 2026-11-30 bugfix 010-012,
+    4.4): ok, mismatch: <why>, or unverified when either file is missing or unreadable. None for other layouts."""
+    res = att.get("resource") or {}
+    if res.get("layout") != "task-worktree" or not res.get("run_dir"):
+        return None
+    said = []
+    for end in ("start", "end"):
+        try:
+            said.append((Path(res["run_dir"]) / f"source_check.{end}").read_text(encoding="utf-8").strip())
+        except OSError:
+            return "unverified"
+    bad = [s for s in said if s != "ok"]
+    if not bad:
+        return "ok"
+    return bad[0] if bad[0].startswith("mismatch") else f"mismatch: {bad[0][:200]}"
 
 
 def _manifest_note(store: Store, tid: str, commit: str) -> str:
@@ -538,8 +577,10 @@ def _matching(tx: Tx, task: dict, target: tuple[str | None, str | None] | None =
     command, design = target or test_target(tx, task)
     if not command:
         return []
+    # a test job whose task worktree was not the commit it tested is recorded, and counts for no commit (4.4)
     return [t for t in task.get("tests") or [] if t.get("command") == command
-            and (design is None or t.get("design") == design)]
+            and (design is None or t.get("design") == design)
+            and not str(t.get("source_check") or "").startswith("mismatch")]
 
 
 def test_state(tx: Tx, project, task: dict, commit: str | None,

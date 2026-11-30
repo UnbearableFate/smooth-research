@@ -30,7 +30,7 @@ ID_ARGS = ("id", "targets", "hypotheses", "parent", "assumes", "based_on", "supp
 # what rl --read-only runs: the commands that read the records and write no file (None: every action)
 READ_ONLY = {"status": None, "session": ("list",), "show": None, "history": None, "tree": (None, "prompt", "check"), "doctor": None, "inbox": None,
              "pack": None, "refs": None, "usage": None, "hypothesis": ("list",), "task": ("list",),
-             "run": ("show",)}
+             "run": ("show",), "compute": ("show", "steps")}
 
 
 def _writes(args) -> bool:
@@ -46,8 +46,8 @@ def _check_read_only(args) -> None:
     if _writes(args):
         what = " ".join(x for x in (args.command, action) if x)
         raise RLError("READ_ONLY", f"rl {what} writes (records, files or caches), and --read-only writes nothing. "
-                                   "It reads with status, show, history, tree, doctor, inbox, pack, refs and the "
-                                   "list and show subcommands")
+                                   "It reads with status, show, history, tree, doctor, inbox, pack, refs, "
+                                   "compute (show, steps) and the list and show subcommands")
 
 
 def _store(args) -> Store:
@@ -483,6 +483,8 @@ def cmd_usage(args):
 def cmd_compute(args):
     store = _store(args)
     if args.action == "steps":
+        if args.cleanup:
+            return compute.cleanup(store, args.resource)
         return compute.steps(store, args.resource, args.commit, args.attempt)
     if args.action == "sync":
         return compute.sync(store, args.resource)
@@ -857,6 +859,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("resource", nargs="?")
     sp.add_argument("--commit")
     sp.add_argument("--attempt")
+    sp.add_argument("--cleanup", action="store_true", help="with steps: the staged sources in the records and how "
+                    "to remove the ones no attempt needs")
     sp = add("docs", cmd_docs, "the coordinator commits docs/glossary.md or docs/explanations/*.md")
     sp.add_argument("paths")
     sp.add_argument("--message", required=True)

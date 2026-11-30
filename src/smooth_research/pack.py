@@ -69,6 +69,14 @@ def _inbox(tx: Tx, store: Store, who: str) -> list[str]:
     return inbox.render(items, who).splitlines()[1:] or ["nothing waits on you: end your turn"]
 
 
+def _source_label(test: dict) -> str:
+    """A test job run in the task worktree whose start and end checks did not both say ok (design 010-012, 4.4)."""
+    check = test.get("source_check")
+    if not check or check == "ok":
+        return ""
+    return " (source unverified)" if check == "unverified" else " (source mismatch: not counted)"
+
+
 def build(store: Store, actor: Actor) -> dict:
     role = actor.role
     gitops.warm(store)
@@ -386,7 +394,8 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], 
             prev = r["passes"][-2].get("commit")
             material += [f"recheck: diff with `git diff {(prev or '')[:12]} {(commit or '')[:12]}`"]
         tests = [x for x in t.get("tests") or [] if x["commit"] == commit]
-        material += [f"tests at this commit: {', '.join(x['outcome'] for x in tests) or 'none recorded'}"]
+        material += ["tests at this commit: " + (", ".join(x["outcome"] + _source_label(x) for x in tests)
+                                                 or "none recorded")]
         # findings ended rounds of this task left open: this round's verdict may close them (llm-opt bugfix design 6)
         from .reviews import earlier_round, holds_finding, open_findings, task_rounds
         left = [(o, f) for o in task_rounds(tx, t["id"]) if o.get("review_kind") == "design" and earlier_round(o, r)

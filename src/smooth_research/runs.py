@@ -130,6 +130,13 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
                        + "; registered as deviating, not evidence")
                 deviation = "does not match the sealed manifest: " + "; ".join(problems)
             deviates = True
+    own = None  # a test job of the task worktree's HEAD on a shared filesystem runs there (design 010-012, 4.4)
+    if res is not None and res.remote and res.connect == "local" and purpose in ("design-test", "review-test"):
+        try:
+            if gitops.head(store.project, task_id) == commit:
+                own = str(gitops.worktree_path(store.project, task_id))
+        except RLError:
+            own = None
     with store.write() as tx:
         previous = tx.request("run.register", request_id, payload)
         if previous:
@@ -162,7 +169,7 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
             if exp:
                 tx.link("of_experiment", run_id, exp["id"])
         attempt = f"ATT-{run_id.split('-')[1]}-{index}"
-        placed = {**res.record(), **compute.locations(store.project, res, commit, attempt)} if res else None
+        placed = {**res.record(), **compute.locations(store.project, res, commit, attempt, own)} if res else None
         expected = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(timespec="seconds") \
             if minutes else None
         tx.create("Attempt", {"id": attempt, "run_id": run_id, "index": index, "request_id": request_id,
@@ -329,10 +336,11 @@ def handled(store: Store, actor: Actor, attempts: list[str], note: str, minutes:
             tx.event("run.expected", a, f"{att.get('expected_end')} -> {new}: checked, still {att['execution_state']}")
             moved.append(f"{a} (expected end {new[11:16]} UTC)")
         tx.event("run.handled", attempts[0] if attempts else None, f"{', '.join(attempts)}: {note}")
+        tidy = compute.cleanup_hint(tx, store.project, done) if done else []
     parts = ([f"handled: {', '.join(done)}"] if done else []) + \
         ([f"checked, still running: {', '.join(moved)}"] if moved else []) + \
         ([f"not ended and no expected duration (give --minutes to expect it later): {', '.join(kept)}"] if kept else [])
-    return {"summary": "; ".join(parts) or "nothing handled"}
+    return {"summary": "\n".join(["; ".join(parts) or "nothing handled", *tidy])}
 
 
 # -- record ---------------------------------------------------------------------------------------------------
@@ -699,6 +707,7 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
         result = {"result": rid, "attempt": attempt}
         tx.remember("run.import-result", request_id, payload, result)
         tx.event("run.import_result", attempt, f"{rid} {reported['status']} ({scope_text})")
+        tidy = compute.cleanup_hint(tx, store.project, [attempt])
     notes = []
     if mismatches:
         notes.append("differs from the registration or the sealed manifest in " + ", ".join(
@@ -717,7 +726,7 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
         notes.append(f"attempt is still {att['execution_state']}: a result file is not an execution end record")
     return {**result, "mismatches": mismatches, "verification_scope": scope_text,
             "summary": f"{rid} {reported['status']} for {attempt} (checked: {scope_text})"
-                       + ("; " + "; ".join(notes) if notes else "")}
+                       + ("; " + "; ".join(notes) if notes else "") + "".join(f"\n{t}" for t in tidy)}
 
 
 def reject_result(store: Store, actor: Actor, result_id: str, reason: str) -> dict:

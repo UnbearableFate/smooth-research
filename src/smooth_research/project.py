@@ -722,6 +722,10 @@ def write_default_config(root: Path) -> Path:
                 "# (docs/configuration.md). limits: envelope_lines (shares of an envelope that are flagged),\n"
                 "# reviews_per_round (how many reviews a review round holds; its last one ends it).\n"
                 "# compute: where experiments run; rl connects to none of them (rl compute steps prints how to\n"
-                "# stage a commit there). compute.tests: local, or job when even tests must run as jobs.\n")
-        path.write_text(text + yaml.safe_dump(DEFAULT_CONFIG, sort_keys=False, allow_unicode=True), encoding="utf-8")
+                "# stage a commit there). compute.tests: local, or job when even tests must run as jobs.\n"
+                "# A new project's remote resources fetch code by git (code: git, the default for ssh and\n"
+                "# pi-env-mcp): rl compute sync pushes, creating a private GitHub repository when there is no\n"
+                "# remote (compute.repository: github-private); a host stages each commit as a worktree.\n")
+        fresh = {**DEFAULT_CONFIG, "compute": {**DEFAULT_CONFIG["compute"], "repository": "github-private"}}
+        path.write_text(text + yaml.safe_dump(fresh, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return path

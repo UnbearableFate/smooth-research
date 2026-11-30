@@ -41,6 +41,7 @@ CODES = {
     "round-ended": "a review asked for again after its round ended (a new round was opened instead)",
     "category": "an engineering finding inside the protected scope, without the reason it is not a method finding",
     "no-executor": "a run registered without --resource in a project whose compute goes through an executor",
+    "source-unverified": "a test job run in the task worktree recorded before its source check could be read",
 }
 
 
@@ -119,6 +120,10 @@ def settled(tx: Tx, project, rec: dict, f: dict) -> str | None:
                 return None  # which design it sealed is not recorded: no pass can be credited to it
             state = test_state(tx, project, rec, commit, target) if commit else None
             return state.settled_text() if state and state.outcome == "pass" else None
+        if code == "source-unverified" and about.get("attempt"):
+            found = [t for t in rec.get("tests") or [] if t.get("attempt") == about["attempt"]]
+            check = (found[-1].get("source_check") if found else None) or "unverified"
+            return None if check == "unverified" else f"source check of {about['attempt']} read later: {check}"
         if code == "open-findings":
             refs = about.get("findings") or [f"{m[1]}#F{m[2]}" for m in FINDING_REF.finditer(f.get("text") or "")]
             if not refs:

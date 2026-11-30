@@ -8,10 +8,13 @@ submits jobs. That MCP server is reached through the resource's connection: unde
 on the host and offers its tools as its own (Resource.executor). The one exception is the git side of sync: for the resources that fetch code by git, rl compute
 sync pushes the current branch, after creating the git remote as a
 private GitHub repository when it is missing and compute.repository allows it; the clone on the host is again a
-printed step. A remote run always executes a read-only snapshot of one full commit,
-<workspace>/snapshots/<commit>/, so the branch or worktree it came from does not matter and a branch that moves
-on cannot change a queued job. An attempt registered with --resource keeps the resource and its planned
-locations.
+printed step. A remote run executes one full commit staged read-only (design 2026-11-30 bugfix 010-012, 4): a
+detached worktree <workspace>/src/<commit> made from the host's repo.git (code: git) or, on a shared filesystem
+(connect: local), from the project's own repository; a test job on a shared filesystem of the task worktree's
+HEAD runs in the task worktree, checked at its start and end; an explicit code: archive over ssh or pi-env-mcp
+keeps the older read-only snapshot <workspace>/snapshots/<commit>. A staged worktree is shared by the attempts of
+one commit, each noting its use in <src>.users/<attempt>, and removed by a printed script once none uses it. An
+attempt registered with --resource keeps the resource, its layout and its locations; its steps follow them.
 """
 
 from __future__ import annotations
@@ -139,33 +142,67 @@ def pack_text(project: Project) -> str:
     return "\n".join(lines)
 
 
-def _attempt_facts(store: Store, attempt: str) -> tuple[str | None, str | None, str]:
-    """(resource name recorded on the attempt, the full commit of its RunSpec, the RunSpec digest)."""
+def _attempt_facts(store: Store, attempt: str) -> tuple[dict, str | None, str]:
+    """(the resource recorded on the attempt, the full commit of its RunSpec, the RunSpec digest)."""
     with store.read() as tx:
         att = tx.require(attempt, "Attempt")
         run = tx.require(att["run_id"])
     commit = run.get("code_commit") or run["spec"].get("commit")  # the one representation runs.register writes
-    return (att.get("resource") or {}).get("name"), commit, run["spec_digest"]
+    return att.get("resource") or {}, commit, run["spec_digest"]
 
 
-def locations(project: Project, res: Resource, commit: str | None, attempt: str | None) -> dict:
-    """Where the code and the outputs of an attempt are on the resource (planned, not checked)."""
+PLACED = ("layout", "source", "project", "run_dir", "snapshot", "repo", "checkout")  # what an attempt keeps of where
+
+
+def locations(project: Project, res: Resource, commit: str | None, attempt: str | None,
+              task_worktree: str | None = None) -> dict:
+    """Where the code and the outputs of an attempt are on the resource (planned, not checked), and how the code gets
+    there (layout, design 2026-11-30 bugfix 010-012, 4.2): checkout (this machine: the caller's checkout), worktree
+    (a detached worktree <ws>/src/<commit> made from repo, which is <ws>/repo.git on a host or the project's own
+    repository on a shared filesystem), task-worktree (a test job on a shared filesystem of the task worktree's
+    HEAD: task_worktree), snapshot (git archive to <ws>/snapshots/<commit>: an explicit code: archive over ssh or
+    pi-env-mcp)."""
     att = attempt or "<ATT>"
     if not res.remote:
-        return {"checkout": str(project.checkout), "run_dir": f"research/artifacts/{att}"}
+        return {"layout": "checkout", "source": str(project.checkout), "checkout": str(project.checkout),
+                "run_dir": f"research/artifacts/{att}"}
     top = repo_top(project.root) or project.root
     sub = project.root.relative_to(top).as_posix()
-    snapshot = f"{res.workspace}/snapshots/{commit or '<commit>'}"
-    return {"snapshot": snapshot, "project": snapshot if sub == "." else f"{snapshot}/{sub}",
-            "run_dir": f"{res.workspace}/runs/{att}"}
+    sha = commit or "<commit>"
+    if task_worktree:
+        layout, source = "task-worktree", task_worktree
+    elif res.connect == "local" or res.code == "git":
+        layout, source = "worktree", f"{res.workspace}/src/{sha}"
+    else:
+        layout, source = "snapshot", f"{res.workspace}/snapshots/{sha}"
+    out = {"layout": layout, "source": source, "project": source if sub == "." else f"{source}/{sub}",
+           "run_dir": f"{res.workspace}/runs/{att}"}
+    if layout == "snapshot":
+        out["snapshot"] = source
+    if layout == "worktree":
+        out["repo"] = str(top) if res.connect == "local" else f"{res.workspace}/repo.git"
+    return out
+
+
+def _recorded_resource(rec: dict) -> Resource | None:
+    """The resource as an attempt recorded it, when the configuration no longer has it."""
+    import dataclasses
+    names = {f.name for f in dataclasses.fields(Resource)}
+    try:
+        return Resource(**{k: v for k, v in rec.items() if k in names})
+    except TypeError:
+        return None
 
 
 def steps(store: Store, name: str | None = None, commit: str | None = None, attempt: str | None = None) -> dict:
     """rl compute steps: how to get one commit's code to a resource, start it there and bring the results back."""
     project = store.project
-    recorded, problems, digest = None, [], "<spec_digest>"
+    recorded, problems, digest, placed = None, [], "<spec_digest>", {}
+    notes: list[str] = []
     if attempt:
-        recorded, spec_commit, digest = _attempt_facts(store, attempt)
+        kept, spec_commit, digest = _attempt_facts(store, attempt)
+        recorded = kept.get("name")
+        placed = {k: kept[k] for k in PLACED if kept.get(k)} if kept.get("layout") else {}
         if name and recorded and name != recorded:
             raise RLError("CONFLICT", f"{attempt} was registered for resource {recorded}, not {name}")
         if commit and spec_commit and commit != spec_commit:
@@ -174,7 +211,13 @@ def steps(store: Store, name: str | None = None, commit: str | None = None, atte
         if not commit:
             problems.append(f"the RunSpec of {attempt} names no commit (only a content digest or unknown): a "
                             "remote run stages one commit, so register the run again at a commit (--commit <full id>)")
-    res = resource(project, name or recorded)
+    try:
+        res = resource(project, name or recorded)
+    except RLError as exc:  # renamed or removed since: the attempt's own record says where it is
+        res = _recorded_resource(kept) if attempt and recorded and exc.code == "NOT_FOUND" else None
+        if res is None:
+            raise
+        notes.append(f"note: {recorded} is no longer in compute.resources; these steps use what {attempt} recorded")
     if commit is None and not attempt:
         commit = _git(project.checkout, "rev-parse", "--verify", "--quiet", "HEAD", check=False) or None
     facts = _git_facts(project, res, commit)
@@ -187,10 +230,12 @@ def steps(store: Store, name: str | None = None, commit: str | None = None, atte
     out: list[str] = [f"# {res.describe()}"]
     if coordinator_is_login(project.config) or res.connect == "local":
         out.append(LOGIN_POLICY)
+    out += notes
     if attempt and not recorded:
         out.append(f"note: {attempt} was registered without --resource; this assumes {res.name}")
     out += [f"problem: {p}" for p in problems if res.remote or "no commit" not in p]
-    if res.remote and commit and FULL_COMMIT.match(commit):  # llm-opt bugfix design 1.4: noted, not solved here
+    where = placed or locations(project, res, commit, attempt)
+    if where.get("layout") == "snapshot" and commit and FULL_COMMIT.match(commit):  # llm-opt bugfix design 1.4
         try:
             from .gitops import gitlinks
             subs = gitlinks(project, commit)
@@ -198,15 +243,18 @@ def steps(store: Store, name: str | None = None, commit: str | None = None, atte
             subs = []
         if subs:
             out.append(f"note: the staged source (git archive) holds no submodule content ({', '.join(subs[:4])}): "
-                       "prepare it on the compute side")
-    where = locations(project, res, commit, attempt)
+                       "prepare it on the compute side, or use code: git (a worktree with its submodules)")
+    if where.get("layout") == "snapshot" and res.connect != "local" and res.code == "archive":
+        out.append("note: code: archive uploads a snapshot that is never removed and holds no submodules; code: git "
+                   "stages a worktree that is removed once no attempt uses it")
     att = attempt or "<ATT>"
-    env = f"SR_ATTEMPT_ID={att} SR_SPEC_DIGEST={digest}"
-    if not res.remote:
-        out += _local_steps(project, res, commit, facts, env, att, where)
+    env = f"SR_ATTEMPT_ID={att} SR_SPEC_DIGEST={digest} PYTHONDONTWRITEBYTECODE=1"
+    if where.get("layout") == "checkout" or not res.remote:
+        out += _local_steps(project, res, commit, facts, env, att, {"checkout": str(project.checkout), **where})
     else:
-        out += _sync_steps(project, res, commit, facts, where)
-        out += _run_steps(res, env, att, where)
+        out += _sync_steps(project, res, commit, facts, where, attempt)
+        out += _run_steps(res, env, att, where, commit or "<commit>",
+                          str(project.root) if res.connect == "local" else None)
         out += _fetch_steps(project, res, att, where)
     return {"resource": res.record(), "commit": commit, "locations": where, "problems": problems,
             "summary": "\n".join(out)}
@@ -229,10 +277,11 @@ def _local_steps(project: Project, res: Resource, commit: str | None, facts: dic
         return lines
     start = "with Bash run_in_background (or nohup ... &)"
     lines += [f"2. Run {start}, with {env}; write outputs and manifest.json (carrying the spec digest) to "
-              f"{where['run_dir']}/.",
-              f"3. Record: rl run record --attempt {att} --source local-shell --state running --exec-kind "
-              "local_process --exec-namespace host:$(hostname) --exec-id <pid>; at the end --state ended "
-              "--outcome success|failed.",
+              f"{where['run_dir']}/; wrap the program so that its end is written and sent even if no one watches:",
+              _indent(end_wrapper(att, where["run_dir"], "local-shell", str(project.root))),
+              f"3. Record its start: rl run record --attempt {att} --source local-shell --state running --exec-kind "
+              "local_process --exec-namespace host:$(hostname) --exec-id <pid>; the wrapper records the end (or "
+              f"rl run record --observation @{where['run_dir']}/end.observation.json when it could not).",
               f"4. rl run import-result --attempt {att} --manifest @{where['run_dir']}/manifest.json "
               "--request-id <unique>"]
     return lines
@@ -252,7 +301,172 @@ def _indent(text: str) -> str:
     return "\n".join(f"   {line}" if line else "" for line in text.splitlines())
 
 
-def _sync_steps(project: Project, res: Resource, commit: str | None, facts: dict, where: dict) -> list[str]:
+# -- staging (design 2026-11-30 bugfix 010-012, 4.3-4.5): printed scripts that run on the host ---------------------
+
+# Whether $src is the stage of $sha: a detached worktree of $repo at that commit, clean, its submodules initialized
+# at the commits it records, nothing in it writable. Every step's failure fails the check; no empty output is taken
+# for success.
+CHECK = """check() {
+  [ -d "$src" ] || return 1
+  c1=$(git -C "$src" rev-parse --path-format=absolute --git-common-dir) || return 1
+  c2=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir) || return 1
+  [ "$c1" = "$c2" ] || return 1
+  if git -C "$src" symbolic-ref -q HEAD >/dev/null; then return 1; fi
+  h=$(git -C "$src" rev-parse HEAD) || return 1; [ "$h" = "$sha" ] || return 1
+  st=$(git -C "$src" status --porcelain --ignore-submodules=none --untracked-files=all) || return 1
+  [ -z "$st" ] || return 1
+  ss=$(git -C "$src" submodule status --recursive) || return 1
+  if printf '%s\\n' "$ss" | grep -q '^[-+U]'; then return 1; fi
+  w=$(find "$src" ! -type l -perm /222 -print -quit) || return 1; [ -z "$w" ]
+}"""
+
+
+def _vars(where: dict, sha: str, att: str | None) -> str:
+    src = where["source"]
+    ws = src.rsplit("/src/", 1)[0]
+    use = _sh(att) if att else "\"manual-$(date -u +%Y%m%dT%H%M%S)-$$\""
+    return (f"ws={_sh(ws)}; sha={sha}; att={use}; repo={_sh(where['repo'])}\n"
+            'src="$ws/src/$sha"; ready="$src.ready"; mark="$src.staging"; users="$src.users"\n')
+
+
+def stage_script(where: dict, sha: str, att: str | None) -> str:
+    """The script that stages one commit as a detached worktree (layout worktree) and notes the attempt's use of it;
+    without an attempt (steps --commit) a manual use, released by the command it prints."""
+    return ("set -eu\n" + _vars(where, sha, att)
+            + 'mkdir -p "$ws/src" "$ws/runs"\nexec 9>"$ws/src/.stage.lock"; flock 9\n' + CHECK + "\n"
+            + 'if [ -e "$mark" ]; then\n'
+              '  if [ -d "$users" ]; then\n'
+              '    u=$(ls -A "$users") || { echo "cannot list $users: kept" >&2; exit 1; }\n'
+              '    [ -z "$u" ] || { echo "$src is marked in transition but used by $u: kept for inspection" >&2; '
+              'exit 1; }\n'
+              '  fi\n'
+              '  if [ -e "$src" ]; then chmod -R u+w "$src"; rm -rf "$src"; fi\n'
+              '  git -C "$repo" worktree prune; rm -f "$ready" "$mark"\n'
+              'fi\n'
+              'if [ -e "$ready" ]; then\n'
+              '  check || { echo "staged source $src fails its check: kept for inspection" >&2; exit 1; }\n'
+              'else\n'
+              '  if [ -e "$src" ]; then echo "$src exists but was not staged by rl (no marker): kept for '
+              'inspection" >&2; exit 1; fi\n'
+              '  : > "$mark"\n'
+              '  git -C "$repo" worktree add --detach "$src" "$sha"\n'
+              '  git -C "$src" submodule update --init --recursive\n'
+              '  chmod -R a-w "$src"\n'
+              '  check || { echo "staging $src did not pass its check: left marked for the next run to redo" >&2; '
+              'exit 1; }\n'
+              '  : > "$ready"; rm -f "$mark"\n'
+              'fi\n'
+              'mkdir -p "$users"; : > "$users/$att"\n'
+              'echo "staged: $src (used by $att; released by rm -f $users/$att)"')
+
+
+def cleanup_script(where: dict, sha: str) -> str:
+    """The script that removes a staged worktree once no attempt uses it, judged when it runs, under the staging
+    lock (layout worktree); any failed check keeps it."""
+    return ("set -eu\n" + _vars(where, sha, "-")
+            + 'exec 9>"$ws/src/.stage.lock"; flock 9\n'
+              'if [ -e "$ready" ]; then mv "$ready" "$mark"\n'
+              'elif [ ! -e "$mark" ]; then echo "$src is not a stage rl made: nothing removed"; exit 0; fi\n'
+              'if [ -d "$users" ]; then\n'
+              '  u=$(ls -A "$users") || { mv "$mark" "$ready"; echo "cannot list $users: $src kept" >&2; exit 1; }\n'
+              '  [ -z "$u" ] || { mv "$mark" "$ready"; echo "$src kept: used by $u"; exit 0; }\n'
+              'fi\n'
+              'if [ -e "$src" ]; then chmod -R u+w "$src"; rm -rf "$src"; fi\n'
+              'git -C "$repo" worktree prune\n'
+              'rm -rf "$users"; rm -f "$mark"; echo "removed $src"')
+
+
+def end_wrapper(att: str, run_dir: str, source: str, deliver: str | None = None, before: str = "",
+                after: str = "") -> str:
+    """The job's wrapper around the program (design 3.2): however the job ends, it writes the whole end observation
+    to <run_dir>/end.observation.json, then, where rl can run (deliver: the project directory), sends it with three
+    retries; a host without rl brings the file back with the results. before/after: checks of the code it runs,
+    after the trap is set (a failed check still ends with an observation)."""
+    send = ""
+    if deliver:
+        from .launch import rl_command
+        rl = rl_command()
+        send = (f'  if command -v {_sh(rl)} >/dev/null 2>&1; then for d in 0 10 30 90; do sleep "$d"; '
+                f'{_sh(rl)} --project {_sh(deliver)} run record --observation "@$f" && break; done; fi\n')
+    return ("set -u\n" + f"run_dir={_sh(run_dir)}; att={_sh(att)}; mkdir -p \"$run_dir\"\n"
+            + "finish() {\n  rc=$?\n" + after
+            + '  [ "$rc" = 0 ] && outcome=success || outcome=failed\n'
+              '  f="$run_dir/end.observation.json"\n'
+              '  printf \'{"attempt_id": "%s", "record_id": "end-%s", "source": "%s", "observed_at": "%s", '
+              '"execution_state": "ended", "outcome": "%s", "raw_state": "exit %s"}\\n\' "$att" "$att" '
+            + f'{_sh(source)} "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$outcome" "$rc" > "$f"\n'
+            + send + "}\ntrap finish EXIT\n" + before + "<your program>")
+
+
+SOURCE_CHECK = """sc() {
+  h=$(git -C "$src" rev-parse HEAD) || { echo "mismatch: git rev-parse failed"; return; }
+  [ "$h" = "$sha" ] || { echo "mismatch: HEAD is $h"; return; }
+  st=$(git -C "$src" status --porcelain --ignore-submodules=none) || { echo "mismatch: git status failed"; return; }
+  [ -z "$st" ] || { echo "mismatch: uncommitted changes"; return; }
+  echo ok
+}"""
+
+
+def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | None) -> str:
+    """The wrapper of a job that runs staged code (layout worktree: the stage's check before the program, the use
+    released at the end) or the task worktree (layout task-worktree: source_check.start and .end)."""
+    source = res.jobs.partition(":")[2] or res.connect
+    if where.get("layout") == "worktree":
+        before = (_vars(where, sha, att).replace("set -eu\n", "") + CHECK + "\n"
+                  + 'check || { echo "$src fails its check: not run" >&2; exit 1; }\n')
+        return end_wrapper(att, where["run_dir"], source, deliver, before, '  rm -f "$users/$att"\n')
+    if where.get("layout") == "task-worktree":
+        before = (f"src={_sh(where['source'])}; sha={sha}\n" + SOURCE_CHECK + "\n"
+                  + 'sc > "$run_dir/source_check.start"\n')
+        return end_wrapper(att, where["run_dir"], source, deliver, before,
+                           '  sc > "$run_dir/source_check.end"\n')
+    return end_wrapper(att, where["run_dir"], source, deliver)
+
+
+def _sync_steps(project: Project, res: Resource, commit: str | None, facts: dict, where: dict,
+                attempt: str | None = None) -> list[str]:
+    sha = commit or "<commit>"
+    layout = where.get("layout", "snapshot")
+    if layout == "task-worktree":
+        return [f"1. Code: the task worktree {where['source']} at {sha[:12]} (a test job of its HEAD on the shared "
+                "filesystem); nothing to stage. The job wrapper checks it at the start and at the end and writes "
+                "source_check.start and .end to the run directory; rl task test --record reads them."]
+    if layout == "worktree":
+        lines = [f"1. Stage {sha[:12]} once as {where['source']} (a detached worktree with its submodules, "
+                 "read-only; the attempts of one commit share it and each notes its use in "
+                 f"{where['source']}.users/; it is removed once none uses it):"]
+        script = stage_script(where, sha, attempt)
+        if res.connect == "local":
+            lines += ["   Shared filesystem: from the project's repository, with no upload or git push.",
+                      _remote(res, script)]
+            if not attempt:
+                lines.append("   No attempt: its use is noted as manual-<time>-<pid>; release it when done with "
+                             "the rm -f it prints.")
+            return lines
+        branch, pushed = facts.get("branch"), facts.get("pushed") or []
+        if pushed:
+            lines.append(f"   a. Already on {', '.join(pushed)} (as of the last push or fetch).")
+        elif branch and branch.startswith("sr-accept/"):
+            lines.append(f"   a. Push it: rl compute sync (it pushes the merge candidate {branch})")
+        elif branch:
+            lines.append(f"   a. Push it (in {facts['checkout']}): git push {res.git_remote} {branch}")
+        else:
+            lines.append(f"   a. Push a branch that contains it: git push {res.git_remote} <branch> (no local branch "
+                         "contains it)")
+        url = facts.get("url") or "<repository URL>"
+        fetch = (f"ws={_sh(where['source'].rsplit('/src/', 1)[0])}\n" + _clone(url).rstrip("\n")
+                 + "\ngit -C \"$ws/repo.git\" cat-file -e " + f"{sha}^{{commit}}\n")
+        lines.append("   b. Fetch it on the host, then stage it (the host needs read access to the repository and "
+                     "its submodules; a failed fetch fails the script, nothing else is used):")
+        lines.append(_remote(res, "set -eu\n" + fetch + script.removeprefix("set -eu\n")))
+        if not attempt:
+            lines.append("   No attempt: its use is noted as manual-<time>-<pid>; release it when done with the "
+                         "rm -f it prints.")
+        return lines
+    return _snapshot_steps(project, res, commit, facts, where)
+
+
+def _snapshot_steps(project: Project, res: Resource, commit: str | None, facts: dict, where: dict) -> list[str]:
     sha = commit or "<commit>"
     ws, snap = res.workspace, where["snapshot"]
     sub = where["project"][len(snap):].lstrip("/")  # the project's directory in the repository ('' at its top)
@@ -324,15 +538,22 @@ def _clone(url: str) -> str:
             "git -C \"$ws/repo.git\" fetch --quiet --prune origin '+refs/heads/*:refs/heads/*'\n")
 
 
-def _run_steps(res: Resource, env: str, att: str, where: dict) -> list[str]:
+def _run_steps(res: Resource, env: str, att: str, where: dict, sha: str | None = None,
+               deliver: str | None = None) -> list[str]:
     run_dir, workdir = where["run_dir"], where["project"]
+    wrap = []
+    if res.remote and where.get("layout") in ("worktree", "task-worktree"):
+        wrap = ["   The job script wraps the program (it checks the code it runs, releases its use of the stage and "
+                "writes the end observation however the job ends" + ("" if deliver else
+                                                                    "; the file comes back with the results") + "):",
+                _indent(job_wrapper(res, att, where, sha or "<commit>", deliver))]
     if res.jobs == "shell":
         how = ("pi-env-mcp bash with run_in_background" if res.connect == "pi-env-mcp"
                else f"ssh {_sh(res.host)} 'nohup ... &'")
         record = (f"rl run record --attempt {att} --source {res.connect} --state running --exec-kind remote_process "
                   f"--exec-namespace host:{res.host} --exec-id <pid>")
         return [f"2. Run from {workdir} ({how}), with {env}, writing only to {run_dir}/ and ending with "
-                f"{run_dir}/manifest.json (carrying the spec digest); then {record}."]
+                f"{run_dir}/manifest.json (carrying the spec digest); then {record}.", *wrap]
     kind, _, tool = res.jobs.partition(":")
     code = f"{workdir} (read-only)" if res.remote else workdir
     lines = [f"2. Submit with {res.executor()}: job script and workdir in {code}, {env}, request key sr:{att}, "
@@ -341,6 +562,7 @@ def _run_steps(res: Resource, env: str, att: str, where: dict) -> list[str]:
         lines.append("   Without those tools, pi-env-mcp's hosts shows the server's state and the end of its stderr, "
                      "and hosts with connect: true starts it again; a server missing from pi-env-mcp's configuration "
                      f"is a setup problem to report, not a reason to register {tool} over ssh.")
+    lines += wrap
     if kind == "mcp":
         if res.workspace:
             lines.append(f"   Use {res.workspace} as the executor's project workspace if it requires one (for example "
@@ -370,7 +592,8 @@ def _fetch_steps(project: Project, res: Resource, att: str, where: dict) -> list
     else:
         fetch = (f"mkdir -p {_sh(str(local))} && scp -q -o BatchMode=yes {_sh(res.host)}:{run_dir}/manifest.json "
                  f"{_sh(str(local))}/ (and the small files it lists)")
-    return [f"3. After the end (exit 0 is not application success): {fetch}; list checkpoints and other large "
+    return [f"3. After the end (exit 0 is not application success): {fetch}, and {run_dir}/end.observation.json "
+            f"(then rl run record --observation @{local}/end.observation.json); list checkpoints and other large "
             f"files as {{\"uri\": \"{res.name}:<absolute path>\"}} (recorded as not read).",
             f"4. rl run import-result --attempt {att} --manifest @{local}/manifest.json --request-id <unique>"]
 
@@ -576,3 +799,79 @@ def sync(store: Store, name: str | None = None) -> dict:
         lines.append(_remote(res, script.rstrip("\n")))
     lines += [f"problem: {p}" for p in problems]
     return {"pushed": pushed, "problems": problems, "summary": "\n".join(lines)}
+
+
+# -- removing staged code (design 2026-11-30 bugfix 010-012, 4.5) -----------------------------------------------
+
+def _stages(tx) -> dict[tuple[str, str], list[dict]]:
+    """The attempts of each staged source in the records: (resource name, source) -> attempts."""
+    out: dict[tuple[str, str], list[dict]] = {}
+    for att in tx.all("Attempt"):
+        res = att.get("resource") or {}
+        if res.get("layout") in ("worktree", "snapshot") and res.get("source") and "<" not in res["source"]:
+            out.setdefault((res.get("name") or "?", res["source"]), []).append(att)
+    return out
+
+
+def _done(att: dict, recorded: set) -> bool:
+    from .runs import disposed
+    return att.get("execution_state") == "ended" and disposed(att, recorded)
+
+
+def _recorded_tests(tx) -> set:
+    return {x["attempt"] for t in tx.all("Task") for x in t.get("tests") or [] if x.get("attempt")}
+
+
+def _removal(project: Project, rec: dict, group: list[dict], releases: bool) -> list[str]:
+    """How to remove one staged source whose attempts are all ended and disposed of in the records."""
+    try:
+        res = resource(project, rec.get("name"))
+    except RLError:
+        res = _recorded_resource(rec)
+    src, ids = rec["source"], ", ".join(a["id"] for a in group)
+    if res is None:
+        return [f"{src} ({ids}): its resource {rec.get('name')} is not configured; remove it by hand"]
+    if rec.get("layout") == "snapshot":
+        return [f"{src} ({ids}; a snapshot, no record of its users): once you have made sure no job uses it, "
+                f"remove it on {res.host or 'the shared filesystem'}: chmod -R u+w {_sh(src)} && rm -rf {_sh(src)}"]
+    where = {k: rec[k] for k in PLACED if rec.get(k)}
+    sha = src.rsplit("/", 1)[1]
+    lines = [f"{src} is used by no attempt the records have open ({ids}); remove it (the script keeps it if a use "
+             "is still noted):", _remote(res, cleanup_script(where, sha))]
+    if releases:
+        lines.append("   A job killed hard leaves its use noted; once you have made sure the job is gone, release it: "
+                     + "; ".join(f"rm -f {_sh(src + '.users/' + a['id'])}" for a in group))
+    return lines
+
+
+def cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
+    """After import-result, handled or test --record: how to remove the staged sources of these attempts that no
+    attempt in the records needs any more. Empty when there is none."""
+    recorded = _recorded_tests(tx)
+    out: list[str] = []
+    for (name, src), group in _stages(tx).items():
+        if not any(a["id"] in attempts for a in group) or not all(_done(a, recorded) for a in group):
+            continue
+        rec = next(a for a in group if a["id"] in attempts)["resource"]
+        out += _removal(project, rec, group, releases=False)
+    return out
+
+
+def cleanup(store: Store, name: str | None = None) -> dict:
+    """rl compute steps --cleanup [resource]: every staged source in the records, and how to remove the ones whose
+    attempts are all ended and disposed of (read-only: it prints, the agent runs them on the host)."""
+    with store.read() as tx:
+        stages, recorded = _stages(tx), _recorded_tests(tx)
+    lines, removable = [], 0
+    for (res_name, src), group in sorted(stages.items()):
+        if name and res_name != name:
+            continue
+        waiting = [a for a in group if not _done(a, recorded)]
+        if waiting:
+            lines.append(f"{src}: in use by " + ", ".join(f"{a['id']} ({a.get('execution_state')})" for a in waiting))
+            continue
+        removable += 1
+        lines += _removal(store.project, group[0]["resource"], group, releases=True)
+    head = (f"staged sources{' on ' + name if name else ''}: {removable} removable"
+            if lines else "no staged sources in the records")
+    return {"summary": "\n".join([head, *lines]), "removable": removable}
