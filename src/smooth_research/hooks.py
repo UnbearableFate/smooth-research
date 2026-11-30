@@ -157,7 +157,8 @@ def stop(host: str, raw: str) -> dict:
         if not items:
             return {}
         from .sessions import mark_told
-        mark_told(store, s["id"], items, "handed over by the Stop hook", budget=HOOK_BUDGET_S)
+        if not mark_told(store, s["id"], items, "handed over by the Stop hook", budget=HOOK_BUDGET_S):
+            return {}  # not noted as handed over: blocking would hand the same over again at every stop
         return {"decision": "block",
                 "reason": f"{NOTICE} New since you last looked (rl inbox lists all):\n{_lines(items)}\n"
                           "Handle these, then end your turn."}

@@ -1,6 +1,6 @@
 # Smooth Research：llm-opt 问题记录 010–012、远程代码暂存（snapshot → detached worktree）、观察者职责与插件问题记录的修改设计
 
-2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整）
+2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整，10.4 节是代码评审的处理）
 
 来源：
 
@@ -400,6 +400,28 @@ echo "staged: $src"
 | 11–13、Low | Medium/Low | 接受，已在第 6 节的实现中改 | 6.2、6.3 |
 
 三轮之后剩下的都是实现层面的细节，设计结构不再变。按 AGENTS.md 通用规则 5，设计评审到此为止（编写方判断），转入实现；实现完成后的代码评审会逐条核对这些修法。
+
+### 10.4 代码评审第一轮（`gpt-6.2-astra_aa9f534_261130-1442.md`）
+
+十五条都接受，各自用最小的改法；回归测试在 `tests/test_impl_review_fixes.py`、`test_staging.py`、`test_git_facts.py`、`test_upgrade.py`。
+
+| # | 级别 | 处理 |
+|---|---|---|
+| 1 | High | `compute.placed_resource`：配置里同名资源仍指同一地点（kind、host、connect、workspace、code）才用配置，否则用记下的值并说明；暂存的分组和删除提示按地点（connect、host、source）而不是资源名 |
+| 2 | High | `source_check` 两个文件各读各的（不可解码的字节按替换读）：任一已知不符就排除，两个都 ok 才算验证，其余为 unverified；补上校验结果后走正常的合并交接，不提前返回 |
+| 3 | High | Stop 记不下“已交出”时不阻止结束 |
+| 4 | High | 关闭失联会话的写事务里重查该行仍是 open、绑定未变 |
+| 5 | High | `_v8` 按 `run.record` 事件的顺序找第一条被采纳的 running 和处置时生效的结束观察；对不上的留空 |
+| 6 | High | 每种布局（snapshot、本机 checkout、shell 作业）都打印包装；TERM/INT/HUP 转成退出码，结束观察只写一次；送达只在 `error[LOCKED]` 时重试 |
+| 7 | High | git 事实：本命令内的答案（含 False/None）记在内存，`--read-only` 不写文件；只持久化 tree 和肯定的祖先关系；锁内不再重问预热时问过的 |
+| 8 | Medium | 观察者的补送和上限检查按收件人/会话各自 `try`，开不了（含抛错）都退避 |
+| 9 | Medium | 结束事项的键带上生效的结束观察 id（`@rev`） |
+| 10 | Medium | 一次交接一个截止时间（`sessions.handoff`），各次记账写入用剩余时间；键入成功与记账失败分开说 |
+| 11 | Medium | 包装在程序前 `cd` 到记下的项目目录，进不去就以失败结束 |
+| 12 | Medium | 删除脚本先确认占用目录是可列出的目录（不是目录、是符号链接或列不出都保留并以 1 退出），再把 ready 改成过渡标记；暂存脚本的过渡分支同样检查 |
+| 13 | Medium | 恢复要求新读数里所有窗口都有余量；恢复后仍显示的同一段上限文字记在 `_recovered`，不再开新的停摆 |
+| 14 | Medium | 其他种类（含假设任务）被接受后的 worktree 也走清理报告 |
+| 15 | Medium | `rl task test --commit` 不带 `--record` 时拒绝并给出作业登记的步骤（只有记录已有作业的结果才用 `--commit`） |
 
 ## 11. 实现中的调整
 

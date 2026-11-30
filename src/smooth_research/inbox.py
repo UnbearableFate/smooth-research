@@ -229,9 +229,16 @@ class Rules:
     def run(self) -> list[Item]:
         for rule in (self.scientist_tasks, self.researcher_tasks, self.task_results, self.reviews, self.advice,
                      self.jobs, self.coordinator, self.user, self.asks_answered, self.upstream, self.usage,
-                     self.dialogue, self.sessions_blocked, self.stopped):
+                     self.dialogue, self.sessions_blocked, self.stopped, self.other_worktrees):
             rule()
         return self.items
+
+    def other_worktrees(self) -> None:
+        """The worktrees of accepted hypothesis (and older tree and phase) tasks: reported like an execute task's
+        once nothing under them needs them (5.3)."""
+        for t in self.tasks:
+            if t["state"] == "accepted" and t["kind"] not in ("execute", "prep"):
+                self.cleanup_worktree(t)
 
     def scientist_tasks(self) -> None:
         """Hypothesis tasks, on the list of the scientist of their hypothesis unless they wait on others (and, in
@@ -579,8 +586,10 @@ class Rules:
                 newer = run.get("attempt_count", 1) > a["index"]
                 from .runs import disposed
                 if not disposed(a, self.test_attempts) and not newer:
+                    # an end that came after a disposed one (a correction, then a new end) is news again
+                    again = {"rev": a.get("last_record_id")} if a.get("disposed_of") else {}
                     self.add(type="test-job-ended" if run.get("ticket_id") else "job-ended", to=who,
-                             subject=a["id"], ask="analyse (import results) or retry within the mandate",
+                             subject=a["id"], extra=again, ask="analyse (import results) or retry within the mandate",
                              cmd=f"rl run import-result --attempt {a['id']} .. | rl run handled {a['id']} ..",
                              since=a.get("closed_at") or now_utc(), frm="executor",
                              note=a.get("ended_note") or a["outcome"])

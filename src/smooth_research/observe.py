@@ -64,55 +64,75 @@ def _room_again(host: str, rec: dict) -> bool:
     found = usage.reading(host) or {}
     if not rec.get("zero") or _epoch(found.get("at")) <= _epoch(rec.get("seen_since")):
         return False
-    by_name = {w["name"]: w for w in found.get("windows") or []}
-    return all(name in by_name and by_name[name]["used"] < 100 for name in rec["zero"])
+    windows = found.get("windows") or []
+    names = {w["name"] for w in windows}
+    # every window has room again: the ones that had none, and no other that ran out meanwhile
+    return all(n in names for n in rec["zero"]) and all(w.get("used", 0) < 100 for w in windows)
 
 
 def limits(store: Store, opened: list[dict], by_to: dict[str, list[inbox.Item]]) -> tuple[list[str], set[str]]:
     """One beat over the open sessions: which are stopped by a usage limit (the pane says so), and the end of an
     episode with one reminder of the work still waiting. Returns (what was done, the sessions stopped now: the
-    observer types nothing else into them)."""
+    observer types nothing else into them). One session's trouble leaves the others and its last judgment be."""
     state, out, stopped = _load(store, LIMITS), [], set()
-    now = time.time()
+    recovered = state.pop(RECOVERED, {}) if isinstance(state.get(RECOVERED), dict) else {}
     for s in opened:
-        name, host = s["name"], s.get("host")
-        if host not in launch.LIMITED or sessions.starting(s) or s.get("terminal"):
-            continue
-        pane, info = launch.bound(store, s)
-        if info is None:
-            continue
-        status = info.get("agent_status") or "unknown"
-        rec = state.get(name)
-        if status == "working":
-            if rec:  # someone woke it: the episode ended without us
-                state.pop(name)
-                out.append(f"{name}: working again after its usage limit")
-            continue
-        if status not in ("idle", "done", "unknown"):
-            continue
-        screen = herdr.read(pane)
-        if not screen.strip():
-            if rec:
-                stopped.add(name)
-            continue  # unknown: the last judgment stands
-        text = launch.limited(host, screen)
-        if text and rec and not (rec.get("resets_at") and now >= rec["resets_at"] and _room_again(host, rec)):
+        name = s["name"]
+        try:
+            said = _limit_one(store, s, state, recovered, by_to.get(name, []))
+        except Exception as exc:  # noqa: BLE001
+            said = f"{name}: usage limit not checked ({getattr(exc, 'message', None) or exc})"[:300]
+        if said:
+            out.append(said)
+        if name in state:
+            stopped.add(name)
+    _save(store, LIMITS, {**state, **({RECOVERED: recovered} if recovered else {})})
+    return out, stopped
+
+
+RECOVERED = "_recovered"  # session name -> the limit text still shown after its limit was seen to pass
+
+
+def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[inbox.Item]) -> str | None:
+    name, host = s["name"], s.get("host")
+    if host not in launch.LIMITED or sessions.starting(s) or s.get("terminal"):
+        return None
+    pane, info = launch.bound(store, s)
+    if info is None:
+        return None
+    status = info.get("agent_status") or "unknown"
+    rec = state.get(name)
+    if status == "working":
+        recovered.pop(name, None)
+        if rec:  # someone woke it: the episode ended without us
+            state.pop(name)
+            return f"{name}: working again after its usage limit"
+        return None
+    if status not in ("idle", "done", "unknown"):
+        return None
+    screen = herdr.read(pane)
+    if not screen.strip():
+        return None  # unknown: the last judgment stands
+    text = launch.limited(host, screen)
+    if not text or recovered.get(name) != text:
+        recovered.pop(name, None)  # the banner seen after the limit passed is gone or another one shows
+    if text and rec:
+        if rec.get("resets_at") and time.time() >= rec["resets_at"] and _room_again(host, rec):
+            recovered[name] = text  # passed, though the pane still shows it: not a new episode later
+        else:
             rec.update(excerpt=text, at=now_utc())
-            stopped.add(name)
-            continue
-        if text and not rec:
-            zero, resets, _ = _zero_windows(host)
-            state[name] = {"host": host, "seen_since": now_utc(), "resets_at": resets, "excerpt": text,
-                           "zero": zero, "at": now_utc()}
-            stopped.add(name)
-            out.append(f"{name}: stopped by its usage limit ({text[:120]})")
-            continue
-        if not rec:
-            continue
-        state.pop(name)  # the limit's text is gone, the host shows it reset, or a reading shows room again
-        out.append(_remind(store, s, pane, status, screen, by_to.get(name, [])))
-    _save(store, LIMITS, state)
-    return [o for o in out if o], stopped
+            return None
+    elif text:
+        if recovered.get(name) == text:
+            return None
+        zero, resets, _ = _zero_windows(host)
+        state[name] = {"host": host, "seen_since": now_utc(), "resets_at": resets, "excerpt": text,
+                       "zero": zero, "at": now_utc()}
+        return f"{name}: stopped by its usage limit ({text[:120]})"
+    if not rec:
+        return None
+    state.pop(name)  # the limit's text is gone, the host shows it reset, or a reading shows room again
+    return _remind(store, s, pane, status, screen, items)
 
 
 def _remind(store: Store, s: dict, pane: str, status: str, screen: str, items: list[inbox.Item]) -> str:
@@ -141,6 +161,8 @@ def limit_lines(store: Store, items: list[inbox.Item] | None = None) -> list[str
     old = 3 * agents_value(store.project.config, "beat_seconds")
     out = []
     for name, rec in sorted(state.items()):
+        if name.startswith("_") or not isinstance(rec, dict):
+            continue
         waiting = len([i for i in items or [] if i.to == name])
         resets = rec.get("resets_at")
         when = time.strftime("%H:%M", time.localtime(resets)) if resets else "unknown"

@@ -149,6 +149,8 @@ def test_schema_7_attempts_get_their_duration_start_and_disposal_from_what_the_r
                                  "observed_at": "2026-11-30T04:50:00+00:00", "received_at": "2026-11-30T04:50:00+00:00",
                                  "execution_state": "running", "outcome": "unknown", "content_digest": "x",
                                  "effect": "applied"})
+    nodes["Event"].append({**stamp, "id": "EVT-000000", "seq": 0, "type": "run.record", "entity_id": "ATT-0001-1",
+                           "actor": "researcher-T-0002", "summary": "OBS-run1 running/unknown -> applied"})
     atts = {a["id"]: a for a in nodes["Attempt"]}
     atts["ATT-0001-1"]["handled_at"] = "2026-11-30T04:55:24+00:00"  # the same second as its end, and later
     nodes["Event"].append({**stamp, "id": "EVT-000099", "seq": 99, "type": "run.handled", "entity_id": "ATT-0001-1",
@@ -170,3 +172,36 @@ def test_schema_7_attempts_get_their_duration_start_and_disposal_from_what_the_r
     assert not two.get("disposed_of")
     assert three.get("started_at") is None and three["resource"]["layout"] == "snapshot"
     assert three["resource"]["source"] == "/ws/snapshots/abc"
+
+
+def test_schema_7_migration_follows_the_order_rl_took_observations_in(tmp_path):
+    """Review aa9f534 #5: an end taken after the handling stays outstanding; the start is the first one taken, not
+    the first by id."""
+    import shutil
+    src = tmp_path / "schema-7"
+    shutil.copytree(FROZEN / "schema-7", src)
+    data = json.loads((src / "snapshot.json").read_text())
+    nodes = data["nodes"]
+    stamp = {"created_at": "2026-11-30T04:50:00+00:00", "updated_at": "2026-11-30T04:50:00+00:00"}
+
+    def obs(oid, att, state, at, seq):
+        nodes["Observation"].append({**stamp, "id": oid, "attempt_id": att, "source": "pbs", "observed_at": at,
+                                     "received_at": "2026-11-30T05:00:00+00:00", "execution_state": state,
+                                     "outcome": "success" if state == "ended" else "unknown",
+                                     "content_digest": oid, "effect": "applied"})
+        nodes["Event"].append({**stamp, "id": f"EVT-{seq:06d}", "seq": seq, "type": "run.record", "entity_id": att,
+                               "actor": "researcher-T-0002", "summary": f"{oid} {state}/x -> applied"})
+    obs("OBS-z-first", "ATT-0001-1", "running", "2026-11-30T00:01:00+00:00", 1)
+    obs("OBS-a-second", "ATT-0001-1", "running", "2026-11-30T00:30:00+00:00", 2)
+    atts = {a["id"]: a for a in nodes["Attempt"]}
+    atts["ATT-0002-1"]["handled_at"] = "2026-11-30T05:01:00+00:00"
+    nodes["Event"].append({**stamp, "id": "EVT-000090", "seq": 90, "type": "run.handled", "entity_id": "ATT-0002-1",
+                           "actor": "researcher-T-0002", "summary": "ATT-0002-1: looked"})
+    obs("OBS-late-end", "ATT-0002-1", "ended", "2026-11-30T05:02:00+00:00", 95)
+    atts["ATT-0002-1"]["last_record_id"] = "OBS-late-end"
+    (src / "snapshot.json").write_text(json.dumps(data))
+    assert snapshot.restore(str(src), str(tmp_path / "project"))["problems"] == []
+    with Store(find_project(str(tmp_path / "project")), "test").read() as tx:
+        one, two = tx.require("ATT-0001-1", "Attempt"), tx.require("ATT-0002-1", "Attempt")
+    assert one["started_at"] == "2026-11-30T00:01:00+00:00"
+    assert not two.get("disposed_of")  # the end taken after the handling is still news

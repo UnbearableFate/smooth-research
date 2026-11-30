@@ -290,24 +290,34 @@ def reopen(store: Store, by_to: dict[str, list[inbox.Item]]) -> list[str]:
             continue
         if time.monotonic() - _open_failed.get(name, -OPEN_RETRY_S) < OPEN_RETRY_S:
             continue
-        with store.read() as tx:
-            if sessions.hand_closed(tx, name):
-                continue
-            last = sessions.latest_row(tx, name)
-            told = (last or {}).get("told") or {}
-            late = [i for i in its if i.key() not in told and inbox.minutes_since(i.since) * 60 >= wait_s]
-        if not late:
+        try:
+            said = _reopen_one(store, name, its, wait_s)
+        except Exception as exc:  # noqa: BLE001 -- one recipient's trouble stops neither the others nor the beat
+            said = f"could not open {name}: {getattr(exc, 'message', None) or exc}"[:400]
+        if not said:
             continue
-        s, _, _ = sessions.live(store, name)
-        if s is not None:
-            continue
-        with store.read() as tx:
-            last = sessions.latest_row(tx, name)
-        said = sessions.open_session(store, name, expect=(last or {}).get("id", ""))
         if said.startswith("could not open"):
             _open_failed[name] = time.monotonic()
         out.append(f"opened by the observer: {said}" if ": opened" in said or "pane was started" in said else said)
     return out
+
+
+def _reopen_one(store: Store, name: str, its: list[inbox.Item], wait_s: float) -> str | None:
+    """The opening of one recipient, or None when it is not due."""
+    with store.read() as tx:
+        if sessions.hand_closed(tx, name):
+            return None
+        last = sessions.latest_row(tx, name)
+        told = (last or {}).get("told") or {}
+        late = [i for i in its if i.key() not in told and inbox.minutes_since(i.since) * 60 >= wait_s]
+    if not late:
+        return None
+    s, _, _ = sessions.live(store, name)
+    if s is not None:
+        return None
+    with store.read() as tx:
+        last = sessions.latest_row(tx, name)
+    return sessions.open_session(store, name, expect=(last or {}).get("id", ""))
 
 
 def beat(store: Store) -> dict:

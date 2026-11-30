@@ -296,7 +296,9 @@ def commit_paths(project: Project, paths: list[str], message: str) -> str:
 
 FULL = __import__("re").compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 _DEFER: contextvars.ContextVar = contextvars.ContextVar("git_defer", default=None)
-_known: dict[str, dict] = {}  # facts file path -> {key: value}
+_known: dict[str, dict] = {}  # facts file path -> {key: value}: what stays true however history changes
+_answered: dict[str, object] = {}  # key -> this command's answer, a False or an unknown (None) too
+PERSIST = {"on": True}  # off for rl --read-only: it writes no file, the cache neither
 
 
 def _facts_path(project: Project) -> Path:
@@ -313,7 +315,16 @@ def _facts(project: Project) -> dict:
     return _known[path]
 
 
+def _lasting(key: str, value) -> bool:
+    """A tree is the commit's for good; that a commit holds another stays so. That it does not, or that git cannot
+    say, may change (a shallow clone deepened, a fetch): those are kept for this command only."""
+    return value is not None and (key.startswith("tree ") or value is True)
+
+
 def _keep(project: Project, key: str, value) -> None:
+    _answered[key] = value
+    if not _lasting(key, value) or not PERSIST["on"]:
+        return
     facts = _facts(project)
     facts[key] = value
     try:  # another process may have kept facts since this one read the file
@@ -329,31 +340,32 @@ def _keep(project: Project, key: str, value) -> None:
 
 
 def _fact(project: Project, key: str, operands: tuple[str, ...], ask):
-    """A fact about full commit ids: from the cache, else deferred (in warm's first pass), else asked of git and
-    kept. Anything else (a short id, a ref) is asked of git each time."""
+    """A fact about full commit ids: kept, or answered already in this command, else deferred (in warm's passes),
+    else asked of git. Anything else (a short id, a ref) is asked of git each time."""
     if not all(FULL.match(o or "") for o in operands):
         return ask()
     facts = _facts(project)
     if key in facts:
         return facts[key]
+    if key in _answered:
+        return _answered[key]
     deferred = _DEFER.get()
     if deferred is not None:
         deferred[key] = ask
         return None
     value = ask()
-    if value is not None:
-        _keep(project, key, value)
+    _keep(project, key, value)
     return value
 
 
 def warm(store, passes: int = 3) -> None:
     """Before a reader that computes the to-do list (rl status, rl inbox, rl pack, the observer's beat, the page, the
     hooks, a handover): compute it with the git facts it lacks deferred, then ask git for those outside the store
-    lock, so the real read finds them kept. A fact can lead to the next one (a commit's tree before the trees of the
-    results to compare with it): at most `passes` rounds. Best effort: what is still missing is asked under the lock
-    as before."""
+    lock, so the real read finds them answered (an unknown too: it is not asked again under the lock). A fact can
+    lead to the next one (a commit's tree before the trees of the results to compare with it): at most `passes`
+    rounds. What this command learnt that may change is forgotten first (the observer warms every beat)."""
     from . import inbox
-    tried: set[str] = set()
+    _answered.clear()
     for _ in range(passes):
         wanted: dict[str, object] = {}
         token = _DEFER.set(wanted)
@@ -364,16 +376,14 @@ def warm(store, passes: int = 3) -> None:
             return
         finally:
             _DEFER.reset(token)
-        if not set(wanted) - tried:  # nothing new: git could not say these
+        if not wanted:
             return
-        tried |= set(wanted)
         for key, ask in wanted.items():
             try:
                 value = ask()
             except Exception:  # noqa: BLE001
-                continue
-            if value is not None:
-                _keep(store.project, key, value)
+                value = None
+            _keep(store.project, key, value)
 
 
 def tree_of(project: Project, commit: str) -> str | None:

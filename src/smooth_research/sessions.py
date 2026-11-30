@@ -25,6 +25,8 @@ is typed into it, and its Stop and UserPromptSubmit hooks hand it the items.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import shlex
 import socket
@@ -104,14 +106,29 @@ def untold(tx: Tx, config: dict, name: str, s: dict | None, work_only: bool = Tr
 
 
 NOTICE_BUDGET_S = 90.0  # how long the writes that note what a notice did may wait for the store, in all (2.3)
+_HANDOFF: contextvars.ContextVar = contextvars.ContextVar("handoff_deadline", default=None)
+
+
+@contextlib.contextmanager
+def handoff(budget: float | None = None):
+    """One deadline for all the bookkeeping writes of one handoff (a wake, an opening), however many phases it has;
+    an inner handoff keeps the outer one's."""
+    if _HANDOFF.get() is not None:
+        yield
+        return
+    token = _HANDOFF.set(time.monotonic() + (NOTICE_BUDGET_S if budget is None else budget))
+    try:
+        yield
+    finally:
+        _HANDOFF.reset(token)
 
 
 def settle(store: Store, write, budget: float = NOTICE_BUDGET_S) -> bool:
     """One write that notes an external effect already done (a pane started, a prompt typed): tried again while the
-    store is busy, within budget seconds in all, never the effect itself (design 2026-11-30 bugfix 010-012, 2.3).
-    write(tx) gets everything it writes decided before the first try, so a retry writes the same. False when the
-    budget ran out."""
-    deadline = time.monotonic() + budget
+    store is busy, within budget seconds in all (and within the handoff's one deadline), never the effect itself
+    (design 2026-11-30 bugfix 010-012, 2.3). write(tx) gets everything it writes decided before the first try, so a
+    retry writes the same. False when the budget ran out."""
+    deadline = min(time.monotonic() + budget, _HANDOFF.get() or float("inf"))
     while True:
         left = deadline - time.monotonic()
         try:
@@ -374,8 +391,11 @@ def live(store: Store, name: str) -> tuple[dict | None, str | None, dict | None]
             return again, pane, info
     if s:  # its agent is gone: the record ends; the session opens again when it has work
         with store.write() as tx:
-            tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
-            tx.event("session.closed", name, "its agent is gone")
+            now = tx.get(s["id"], "Session")  # unless it was closed, rebound or reopened meanwhile
+            if now and now["status"] == "open" and now.get("herdr_pane") == s.get("herdr_pane") \
+                    and now.get("herdr_tab") == s.get("herdr_tab"):
+                tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
+                tx.event("session.closed", name, "its agent is gone")
     return None, None, None
 
 
@@ -475,9 +495,19 @@ def still_typed(tx: Tx, name: str, items: list[inbox.Item]) -> list[inbox.Item]:
     return [i for i in items if counts.get(i.key(), 0) < TYPE_TRIES]
 
 
+def delivered(why: str) -> bool:
+    """A type_items outcome that says the text reached the pane (only its record or its confirmation is missing)."""
+    return why.startswith(("told (", "typed"))
+
+
 def wake(store: Store, name: str, open_it: bool = True) -> str:
     """Tell a session what waits on it that it was not told yet (the six cases of 3.2), opening it when it has no
     live session and something waits on it (open_it). One line for the command's output; never raises."""
+    with handoff():
+        return _wake(store, name, open_it)
+
+
+def _wake(store: Store, name: str, open_it: bool) -> str:
     if name == "user":
         return "the user: it is in their to-do list (rl status); the coordinator asks them"
     try:
@@ -528,8 +558,9 @@ def wake(store: Store, name: str, open_it: bool = True) -> str:
             return (f"{name}: did not take up notices typed {TYPE_TRIES} times; not typed again (its hooks hand them "
                     f"over; look at its pane)")
         why = type_items(store, s, pane, typed)
-        return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in typed[:SHOWN]) if why is None else \
-            f"could not notify {name}: {why}; it sees the items in rl inbox"
+        if why is None:
+            return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in typed[:SHOWN])
+        return f"{name}: {why}" if delivered(why) else f"could not notify {name}: {why}; it sees the items in rl inbox"
     except RLError as exc:
         return f"could not notify {name}: {exc.message[:300]}; remedy: rl session open {name} or rl resume"
 
@@ -569,6 +600,13 @@ def undelivered(tx: Tx, config: dict, name: str) -> list[inbox.Item]:
 
 def open_session(store: Store, name: str, items: list[inbox.Item] | None = None,
                  expect: str | None = None) -> str:
+    """Open a session (_open_session), its bookkeeping writes within one handoff deadline."""
+    with handoff():
+        return _open_session(store, name, items, expect)
+
+
+def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None,
+                  expect: str | None = None) -> str:
     """Open a session in its own herdr tab: the first usable entry of its role (or the one of its earlier
     conversation, which it goes on with), in its folder; its first prompt says who it is and to read its pack.
     expect (the observer's opening, design 2026-11-30 bugfix 010-012, 2.4): the id of the session record the
@@ -634,9 +672,10 @@ def open_session(store: Store, name: str, items: list[inbox.Item] | None = None,
     first = (f"{NOTICE} You are {name}. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
              "waits on you. ") + (f"({moved}.) " if moved else "") + " | ".join(notice_line(i) for i in items[:3])
     why = type_items(store, s, started["pane"], items, first)
-    head = (f"{name}: its pane was started ({started['pane']}) but the record of it could not be written; "
-            if unbound else f"{name}: opened ({entry})")
-    return head + ("" if why is None else f"; its first prompt: {why}")
+    if unbound:
+        return (f"{name}: its pane was started ({started['pane']}) but the record of it could not be written; its "
+                "first prompt " + ("was typed" if why is None else why if delivered(why) else f"was not typed: {why}"))
+    return f"{name}: opened ({entry})" + ("" if why is None else f"; its first prompt: {why}")
 
 
 def close(store: Store, name: str, why: str, force: bool = False) -> str:

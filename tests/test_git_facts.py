@@ -48,10 +48,13 @@ def watched(monkeypatch):
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
     monkeypatch.setattr(gitops, "_known", {})
+    monkeypatch.setattr(gitops, "_answered", {})
+    monkeypatch.setitem(gitops.PERSIST, "on", True)
 
 
 def _forget(project) -> None:
     gitops._known.clear()
+    gitops._answered.clear()
     (project.project.state_dir / "git-facts.json").unlink(missing_ok=True)
 
 
@@ -128,3 +131,30 @@ def test_an_unreadable_facts_file_is_only_a_slower_reader(project):
     assert gitops.tree_of(project.project, head)
     gitops._known.clear()
     assert f"tree {head}" in gitops._facts(project.project)
+
+
+def test_read_only_writes_no_cache_and_a_negative_answer_is_not_kept(project, rl):
+    _flagged(project, rl)
+    _forget(project)
+    ok(rl("--read-only", "status"))
+    assert not (project.project.state_dir / "git-facts.json").exists()
+    gitops.PERSIST["on"] = True  # (as the next command without --read-only sets it)
+    head = git(project.project.root, "rev-parse", "HEAD")
+    first = git(project.project.root, "rev-list", "--max-parents=0", "HEAD")
+    assert gitops.contains(project.project, head, first) is False  # head is not in the first commit
+    assert gitops.contains(project.project, first, head) is True
+    kept = gitops._facts(project.project)
+    assert f"contains {first} {head}" not in kept and f"contains {head} {first}" in kept  # key: tip, then commit
+
+
+def test_what_git_cannot_say_in_the_warm_up_is_not_asked_again_under_the_lock(project, rl, watched):
+    m = _flagged(project, rl)
+    with project.write() as tx:  # a result at a commit this repository does not have
+        t = tx.require("T-0002")
+        rec = {**t["tests"][-1], "commit": "f" * 40, "outcome": "pass", "at": "2099-01-01T00:00:00Z", "by": S}
+        tx.update("T-0002", {"tests": [*t["tests"], rec]})
+    _forget(project)
+    watched.clear()
+    ok(rl("status"))
+    assert watched and not any(watched)
+    assert m

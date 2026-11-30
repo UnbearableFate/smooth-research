@@ -997,7 +997,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("--record", choices=["pass", "fail"], help="the outcome of a test job (compute.tests: job)")
     s.add_argument("--attempt", help="the test job's attempt (registered with --purpose design-test)")
-    s.add_argument("--commit", help="the commit the job tested (checked against its run)")
+    s.add_argument("--commit", help="with --record: the commit the job tested (checked against its run)")
     s.add_argument("--log")
     s = ss.add_parser("dispatch")
     s.add_argument("id")
@@ -1252,6 +1252,8 @@ def unexpected_hint(root) -> str:
 
 def _main(args) -> int:
     try:
+        gitops.PERSIST["on"] = not args.read_only  # the git facts cache is a file too
+        gitops._answered.clear()  # what may change is learnt again by each command
         if args.read_only:
             _check_read_only(args)
         result = args.fn(args)

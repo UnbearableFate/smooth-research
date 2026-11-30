@@ -107,10 +107,10 @@ def _v8(tx: "Tx") -> list[str]:
         if e["type"] == "run.handled":
             for a in (e.get("summary") or "").split(":", 1)[0].split(", "):
                 handled_seq[a.strip()] = max(handled_seq.get(a.strip(), 0), e["seq"])
-    ended_seq: dict[str, int] = {}
+    record_seq: dict[str, int] = {}  # observation record_id -> the seq of the run.record event that took it
     for e in events:
-        if e["type"] == "run.record" and e.get("entity_id") and " ended/" in (e.get("summary") or ""):
-            ended_seq[e["entity_id"]] = max(ended_seq.get(e["entity_id"], 0), e["seq"])
+        if e["type"] == "run.record" and e.get("summary"):
+            record_seq.setdefault(e["summary"].split(" ", 1)[0], e["seq"])
     obs: dict[str, list[dict]] = {}
     for o in tx.all("Observation"):
         obs.setdefault(o["attempt_id"], []).append(o)
@@ -121,16 +121,19 @@ def _v8(tx: "Tx") -> list[str]:
             span = (parse_time(a["expected_end"]) - parse_time(a["created_at"])).total_seconds() / 60
             if span > 0:
                 changes["minutes"] = round(span, 2)
-        runs = sorted((o for o in obs.get(a["id"], []) if o["execution_state"] == "running"
-                       and o["effect"] in ("applied", "correction")), key=lambda o: o["received_at"])
-        if runs and not a.get("started_at"):
+        taken = sorted((o for o in obs.get(a["id"], []) if o["effect"] in ("applied", "correction")
+                        and o["id"] in record_seq), key=lambda o: record_seq[o["id"]])
+        runs = [o for o in taken if o["execution_state"] == "running"]
+        if runs and not a.get("started_at"):  # the first taken, in the order rl took them
             changes["started_at"] = runs[0]["observed_at"]
-        if a["execution_state"] == "ended" and a.get("handled_at") and a.get("closed_at") \
-                and not a.get("disposed_of"):
-            after = a["handled_at"] > a["closed_at"] or (
-                a["handled_at"] == a["closed_at"] and handled_seq.get(a["id"], 0) > ended_seq.get(a["id"], 0))
-            if after:
-                changes.update(disposed_at=a["handled_at"], disposed_of=a.get("last_record_id"))
+        handled = handled_seq.get(a["id"])
+        if a["execution_state"] == "ended" and handled and not a.get("disposed_of"):
+            # the end the attempt had when it was handled; disposed of only if no other observation was taken since
+            before = [o for o in taken if record_seq[o["id"]] < handled]
+            later = [o for o in taken if record_seq[o["id"]] > handled]
+            if before and before[-1]["execution_state"] == "ended" and not later \
+                    and before[-1]["id"] == a.get("last_record_id"):
+                changes.update(disposed_at=a.get("handled_at"), disposed_of=a["last_record_id"])
                 disposed.append(a["id"])
         res = a.get("resource")
         if isinstance(res, dict) and not res.get("layout"):

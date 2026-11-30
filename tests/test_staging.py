@@ -258,3 +258,69 @@ def test_the_host_script_fetches_the_pushed_commit_and_stages_it_from_repo_git(p
     src = Path(placed(project, a)["source"])
     assert (src / "plan.md").is_file() and (tmp_path / "ws" / "repo.git").is_dir()
     assert (Path(f"{src}.users") / a).exists()
+
+
+def test_a_job_ended_by_a_signal_still_writes_its_end_and_runs_in_the_project_directory(project, rl, shared):
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    rec = placed(project, a)
+    wrapper = wrapped(ok(rl("compute", "steps", "--attempt", a, who=R)))
+    run_dir = Path(rec["run_dir"])
+    here = sh(wrapper.replace("<your program>", f'pwd > {run_dir}/where'))
+    assert here.returncode == 0, here.stderr
+    assert (run_dir / "where").read_text().strip() == rec["project"]
+    assert stage(rl, a).returncode == 0  # (the use was released at the end)
+    killed = sh(wrapper.replace("<your program>", "kill -TERM $$; sleep 5"))
+    assert killed.returncode == 143
+    end = json.loads((run_dir / "end.observation.json").read_text())
+    assert end["outcome"] == "failed" and end["raw_state"] == "exit 143"
+    assert not Path(f"{rec['source']}.users/{a}").exists()
+
+
+def test_the_wrapper_sends_its_end_once_unless_the_store_is_busy(project, rl, shared, tmp_path):
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    wrapper = wrapped(ok(rl("compute", "steps", "--attempt", a, who=R)))
+    from smooth_research.launch import rl_command
+    calls = tmp_path / "calls"
+    fake = tmp_path / "bin" / "rl"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\necho call >> {calls}\necho 'error[INVALID]: no' >&2\nexit 1\n")
+    fake.chmod(0o755)
+    script = wrapper.replace(compute._sh(rl_command()), str(fake)).replace("<your program>", "true")
+    done = sh(script)
+    assert done.returncode == 0 and calls.read_text() == "call\n" and "error[INVALID]" in done.stderr
+
+
+def test_every_layout_wraps_its_program(project, rl, tmp_path):
+    flow.dispatched(project, rl)
+    configure(project, tmp_path / "ws", connect="ssh", host="box", jobs="shell", code="archive")
+    b = register(rl, "b")
+    text = ok(rl("compute", "steps", "--attempt", b, who=R))
+    assert placed(project, b)["layout"] == "snapshot" and "trap finish EXIT" in text and "the file comes back" in text
+    path = project.project.root / "smooth-research.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["compute"] = {"default": "here", "resources": {"here": {"kind": "local", "jobs": "mcp:pbs"}}}
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    c = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "c", "--trial",
+                         "--resource", "here", "--minutes", "5", who=R)))["attempt"]
+    local = ok(rl("compute", "steps", "--attempt", c, who=R))
+    assert placed(project, c)["layout"] == "checkout" and "trap finish EXIT" in local
+
+
+def test_the_cleanup_keeps_a_stage_whose_uses_cannot_be_told(project, rl, shared):
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    src = Path(placed(project, a)["source"])
+    os.remove(f"{src}.users/{a}")
+    os.rmdir(f"{src}.users")
+    Path(f"{src}.users").write_text("not a directory")
+    [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
+    kept = sh(cleanup)
+    assert kept.returncode != 0 and "not a directory" in kept.stderr
+    assert src.is_dir() and Path(f"{src}.ready").exists() and not Path(f"{src}.staging").exists()
+    Path(f"{src}.users").unlink()
+    Path(f"{src}.ready").rename(f"{src}.staging")  # as an interrupted removal leaves it
+    gone = sh(cleanup)
+    assert gone.returncode == 0 and "removed" in gone.stdout and not src.exists()

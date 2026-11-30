@@ -184,6 +184,24 @@ def locations(project: Project, res: Resource, commit: str | None, attempt: str 
     return out
 
 
+WHERE = ("kind", "host", "connect", "workspace", "code")  # what places an attempt's code and outputs
+
+
+def placed_resource(project: Project, rec: dict) -> tuple[Resource | None, str | None]:
+    """The resource an attempt was placed on: the configured one while it still names the same place (host,
+    connection, workspace, code), else the recorded values, with why. (None, None) for a record without them."""
+    if not rec.get("name"):
+        return None, None
+    kept = _recorded_resource(rec)
+    try:
+        now = resource(project, rec["name"])
+    except RLError:
+        return kept, f"{rec['name']} is no longer in compute.resources"
+    if kept is None or all(getattr(now, k) == getattr(kept, k) for k in WHERE if rec.get(k) is not None):
+        return now, None
+    return kept, f"{rec['name']} names another place in compute.resources now"
+
+
 def _recorded_resource(rec: dict) -> Resource | None:
     """The resource as an attempt recorded it, when the configuration no longer has it."""
     import dataclasses
@@ -211,13 +229,10 @@ def steps(store: Store, name: str | None = None, commit: str | None = None, atte
         if not commit:
             problems.append(f"the RunSpec of {attempt} names no commit (only a content digest or unknown): a "
                             "remote run stages one commit, so register the run again at a commit (--commit <full id>)")
-    try:
-        res = resource(project, name or recorded)
-    except RLError as exc:  # renamed or removed since: the attempt's own record says where it is
-        res = _recorded_resource(kept) if attempt and recorded and exc.code == "NOT_FOUND" else None
-        if res is None:
-            raise
-        notes.append(f"note: {recorded} is no longer in compute.resources; these steps use what {attempt} recorded")
+    res, said = placed_resource(project, kept) if placed else (None, None)
+    if said:
+        notes.append(f"note: {said}; these steps use what {attempt} recorded")
+    res = res or resource(project, name or recorded)
     if commit is None and not attempt:
         commit = _git(project.checkout, "rev-parse", "--verify", "--quiet", "HEAD", check=False) or None
     facts = _git_facts(project, res, commit)
@@ -271,7 +286,8 @@ def _local_steps(project: Project, res: Resource, commit: str | None, facts: dic
     if head and facts.get("commit") and facts["commit"] != _git(project.checkout, "rev-parse", "HEAD", check=False):
         lines.append(f"   HEAD is not {head[:12]}: check it out (or use a worktree of it) before running.")
     if res.jobs != "shell":
-        lines += _run_steps(res, env, att, {**where, "project": where["checkout"]})
+        lines += _run_steps(res, env, att, {**where, "project": where["checkout"]}, head or "<commit>",
+                            str(project.root))
         lines.append(f"4. rl run import-result --attempt {att} --manifest @{where['run_dir']}/manifest.json "
                      "--request-id <unique>")
         return lines
@@ -329,17 +345,27 @@ def _vars(where: dict, sha: str, att: str | None) -> str:
             'src="$ws/src/$sha"; ready="$src.ready"; mark="$src.staging"; users="$src.users"\n')
 
 
+# The uses noted for a stage: 0 when none is (no claims directory yet, or an empty one), 1 when one is, 2 when it
+# cannot be told (a claims path that is not a directory, or one that cannot be listed): anything but 0 keeps it.
+CLAIMS = """claims() {
+  if [ -e "$users" ] || [ -L "$users" ]; then
+    if [ -L "$users" ] || [ ! -d "$users" ]; then echo "$users is not a directory: $src kept" >&2; return 2; fi
+    u=$(ls -A "$users") || { echo "cannot list $users: $src kept" >&2; return 2; }
+    [ -z "$u" ] || { echo "$src kept: used by $u"; return 1; }
+  fi
+  return 0
+}"""
+
+
 def stage_script(where: dict, sha: str, att: str | None) -> str:
     """The script that stages one commit as a detached worktree (layout worktree) and notes the attempt's use of it;
     without an attempt (steps --commit) a manual use, released by the command it prints."""
     return ("set -eu\n" + _vars(where, sha, att)
-            + 'mkdir -p "$ws/src" "$ws/runs"\nexec 9>"$ws/src/.stage.lock"; flock 9\n' + CHECK + "\n"
-            + 'if [ -e "$mark" ]; then\n'
-              '  if [ -d "$users" ]; then\n'
-              '    u=$(ls -A "$users") || { echo "cannot list $users: kept" >&2; exit 1; }\n'
-              '    [ -z "$u" ] || { echo "$src is marked in transition but used by $u: kept for inspection" >&2; '
-              'exit 1; }\n'
-              '  fi\n'
+            + 'mkdir -p "$ws/src" "$ws/runs"\nexec 9>"$ws/src/.stage.lock"; flock 9\n' + CHECK + "\n" + CLAIMS
+            + "\n"
+            + 'if [ -e "$mark" ]; then  # left by an interrupted staging or removal: redone when nothing uses it\n'
+              '  rc=0; claims || rc=$?\n'
+              '  [ "$rc" = 0 ] || { echo "$src is marked in transition: kept for inspection" >&2; exit 1; }\n'
               '  if [ -e "$src" ]; then chmod -R u+w "$src"; rm -rf "$src"; fi\n'
               '  git -C "$repo" worktree prune; rm -f "$ready" "$mark"\n'
               'fi\n'
@@ -356,21 +382,22 @@ def stage_script(where: dict, sha: str, att: str | None) -> str:
               'exit 1; }\n'
               '  : > "$ready"; rm -f "$mark"\n'
               'fi\n'
+              'if [ -L "$users" ] || { [ -e "$users" ] && [ ! -d "$users" ]; }; then '
+              'echo "$users is not a directory: not used" >&2; exit 1; fi\n'
               'mkdir -p "$users"; : > "$users/$att"\n'
               'echo "staged: $src (used by $att; released by rm -f $users/$att)"')
 
 
 def cleanup_script(where: dict, sha: str) -> str:
     """The script that removes a staged worktree once no attempt uses it, judged when it runs, under the staging
-    lock (layout worktree); any failed check keeps it."""
+    lock (layout worktree): the uses are looked at before anything changes, and any doubt keeps it."""
     return ("set -eu\n" + _vars(where, sha, "-")
-            + 'exec 9>"$ws/src/.stage.lock"; flock 9\n'
-              'if [ -e "$ready" ]; then mv "$ready" "$mark"\n'
-              'elif [ ! -e "$mark" ]; then echo "$src is not a stage rl made: nothing removed"; exit 0; fi\n'
-              'if [ -d "$users" ]; then\n'
-              '  u=$(ls -A "$users") || { mv "$mark" "$ready"; echo "cannot list $users: $src kept" >&2; exit 1; }\n'
-              '  [ -z "$u" ] || { mv "$mark" "$ready"; echo "$src kept: used by $u"; exit 0; }\n'
-              'fi\n'
+            + 'exec 9>"$ws/src/.stage.lock"; flock 9\n' + CLAIMS + "\n"
+            + 'if [ ! -e "$ready" ] && [ ! -e "$mark" ]; then echo "$src is not a stage rl made: nothing removed"; '
+              'exit 0; fi\n'
+              'rc=0; claims || rc=$?\n'
+              'if [ "$rc" = 1 ]; then exit 0; elif [ "$rc" != 0 ]; then exit 1; fi\n'
+              'if [ -e "$ready" ]; then mv "$ready" "$mark"; fi  # in transition: an interruption leaves it marked\n'
               'if [ -e "$src" ]; then chmod -R u+w "$src"; rm -rf "$src"; fi\n'
               'git -C "$repo" worktree prune\n'
               'rm -rf "$users"; rm -f "$mark"; echo "removed $src"')
@@ -378,24 +405,27 @@ def cleanup_script(where: dict, sha: str) -> str:
 
 def end_wrapper(att: str, run_dir: str, source: str, deliver: str | None = None, before: str = "",
                 after: str = "") -> str:
-    """The job's wrapper around the program (design 3.2): however the job ends, it writes the whole end observation
-    to <run_dir>/end.observation.json, then, where rl can run (deliver: the project directory), sends it with three
-    retries; a host without rl brings the file back with the results. before/after: checks of the code it runs,
-    after the trap is set (a failed check still ends with an observation)."""
+    """The job's wrapper around the program (design 3.2): however the job ends (a scheduler's TERM, INT or HUP
+    too; a hard kill cannot be caught), it writes the whole end observation to <run_dir>/end.observation.json once,
+    then, where rl can run (deliver: the project directory), sends it, again only while the store is busy (three
+    retries); a host without rl brings the file back with the results. before/after: checks of the code it runs,
+    after the traps are set (a failed check still ends with an observation)."""
     send = ""
     if deliver:
         from .launch import rl_command
         rl = rl_command()
         send = (f'  if command -v {_sh(rl)} >/dev/null 2>&1; then for d in 0 10 30 90; do sleep "$d"; '
-                f'{_sh(rl)} --project {_sh(deliver)} run record --observation "@$f" && break; done; fi\n')
+                f'said=$({_sh(rl)} --project {_sh(deliver)} run record --observation "@$f" 2>&1) && break; '
+                'case "$said" in *"error[LOCKED]"*) ;; *) echo "$said" >&2; break;; esac; done; fi\n')
     return ("set -u\n" + f"run_dir={_sh(run_dir)}; att={_sh(att)}; mkdir -p \"$run_dir\"\n"
-            + "finish() {\n  rc=$?\n" + after
+            + "finish() {\n  rc=$?\n  trap - EXIT TERM INT HUP\n" + after
             + '  [ "$rc" = 0 ] && outcome=success || outcome=failed\n'
               '  f="$run_dir/end.observation.json"\n'
               '  printf \'{"attempt_id": "%s", "record_id": "end-%s", "source": "%s", "observed_at": "%s", '
               '"execution_state": "ended", "outcome": "%s", "raw_state": "exit %s"}\\n\' "$att" "$att" '
             + f'{_sh(source)} "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$outcome" "$rc" > "$f"\n'
-            + send + "}\ntrap finish EXIT\n" + before + "<your program>")
+            + send + "  exit \"$rc\"\n}\ntrap finish EXIT\ntrap 'exit 143' TERM\ntrap 'exit 130' INT\n"
+              "trap 'exit 129' HUP\n" + before + "<your program>")
 
 
 SOURCE_CHECK = """sc() {
@@ -408,19 +438,23 @@ SOURCE_CHECK = """sc() {
 
 
 def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | None) -> str:
-    """The wrapper of a job that runs staged code (layout worktree: the stage's check before the program, the use
-    released at the end) or the task worktree (layout task-worktree: source_check.start and .end)."""
+    """The wrapper of every job: the end observation, and the program started in the recorded project directory.
+    Staged code (layout worktree): the stage's check before the program, the use released at the end; the task
+    worktree (layout task-worktree): source_check.start and .end."""
     source = res.jobs.partition(":")[2] or res.connect
+    workdir = where.get("project") or where.get("checkout")
+    into = (f"cd {_sh(workdir)} || {{ echo \"cannot enter {workdir}: not run\" >&2; exit 1; }}\n"
+            if workdir else "")
     if where.get("layout") == "worktree":
         before = (_vars(where, sha, att).replace("set -eu\n", "") + CHECK + "\n"
-                  + 'check || { echo "$src fails its check: not run" >&2; exit 1; }\n')
+                  + 'check || { echo "$src fails its check: not run" >&2; exit 1; }\n' + into)
         return end_wrapper(att, where["run_dir"], source, deliver, before, '  rm -f "$users/$att"\n')
     if where.get("layout") == "task-worktree":
         before = (f"src={_sh(where['source'])}; sha={sha}\n" + SOURCE_CHECK + "\n"
-                  + 'sc > "$run_dir/source_check.start"\n')
+                  + 'sc > "$run_dir/source_check.start"\n' + into)
         return end_wrapper(att, where["run_dir"], source, deliver, before,
                            '  sc > "$run_dir/source_check.end"\n')
-    return end_wrapper(att, where["run_dir"], source, deliver)
+    return end_wrapper(att, where["run_dir"], source, deliver, into)
 
 
 def _sync_steps(project: Project, res: Resource, commit: str | None, facts: dict, where: dict,
@@ -541,12 +575,11 @@ def _clone(url: str) -> str:
 def _run_steps(res: Resource, env: str, att: str, where: dict, sha: str | None = None,
                deliver: str | None = None) -> list[str]:
     run_dir, workdir = where["run_dir"], where["project"]
-    wrap = []
-    if res.remote and where.get("layout") in ("worktree", "task-worktree"):
-        wrap = ["   The job script wraps the program (it checks the code it runs, releases its use of the stage and "
-                "writes the end observation however the job ends" + ("" if deliver else
-                                                                    "; the file comes back with the results") + "):",
-                _indent(job_wrapper(res, att, where, sha or "<commit>", deliver))]
+    checks = {"worktree": "checks the code it runs, releases its use of the stage, ",
+              "task-worktree": "checks the task worktree at the start and the end, "}.get(where.get("layout"), "")
+    wrap = ["   The job script wraps the program (it " + checks + "starts it in " + workdir + " and writes the end "
+            "observation however the job ends" + ("" if deliver else "; the file comes back with the results") + "):",
+            _indent(job_wrapper(res, att, where, sha or "<commit>", deliver))]
     if res.jobs == "shell":
         how = ("pi-env-mcp bash with run_in_background" if res.connect == "pi-env-mcp"
                else f"ssh {_sh(res.host)} 'nohup ... &'")
@@ -803,13 +836,16 @@ def sync(store: Store, name: str | None = None) -> dict:
 
 # -- removing staged code (design 2026-11-30 bugfix 010-012, 4.5) -----------------------------------------------
 
-def _stages(tx) -> dict[tuple[str, str], list[dict]]:
-    """The attempts of each staged source in the records: (resource name, source) -> attempts."""
-    out: dict[tuple[str, str], list[dict]] = {}
+def _stages(tx) -> dict[tuple[str, str, str], list[dict]]:
+    """The attempts of each staged source in the records, by where it is: (connection, host, path) -> attempts.
+    Two resources (or one renamed or moved) that name the same place share the stage; one path on two hosts is
+    two stages."""
+    out: dict[tuple[str, str, str], list[dict]] = {}
     for att in tx.all("Attempt"):
         res = att.get("resource") or {}
         if res.get("layout") in ("worktree", "snapshot") and res.get("source") and "<" not in res["source"]:
-            out.setdefault((res.get("name") or "?", res["source"]), []).append(att)
+            key = (res.get("connect") or "", res.get("host") or "", res["source"])
+            out.setdefault(key, []).append(att)
     return out
 
 
@@ -824,10 +860,7 @@ def _recorded_tests(tx) -> set:
 
 def _removal(project: Project, rec: dict, group: list[dict], releases: bool) -> list[str]:
     """How to remove one staged source whose attempts are all ended and disposed of in the records."""
-    try:
-        res = resource(project, rec.get("name"))
-    except RLError:
-        res = _recorded_resource(rec)
+    res, _ = placed_resource(project, rec)
     src, ids = rec["source"], ", ".join(a["id"] for a in group)
     if res is None:
         return [f"{src} ({ids}): its resource {rec.get('name')} is not configured; remove it by hand"]
@@ -849,7 +882,7 @@ def cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
     attempt in the records needs any more. Empty when there is none."""
     recorded = _recorded_tests(tx)
     out: list[str] = []
-    for (name, src), group in _stages(tx).items():
+    for group in _stages(tx).values():
         if not any(a["id"] in attempts for a in group) or not all(_done(a, recorded) for a in group):
             continue
         rec = next(a for a in group if a["id"] in attempts)["resource"]
@@ -860,7 +893,8 @@ def cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
 def unused_stages(tx) -> list[tuple[str, str]]:
     """(resource, source) of the staged sources whose attempts are all ended and disposed of in the records."""
     recorded = _recorded_tests(tx)
-    return sorted(key for key, group in _stages(tx).items() if all(_done(a, recorded) for a in group))
+    return sorted((group[-1]["resource"].get("name") or "?", key[2]) for key, group in _stages(tx).items()
+                  if all(_done(a, recorded) for a in group))
 
 
 def cleanup(store: Store, name: str | None = None) -> dict:
@@ -869,7 +903,8 @@ def cleanup(store: Store, name: str | None = None) -> dict:
     with store.read() as tx:
         stages, recorded = _stages(tx), _recorded_tests(tx)
     lines, removable = [], 0
-    for (res_name, src), group in sorted(stages.items()):
+    for (_, _, src), group in sorted(stages.items()):
+        res_name = group[-1]["resource"].get("name")
         if name and res_name != name:
             continue
         waiting = [a for a in group if not _done(a, recorded)]
@@ -877,7 +912,7 @@ def cleanup(store: Store, name: str | None = None) -> dict:
             lines.append(f"{src}: in use by " + ", ".join(f"{a['id']} ({a.get('execution_state')})" for a in waiting))
             continue
         removable += 1
-        lines += _removal(store.project, group[0]["resource"], group, releases=True)
+        lines += _removal(store.project, group[-1]["resource"], group, releases=True)
     head = (f"staged sources{' on ' + name if name else ''}: {removable} removable"
             if lines else "no staged sources in the records")
     return {"summary": "\n".join([head, *lines]), "removable": removable}
