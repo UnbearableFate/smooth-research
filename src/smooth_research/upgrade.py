@@ -107,13 +107,19 @@ def _v8(tx: "Tx") -> list[str]:
         if e["type"] == "run.handled":
             for a in (e.get("summary") or "").split(":", 1)[0].split(", "):
                 handled_seq[a.strip()] = max(handled_seq.get(a.strip(), 0), e["seq"])
-    record_seq: dict[str, int] = {}  # observation record_id -> the seq of the run.record event that took it
+    took: dict[tuple, list[int]] = {}  # (attempt, the event's summary) -> seqs of the run.record events
     for e in events:
         if e["type"] == "run.record" and e.get("summary"):
-            record_seq.setdefault(e["summary"].split(" ", 1)[0], e["seq"])
+            took.setdefault((e.get("entity_id"), e["summary"]), []).append(e["seq"])
     obs: dict[str, list[dict]] = {}
+    record_seq: dict[str, int] = {}  # observation id -> the seq of the one run.record event that took it
     for o in tx.all("Observation"):
         obs.setdefault(o["attempt_id"], []).append(o)
+        # the event as runs.record wrote it, whole: an id with spaces in it is not cut at the first one
+        said = f"{o['id']} {o['execution_state']}/{o.get('outcome')} -> {o['effect']}"[:500]
+        seqs = took.get((o["attempt_id"], said))
+        if seqs and len(seqs) == 1:  # more than one: which is whose cannot be told, and it stays unknown
+            record_seq[o["id"]] = seqs[0]
     filled, disposed, laid = 0, [], 0
     for a in tx.all("Attempt"):
         changes: dict = {}

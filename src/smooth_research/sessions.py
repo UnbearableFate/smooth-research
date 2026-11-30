@@ -392,10 +392,15 @@ def live(store: Store, name: str) -> tuple[dict | None, str | None, dict | None]
     if s:  # its agent is gone: the record ends; the session opens again when it has work
         with store.write() as tx:
             now = tx.get(s["id"], "Session")  # unless it was closed, rebound or reopened meanwhile
-            if now and now["status"] == "open" and now.get("herdr_pane") == s.get("herdr_pane") \
-                    and now.get("herdr_tab") == s.get("herdr_tab"):
+            gone = now and now["status"] == "open" and now.get("herdr_pane") == s.get("herdr_pane") \
+                and now.get("herdr_tab") == s.get("herdr_tab")
+            if gone:
                 tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
                 tx.event("session.closed", name, "its agent is gone")
+        if now and not gone and now["status"] == "open" and not starting(now):  # bound again meanwhile: that one
+            pane, info = launch.bound(store, now)
+            if info is not None:
+                return now, pane, info
     return None, None, None
 
 
@@ -450,6 +455,12 @@ def type_items(store: Store, s: dict, pane: str, items: list[inbox.Item], text: 
     status, why = herdr.submit(pane, text or notice_text(items), timeout_ms=SUBMIT_MS)
     if status == "refused":
         return why
+    with handoff():  # the writes after typing share one deadline (the caller's, when it has one)
+        return _typed(store, s, items, status, why, tell, count)
+
+
+def _typed(store: Store, s: dict, items: list[inbox.Item], status: str, why: str | None, tell: bool,
+           count: bool) -> str | None:
     stamp = now_utc()
 
     def noted(tx: Tx) -> None:

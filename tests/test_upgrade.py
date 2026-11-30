@@ -184,21 +184,22 @@ def test_schema_7_migration_follows_the_order_rl_took_observations_in(tmp_path):
     nodes = data["nodes"]
     stamp = {"created_at": "2026-11-30T04:50:00+00:00", "updated_at": "2026-11-30T04:50:00+00:00"}
 
-    def obs(oid, att, state, at, seq):
+    def obs(oid, att, state, at, seq, outcome=None):
+        outcome = outcome or ("success" if state == "ended" else "unknown")
         nodes["Observation"].append({**stamp, "id": oid, "attempt_id": att, "source": "pbs", "observed_at": at,
                                      "received_at": "2026-11-30T05:00:00+00:00", "execution_state": state,
-                                     "outcome": "success" if state == "ended" else "unknown",
-                                     "content_digest": oid, "effect": "applied"})
+                                     "outcome": outcome, "content_digest": oid, "effect": "applied"})
         nodes["Event"].append({**stamp, "id": f"EVT-{seq:06d}", "seq": seq, "type": "run.record", "entity_id": att,
-                               "actor": "researcher-T-0002", "summary": f"{oid} {state}/x -> applied"})
+                               "actor": "researcher-T-0002", "summary": f"{oid} {state}/{outcome} -> applied"})
     obs("OBS-z-first", "ATT-0001-1", "running", "2026-11-30T00:01:00+00:00", 1)
     obs("OBS-a-second", "ATT-0001-1", "running", "2026-11-30T00:30:00+00:00", 2)
     atts = {a["id"]: a for a in nodes["Attempt"]}
     atts["ATT-0002-1"]["handled_at"] = "2026-11-30T05:01:00+00:00"
     nodes["Event"].append({**stamp, "id": "EVT-000090", "seq": 90, "type": "run.handled", "entity_id": "ATT-0002-1",
                            "actor": "researcher-T-0002", "summary": "ATT-0002-1: looked"})
-    obs("OBS-late-end", "ATT-0002-1", "ended", "2026-11-30T05:02:00+00:00", 95)
-    atts["ATT-0002-1"]["last_record_id"] = "OBS-late-end"
+    obs("batch status", "ATT-0002-1", "ended", "2026-11-30T05:00:30+00:00", 80, "unknown")
+    obs("batch", "ATT-0002-1", "ended", "2026-11-30T05:02:00+00:00", 95)  # an id that is the other's first word
+    atts["ATT-0002-1"]["last_record_id"] = "batch"
     (src / "snapshot.json").write_text(json.dumps(data))
     assert snapshot.restore(str(src), str(tmp_path / "project"))["problems"] == []
     with Store(find_project(str(tmp_path / "project")), "test").read() as tx:

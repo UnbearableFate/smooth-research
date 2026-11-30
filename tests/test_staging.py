@@ -324,3 +324,33 @@ def test_the_cleanup_keeps_a_stage_whose_uses_cannot_be_told(project, rl, shared
     Path(f"{src}.ready").rename(f"{src}.staging")  # as an interrupted removal leaves it
     gone = sh(cleanup)
     assert gone.returncode == 0 and "removed" in gone.stdout and not src.exists()
+
+
+def test_a_ready_stage_without_its_claims_directory_is_kept_and_not_used(project, rl, shared):
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    src = Path(placed(project, a)["source"])
+    os.rename(f"{src}.users", f"{src}.users-aside")
+    [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
+    kept = sh(cleanup)
+    assert kept.returncode != 0 and "missing for a ready stage" in kept.stderr and src.is_dir()
+    b = register(rl, "b")
+    reuse = stage(rl, b)
+    assert reuse.returncode != 0 and not Path(f"{src}.users").exists()
+
+
+def test_a_checkout_path_with_a_quote_does_not_break_the_wrapper(project, rl, shared, tmp_path):
+    store, _ = shared
+    a = register(rl, "a")
+    rec = placed(project, a)
+    res = compute.resource(store.project, "shared")
+    odd = tmp_path / 'project "draft'
+    odd.mkdir()
+    there = compute.job_wrapper(res, a, {**rec, "layout": "snapshot", "project": str(odd)}, "x", None)
+    assert sh(there.replace("<your program>", f"pwd > {tmp_path}/where")).returncode == 0
+    assert (tmp_path / "where").read_text().strip() == str(odd)
+    gone = compute.job_wrapper(res, a, {**rec, "layout": "snapshot", "project": str(tmp_path / 'no "such')}, "x",
+                               None)
+    out = sh(gone.replace("<your program>", "true"))
+    assert out.returncode == 1 and "cannot enter" in out.stderr and "syntax" not in out.stderr

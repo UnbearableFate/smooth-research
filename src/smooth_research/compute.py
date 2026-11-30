@@ -184,7 +184,7 @@ def locations(project: Project, res: Resource, commit: str | None, attempt: str 
     return out
 
 
-WHERE = ("kind", "host", "connect", "workspace", "code")  # what places an attempt's code and outputs
+WHERE = ("kind", "host", "connect", "server", "workspace", "code")  # what places an attempt's code and outputs
 
 
 def placed_resource(project: Project, rec: dict) -> tuple[Resource | None, str | None]:
@@ -199,7 +199,11 @@ def placed_resource(project: Project, rec: dict) -> tuple[Resource | None, str |
         return kept, f"{rec['name']} is no longer in compute.resources"
     if kept is None or all(getattr(now, k) == getattr(kept, k) for k in WHERE if rec.get(k) is not None):
         return now, None
-    return kept, f"{rec['name']} names another place in compute.resources now"
+    why = f"{rec['name']} names another place in compute.resources now; this uses the recorded one"
+    if kept.remote and kept.code == "git" and "git_remote" not in rec:
+        why += (" (the record does not say which git remote and URL it used: check them before you push, and set "
+                "them in the commands below)")
+    return kept, why
 
 
 def _recorded_resource(rec: dict) -> Resource | None:
@@ -278,6 +282,9 @@ def steps(store: Store, name: str | None = None, commit: str | None = None, atte
 def _local_steps(project: Project, res: Resource, commit: str | None, facts: dict, env: str, att: str,
                  where: dict) -> list[str]:
     head = "" if commit is None else commit
+    run_dir = Path(where["run_dir"])  # absolute: the job may be submitted, and its program move, anywhere
+    where = {**where, "project": where["checkout"],
+             "run_dir": str(run_dir if run_dir.is_absolute() else project.root / run_dir)}
     lines = [f"1. Code: your checkout {where['checkout']}"
              + (f" at {head[:12]}" if head else "") + "; nothing to copy."]
     if facts.get("dirty"):
@@ -286,15 +293,15 @@ def _local_steps(project: Project, res: Resource, commit: str | None, facts: dic
     if head and facts.get("commit") and facts["commit"] != _git(project.checkout, "rev-parse", "HEAD", check=False):
         lines.append(f"   HEAD is not {head[:12]}: check it out (or use a worktree of it) before running.")
     if res.jobs != "shell":
-        lines += _run_steps(res, env, att, {**where, "project": where["checkout"]}, head or "<commit>",
-                            str(project.root))
+        lines += _run_steps(res, env, att, where, head or "<commit>", str(project.root))
         lines.append(f"4. rl run import-result --attempt {att} --manifest @{where['run_dir']}/manifest.json "
                      "--request-id <unique>")
         return lines
     start = "with Bash run_in_background (or nohup ... &)"
     lines += [f"2. Run {start}, with {env}; write outputs and manifest.json (carrying the spec digest) to "
-              f"{where['run_dir']}/; wrap the program so that its end is written and sent even if no one watches:",
-              _indent(end_wrapper(att, where["run_dir"], "local-shell", str(project.root))),
+              f"{where['run_dir']}/; wrap the program so that it starts in {where['project']} and its end is written "
+              "and sent even if no one watches:",
+              _indent(job_wrapper(res, att, where, head or "<commit>", str(project.root), "local-shell")),
               f"3. Record its start: rl run record --attempt {att} --source local-shell --state running --exec-kind "
               "local_process --exec-namespace host:$(hostname) --exec-id <pid>; the wrapper records the end (or "
               f"rl run record --observation @{where['run_dir']}/end.observation.json when it could not).",
@@ -345,9 +352,14 @@ def _vars(where: dict, sha: str, att: str | None) -> str:
             'src="$ws/src/$sha"; ready="$src.ready"; mark="$src.staging"; users="$src.users"\n')
 
 
-# The uses noted for a stage: 0 when none is (no claims directory yet, or an empty one), 1 when one is, 2 when it
-# cannot be told (a claims path that is not a directory, or one that cannot be listed): anything but 0 keeps it.
+# The uses noted for a stage: 0 when none is (an empty claims directory, or none yet while it is being staged), 1
+# when one is, 2 when it cannot be told (a ready stage without its claims directory, a claims path that is not a
+# directory, or one that cannot be listed): anything but 0 keeps it.
 CLAIMS = """claims() {
+  if [ ! -e "$users" ] && [ ! -L "$users" ]; then
+    if [ -e "$ready" ]; then echo "$users is missing for a ready stage: $src kept" >&2; return 2; fi
+    return 0
+  fi
   if [ -e "$users" ] || [ -L "$users" ]; then
     if [ -L "$users" ] || [ ! -d "$users" ]; then echo "$users is not a directory: $src kept" >&2; return 2; fi
     u=$(ls -A "$users") || { echo "cannot list $users: $src kept" >&2; return 2; }
@@ -371,6 +383,8 @@ def stage_script(where: dict, sha: str, att: str | None) -> str:
               'fi\n'
               'if [ -e "$ready" ]; then\n'
               '  check || { echo "staged source $src fails its check: kept for inspection" >&2; exit 1; }\n'
+              '  rc=0; claims >/dev/null || rc=$?\n'
+              '  [ "$rc" != 2 ] || { echo "$src: its uses cannot be told: not used" >&2; exit 1; }\n'
               'else\n'
               '  if [ -e "$src" ]; then echo "$src exists but was not staged by rl (no marker): kept for '
               'inspection" >&2; exit 1; fi\n'
@@ -380,11 +394,9 @@ def stage_script(where: dict, sha: str, att: str | None) -> str:
               '  chmod -R a-w "$src"\n'
               '  check || { echo "staging $src did not pass its check: left marked for the next run to redo" >&2; '
               'exit 1; }\n'
-              '  : > "$ready"; rm -f "$mark"\n'
+              '  mkdir -p "$users"; : > "$ready"; rm -f "$mark"  # its claims directory before it is ready\n'
               'fi\n'
-              'if [ -L "$users" ] || { [ -e "$users" ] && [ ! -d "$users" ]; }; then '
-              'echo "$users is not a directory: not used" >&2; exit 1; fi\n'
-              'mkdir -p "$users"; : > "$users/$att"\n'
+              ': > "$users/$att"\n'
               'echo "staged: $src (used by $att; released by rm -f $users/$att)"')
 
 
@@ -408,15 +420,20 @@ def end_wrapper(att: str, run_dir: str, source: str, deliver: str | None = None,
     """The job's wrapper around the program (design 3.2): however the job ends (a scheduler's TERM, INT or HUP
     too; a hard kill cannot be caught), it writes the whole end observation to <run_dir>/end.observation.json once,
     then, where rl can run (deliver: the project directory), sends it, again only while the store is busy (three
-    retries); a host without rl brings the file back with the results. before/after: checks of the code it runs,
+    retries), printing what rl said and, when it was not recorded, the command that records it; a host without rl
+    brings the file back with the results. The signal goes to the job's processes (schedulers send it to all of
+    them); one sent to the wrapper alone is handled when the program ends. before/after: checks of the code it runs,
     after the traps are set (a failed check still ends with an observation)."""
     send = ""
     if deliver:
         from .launch import rl_command
         rl = rl_command()
-        send = (f'  if command -v {_sh(rl)} >/dev/null 2>&1; then for d in 0 10 30 90; do sleep "$d"; '
-                f'said=$({_sh(rl)} --project {_sh(deliver)} run record --observation "@$f" 2>&1) && break; '
-                'case "$said" in *"error[LOCKED]"*) ;; *) echo "$said" >&2; break;; esac; done; fi\n')
+        send = (f'  sent=; if command -v {_sh(rl)} >/dev/null 2>&1; then for d in 0 10 30 90; do sleep "$d"; '
+                f'said=$({_sh(rl)} --project {_sh(deliver)} run record --observation "@$f" 2>&1) && {{ sent=1; '
+                'break; }; case "$said" in *"error[LOCKED]"*) ;; *) break;; esac; done; '
+                'echo "$said" >&2; fi\n'
+                '  [ -n "$sent" ] || echo "the end is in $f but not recorded: rl run record --observation @$f" '
+                '>&2\n')
     return ("set -u\n" + f"run_dir={_sh(run_dir)}; att={_sh(att)}; mkdir -p \"$run_dir\"\n"
             + "finish() {\n  rc=$?\n  trap - EXIT TERM INT HUP\n" + after
             + '  [ "$rc" = 0 ] && outcome=success || outcome=failed\n'
@@ -437,13 +454,14 @@ SOURCE_CHECK = """sc() {
 }"""
 
 
-def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | None) -> str:
+def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | None,
+                source: str | None = None) -> str:
     """The wrapper of every job: the end observation, and the program started in the recorded project directory.
     Staged code (layout worktree): the stage's check before the program, the use released at the end; the task
     worktree (layout task-worktree): source_check.start and .end."""
-    source = res.jobs.partition(":")[2] or res.connect
+    source = source or res.jobs.partition(":")[2] or res.connect
     workdir = where.get("project") or where.get("checkout")
-    into = (f"cd {_sh(workdir)} || {{ echo \"cannot enter {workdir}: not run\" >&2; exit 1; }}\n"
+    into = (f"cd {_sh(workdir)} || {{ echo cannot enter {_sh(workdir)}: not run >&2; exit 1; }}\n"
             if workdir else "")
     if where.get("layout") == "worktree":
         before = (_vars(where, sha, att).replace("set -eu\n", "") + CHECK + "\n"
@@ -451,9 +469,11 @@ def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | N
         return end_wrapper(att, where["run_dir"], source, deliver, before, '  rm -f "$users/$att"\n')
     if where.get("layout") == "task-worktree":
         before = (f"src={_sh(where['source'])}; sha={sha}\n" + SOURCE_CHECK + "\n"
-                  + 'sc > "$run_dir/source_check.start"\n' + into)
+                  + 'sc > "$run_dir/source_check.start.part" && mv "$run_dir/source_check.start.part" '
+                    '"$run_dir/source_check.start"\n' + into)
         return end_wrapper(att, where["run_dir"], source, deliver, before,
-                           '  sc > "$run_dir/source_check.end"\n')
+                           '  sc > "$run_dir/source_check.end.part" && mv "$run_dir/source_check.end.part" '
+                           '"$run_dir/source_check.end"\n')
     return end_wrapper(att, where["run_dir"], source, deliver, into)
 
 
@@ -836,15 +856,16 @@ def sync(store: Store, name: str | None = None) -> dict:
 
 # -- removing staged code (design 2026-11-30 bugfix 010-012, 4.5) -----------------------------------------------
 
-def _stages(tx) -> dict[tuple[str, str, str], list[dict]]:
-    """The attempts of each staged source in the records, by where it is: (connection, host, path) -> attempts.
+def _stages(tx) -> dict[tuple[str, str, str, str], list[dict]]:
+    """The attempts of each staged source in the records, by where it is: (connection, server, host, path) ->
+    attempts.
     Two resources (or one renamed or moved) that name the same place share the stage; one path on two hosts is
     two stages."""
-    out: dict[tuple[str, str, str], list[dict]] = {}
+    out: dict[tuple[str, str, str, str], list[dict]] = {}
     for att in tx.all("Attempt"):
         res = att.get("resource") or {}
         if res.get("layout") in ("worktree", "snapshot") and res.get("source") and "<" not in res["source"]:
-            key = (res.get("connect") or "", res.get("host") or "", res["source"])
+            key = (res.get("connect") or "", res.get("server") or "", res.get("host") or "", res["source"])
             out.setdefault(key, []).append(att)
     return out
 
@@ -893,7 +914,7 @@ def cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
 def unused_stages(tx) -> list[tuple[str, str]]:
     """(resource, source) of the staged sources whose attempts are all ended and disposed of in the records."""
     recorded = _recorded_tests(tx)
-    return sorted((group[-1]["resource"].get("name") or "?", key[2]) for key, group in _stages(tx).items()
+    return sorted((group[-1]["resource"].get("name") or "?", key[-1]) for key, group in _stages(tx).items()
                   if all(_done(a, recorded) for a in group))
 
 
@@ -903,9 +924,9 @@ def cleanup(store: Store, name: str | None = None) -> dict:
     with store.read() as tx:
         stages, recorded = _stages(tx), _recorded_tests(tx)
     lines, removable = [], 0
-    for (_, _, src), group in sorted(stages.items()):
-        res_name = group[-1]["resource"].get("name")
-        if name and res_name != name:
+    for key, group in sorted(stages.items()):
+        src = key[-1]
+        if name and not any(a["resource"].get("name") == name for a in group):  # a place two names share
             continue
         waiting = [a for a in group if not _done(a, recorded)]
         if waiting:

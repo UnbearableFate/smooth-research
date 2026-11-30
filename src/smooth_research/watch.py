@@ -256,21 +256,31 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     new = [i for i in items if i.key() not in told]
     late = [i for i in items if i.key() in told and i.key() not in reminded
             and sessions._minutes(i.since) >= deadline_minutes(config, i.type)]
+    with sessions.handoff():  # one deadline for the writes of this session's delivery, not one per write
+        return _deliver(store, s, pane, name, new, late)
+
+
+def _deliver(store: Store, s: dict, pane: str, name: str, new: list[inbox.Item], late: list[inbox.Item]) -> str | None:
     if new:
         why = sessions.type_items(store, s, pane, new)
-        return f"{name}: told " + ", ".join(i.key() for i in new) if why is None else f"{name}: not told ({why})"
+        if why is None:
+            return f"{name}: told " + ", ".join(i.key() for i in new)
+        return f"{name}: {why}" if sessions.delivered(why) else f"{name}: not told ({why})"
     if late:
         text = sessions.notice_text(late, " — waiting a while: handle them, or say in rl inbox why not, then end "
                                           "your turn.")
         why = sessions.type_items(store, s, pane, late, text, tell=False)
         if why is None:
             stamp = now_utc()
-            with store.write() as tx:
+
+            def noted(tx) -> None:
                 rec = tx.require(s["id"], "Session")
-                tx.update(s["id"], {"reminded": {**(rec.get("reminded") or {}),
-                                                 **{i.key(): stamp for i in late}}})
+                tx.update(s["id"], {"reminded": {**(rec.get("reminded") or {}), **{i.key(): stamp for i in late}}})
+            if not sessions.settle(store, noted):
+                return f"{name}: reminded of {', '.join(i.key() for i in late)}, but the record of it could not be " \
+                       "written; it may be reminded once more"
             return f"{name}: reminded of " + ", ".join(i.key() for i in late)
-        return f"{name}: not reminded ({why})"
+        return f"{name}: reminder {why}" if sessions.delivered(why) else f"{name}: not reminded ({why})"
     return None
 
 

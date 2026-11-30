@@ -421,11 +421,12 @@ class Store:
         finally:
             db.close()
 
-    def _ready(self) -> None:
-        """Once per store: an older project is upgraded in place (upgrade.migrate); a newer one is only read."""
+    def _ready(self, timeout: float | None = None) -> None:
+        """Once per store: an older project is upgraded in place (upgrade.migrate); a newer one is only read.
+        timeout: the caller's wait for the lock (the upgrade itself takes as long as it takes)."""
         if self._checked:
             return
-        with self._lock(exclusive=False), self._open(write=False) as db, db.read() as txn:
+        with self._lock(exclusive=False, timeout=timeout), self._open(write=False) as db, db.read() as txn:
             version = Tx(txn, False, self.actor).meta().get("schema_version")
         if not isinstance(version, int):
             raise RLError("CORRUPT", f"the research database has no schema version: {self.path}")
@@ -446,9 +447,10 @@ class Store:
         self._checked = True
 
     @contextmanager
-    def read(self) -> Iterator[Tx]:
-        self._ready()
-        with self._lock(exclusive=False), self._open(write=False) as db, db.read() as txn:
+    def read(self, timeout: float | None = None) -> Iterator[Tx]:
+        """One consistent read. timeout: how long to wait for the lock (LOCK_TIMEOUT_S by default)."""
+        self._ready(timeout)
+        with self._lock(exclusive=False, timeout=timeout), self._open(write=False) as db, db.read() as txn:
             yield Tx(txn, False, self.actor, self.project)
 
     @contextmanager
@@ -458,7 +460,7 @@ class Store:
         if self.read_only:
             raise RLError("READ_ONLY", "this command records something, and --read-only writes nothing: nothing was "
                                        "written")
-        self._ready()
+        self._ready(timeout)
         if self.newer:
             raise RLError("UNSUPPORTED", f"this project was written by a newer smooth-research (record format "
                                          f"{self.newer}; this CLI writes {SCHEMA_VERSION}): it can still be read, "

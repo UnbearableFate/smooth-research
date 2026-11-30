@@ -586,8 +586,8 @@ class Rules:
                 newer = run.get("attempt_count", 1) > a["index"]
                 from .runs import disposed
                 if not disposed(a, self.test_attempts) and not newer:
-                    # an end that came after a disposed one (a correction, then a new end) is news again
-                    again = {"rev": a.get("last_record_id")} if a.get("disposed_of") else {}
+                    # each end is its own item: one after a correction is news again, told or handled before
+                    again = {"rev": a["last_record_id"]} if a.get("last_record_id") else {}
                     self.add(type="test-job-ended" if run.get("ticket_id") else "job-ended", to=who,
                              subject=a["id"], extra=again, ask="analyse (import results) or retry within the mandate",
                              cmd=f"rl run import-result --attempt {a['id']} .. | rl run handled {a['id']} ..",

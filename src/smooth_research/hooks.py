@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 from . import gitops, launch
@@ -119,8 +120,14 @@ def _out(event: str, text: str) -> dict:
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
-def _untold(event: dict, work_only: bool = True):
-    """(store, session record, items not told yet) for the session rl opened here, or None."""
+def _left(deadline: float) -> float:
+    """What is left of a hook's budget (at least a moment, so the last step still tries once)."""
+    return max(0.05, deadline - time.monotonic())
+
+
+def _untold(event: dict, work_only: bool = True, deadline: float | None = None):
+    """(store, session record, items not told yet) for the session rl opened here, or None. deadline
+    (time.monotonic): the lookup, the warm-up and the read share the hook's budget."""
     name = os.environ.get(ENV_SESSION)
     if not name:
         return None
@@ -129,8 +136,9 @@ def _untold(event: dict, work_only: bool = True):
     cwd = Path(event.get("cwd") or ".").resolve()
     project = find_project(start=cwd)
     store = Store(project, name)
-    gitops.warm(store)
-    with store.read() as tx:
+    deadline = deadline if deadline is not None else time.monotonic() + HOOK_BUDGET_S
+    gitops.warm(store, deadline=deadline)
+    with store.read(timeout=_left(deadline)) as tx:
         s = sessions.open_record(tx, name)
         if s is None:  # opened by hand (rl session open --print): no record of what it was told
             return None
@@ -149,15 +157,16 @@ def _lines(items) -> str:
 def stop(host: str, raw: str) -> dict:
     """Stop: hand the session the items it was not told of yet, once each (3.2, case 2)."""
     event = _event(raw)
+    deadline = time.monotonic() + HOOK_BUDGET_S  # one budget for the lookup and the note, inside the host's timeout
     try:
-        found = _untold(event)
+        found = _untold(event, deadline=deadline)
         if not found:
             return {}
         store, s, items = found
         if not items:
             return {}
         from .sessions import mark_told
-        if not mark_told(store, s["id"], items, "handed over by the Stop hook", budget=HOOK_BUDGET_S):
+        if not mark_told(store, s["id"], items, "handed over by the Stop hook", budget=_left(deadline)):
             return {}  # not noted as handed over: blocking would hand the same over again at every stop
         return {"decision": "block",
                 "reason": f"{NOTICE} New since you last looked (rl inbox lists all):\n{_lines(items)}\n"
@@ -176,18 +185,19 @@ def user_prompt(host: str, raw: str) -> dict:
         return {}
     try:
         prompt = str(event.get("prompt") or "")
-        found = _untold(event, work_only=False)  # the user hears of reports too (2.5)
+        deadline = time.monotonic() + HOOK_BUDGET_S
+        found = _untold(event, work_only=False, deadline=deadline)  # the user hears of reports too (2.5)
         if not found:
             return {}
         store, s, items = found
         if prompt.lstrip().startswith(NOTICE):  # rl's own notice, typed by a command: not the user, told already
             return {}
-        with store.write() as tx:
+        with store.write(timeout=_left(deadline)) as tx:
             tx.update(s["id"], {"last_user_at": now_utc()})
         if not items:
             return {}
         from .sessions import mark_told
-        mark_told(store, s["id"], items, "added to the user's prompt", budget=HOOK_BUDGET_S)
+        mark_told(store, s["id"], items, "added to the user's prompt", budget=_left(deadline))
         return _out("UserPromptSubmit", f"{NOTICE} Also new for you since you last looked (rl inbox lists all):\n"
                                         f"{_lines(items)}")
     except RLError:

@@ -308,11 +308,17 @@ def _facts_path(project: Project) -> Path:
 def _facts(project: Project) -> dict:
     path = str(_facts_path(project))
     if path not in _known:
-        try:
-            _known[path] = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            _known[path] = {}
+        _known[path] = _read_facts(Path(path))
     return _known[path]
+
+
+def _read_facts(path: Path) -> dict:
+    """The kept facts that are lasting (a file written by 0.7.0 kept negative answers too: they are left out)."""
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in found.items() if _lasting(k, v)} if isinstance(found, dict) else {}
 
 
 def _lasting(key: str, value) -> bool:
@@ -327,11 +333,8 @@ def _keep(project: Project, key: str, value) -> None:
         return
     facts = _facts(project)
     facts[key] = value
-    try:  # another process may have kept facts since this one read the file
-        facts.update({k: v for k, v in json.loads(_facts_path(project).read_text(encoding="utf-8")).items()
-                      if k not in facts})
-    except (OSError, ValueError, AttributeError):
-        pass
+    # another process may have kept facts since this one read the file
+    facts.update({k: v for k, v in _read_facts(_facts_path(project)).items() if k not in facts})
     try:
         from .util import atomic_write
         atomic_write(_facts_path(project), json.dumps(facts, sort_keys=True).encode())
@@ -358,19 +361,25 @@ def _fact(project: Project, key: str, operands: tuple[str, ...], ask):
     return value
 
 
-def warm(store, passes: int = 3) -> None:
+def warm(store, passes: int = 3, deadline: float | None = None) -> None:
     """Before a reader that computes the to-do list (rl status, rl inbox, rl pack, the observer's beat, the page, the
     hooks, a handover): compute it with the git facts it lacks deferred, then ask git for those outside the store
     lock, so the real read finds them answered (an unknown too: it is not asked again under the lock). A fact can
     lead to the next one (a commit's tree before the trees of the results to compare with it): at most `passes`
-    rounds. What this command learnt that may change is forgotten first (the observer warms every beat)."""
+    rounds. What this command learnt that may change is forgotten first (the observer warms every beat). deadline
+    (time.monotonic): a hook's, after which it stops warming."""
+    import time
+
     from . import inbox
     _answered.clear()
     for _ in range(passes):
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            return
         wanted: dict[str, object] = {}
         token = _DEFER.set(wanted)
         try:
-            with store.read() as tx:
+            with store.read(timeout=left) as tx:
                 inbox.all_items(tx, store.project.config)
         except Exception:  # noqa: BLE001 -- a warm-up never fails the command
             return

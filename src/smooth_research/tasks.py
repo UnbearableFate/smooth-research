@@ -480,7 +480,7 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
                      + "".join(f"\n{t}" for t in tidy), fl, warnings=warnings),
            "passed": ok}
     seen = (before.outcome, before.key) if before else ("pass", None)  # no merge check owed before: as if passed
-    if after and (after.outcome, after.key) != seen and (before or after.outcome == "fail"):
+    if after and (after.outcome, after.key) != seen and (before or after.outcome in ("fail", "none")):
         if after.outcome == "pass":
             out["summary"] += f"\nthe merge check of {tid} is done: {after.settled_text()}"
             hint = worktree_hint(store, tid)
@@ -491,6 +491,12 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             out["summary"] += (f"\nthe mainline at {after.commit[:12]} fails {tid}'s tests: {to} opens a repair task "
                                "or takes the change back off the mainline as its merge-failed item says")
             if to != actor.name:  # a failure recorded by another reaches the acceptor without the observer
+                out["wake"] = [to]
+        elif after.outcome == "none":
+            to = decider(task)
+            out["summary"] += (f"\nno result counts for {tid}'s merge commit {after.commit[:12]} now: {to} tests the "
+                               "mainline as its merge-check item says")
+            if to != actor.name:
                 out["wake"] = [to]
     return out
 
@@ -504,13 +510,14 @@ def source_check(att: dict) -> str | None:
     said = []
     for end in ("start", "end"):  # each file on its own: a known mismatch decides even when the other is missing
         try:
-            said.append((Path(res["run_dir"]) / f"source_check.{end}").read_text(encoding="utf-8",
-                                                                                 errors="replace").strip())
-        except OSError:
-            said.append(None)
+            text = (Path(res["run_dir"]) / f"source_check.{end}").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            text = ""
+        # only what the check writes is a conclusion; anything else (a cut-off file) says nothing yet
+        said.append(text if text == "ok" or (text.startswith("mismatch: ") and len(text) > 10) else None)
     bad = [s for s in said if s is not None and s != "ok"]
     if bad:
-        return bad[0][:200] if bad[0].startswith("mismatch") else f"mismatch: {bad[0][:200]}"
+        return bad[0][:200]
     return "ok" if None not in said else "unverified"
 
 
@@ -637,9 +644,11 @@ def merge_state(tx: Tx, project, task: dict) -> TestState | None:
         return None
     if f:
         m = f["about"]["commit"]
-    else:  # accepted on a pass inferred from the delivery's tree: owed nothing, unless M itself failed since
+    else:  # accepted on a pass inferred from the delivery's tree: owed nothing, unless M itself failed since or
+        # a source check took back the credit of a result (010-012, 4.4) and nothing covers M now
         m = task.get("merge_commit") if task.get("merge_state") == "merged" else None
-        if not m or not any(t["commit"] == m and t["outcome"] != "pass" for t in _matching(tx, task)):
+        withdrawn = any(str(t.get("source_check") or "").startswith("mismatch") for t in task.get("tests") or [])
+        if not m or not (withdrawn or any(t["commit"] == m and t["outcome"] != "pass" for t in _matching(tx, task))):
             return None
     first = test_state(tx, project, task, m)
     found = [(first.record, first)] if first.record else []

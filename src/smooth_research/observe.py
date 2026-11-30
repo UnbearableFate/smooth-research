@@ -57,6 +57,14 @@ def _zero_windows(host: str) -> tuple[list[str], float | None, str | None]:
     return [w["name"] for w in zero], (max(resets) if resets else None), found.get("at")
 
 
+def _exhausted_since(host: str, at: str | None) -> bool:
+    """A reading newer than at (when a limit was seen to pass) has a window with nothing left: a new limit."""
+    from . import usage
+    found = usage.reading(host) or {}
+    return bool(at) and _epoch(found.get("at")) > _epoch(at) and any(
+        w.get("used", 0) >= 100 for w in found.get("windows") or [])
+
+
 def _room_again(host: str, rec: dict) -> bool:
     """A reading newer than the episode's start shows room in every window that had none: the limit has passed
     even if the pane still shows its text."""
@@ -90,7 +98,7 @@ def limits(store: Store, opened: list[dict], by_to: dict[str, list[inbox.Item]])
     return out, stopped
 
 
-RECOVERED = "_recovered"  # session name -> the limit text still shown after its limit was seen to pass
+RECOVERED = "_recovered"  # session name -> {text, at}: the limit text still shown after its limit was seen to pass
 
 
 def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[inbox.Item]) -> str | None:
@@ -102,8 +110,7 @@ def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[
         return None
     status = info.get("agent_status") or "unknown"
     rec = state.get(name)
-    if status == "working":
-        recovered.pop(name, None)
+    if status == "working":  # a banner seen after its limit passed is remembered until the pane stops showing it
         if rec:  # someone woke it: the episode ended without us
             state.pop(name)
             return f"{name}: working again after its usage limit"
@@ -114,16 +121,18 @@ def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[
     if not screen.strip():
         return None  # unknown: the last judgment stands
     text = launch.limited(host, screen)
-    if not text or recovered.get(name) != text:
-        recovered.pop(name, None)  # the banner seen after the limit passed is gone or another one shows
+    seen = recovered.get(name)
+    seen = seen if isinstance(seen, dict) else {"text": seen, "at": None}
+    if not text or seen["text"] != text or _exhausted_since(host, seen["at"]):
+        recovered.pop(name, None)  # that banner is gone, another one shows, or a newer reading has no room again
     if text and rec:
         if rec.get("resets_at") and time.time() >= rec["resets_at"] and _room_again(host, rec):
-            recovered[name] = text  # passed, though the pane still shows it: not a new episode later
+            recovered[name] = {"text": text, "at": now_utc()}  # passed, though the pane still shows it
         else:
             rec.update(excerpt=text, at=now_utc())
             return None
     elif text:
-        if recovered.get(name) == text:
+        if name in recovered:
             return None
         zero, resets, _ = _zero_windows(host)
         state[name] = {"host": host, "seen_since": now_utc(), "resets_at": resets, "excerpt": text,

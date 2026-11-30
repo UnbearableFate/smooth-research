@@ -492,7 +492,12 @@ class Resource:
         """What an attempt keeps of the resource it was registered for."""
         keys = ("kind", "jobs") if not self.remote else ("kind", "host", "connect", "server", "jobs", "workspace",
                                                           "code")
-        return {"name": self.name, **{k: getattr(self, k) for k in keys if getattr(self, k) is not None}}
+        out = {"name": self.name, **{k: getattr(self, k) for k in keys if getattr(self, k) is not None}}
+        if self.remote and self.code == "git":  # where its commit is pushed and fetched from (no credentials)
+            out["git_remote"] = self.git_remote
+            if self.git_url:
+                out["git_url"] = redact(self.git_url)
+        return out
 
 
 def _resource(name: str, value, out: list[str]) -> Resource | None:

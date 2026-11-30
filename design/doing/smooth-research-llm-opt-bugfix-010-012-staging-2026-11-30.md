@@ -1,6 +1,6 @@
 # Smooth Research：llm-opt 问题记录 010–012、远程代码暂存（snapshot → detached worktree）、观察者职责与插件问题记录的修改设计
 
-2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整，10.4 节是代码评审的处理）
+2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整，10.4、10.5 节是代码评审的处理）
 
 来源：
 
@@ -422,6 +422,29 @@ echo "staged: $src"
 | 13 | Medium | 恢复要求新读数里所有窗口都有余量；恢复后仍显示的同一段上限文字记在 `_recovered`，不再开新的停摆 |
 | 14 | Medium | 其他种类（含假设任务）被接受后的 worktree 也走清理报告 |
 | 15 | Medium | `rl task test --commit` 不带 `--record` 时拒绝并给出作业登记的步骤（只有记录已有作业的结果才用 `--commit`） |
+
+### 10.5 代码评审第二轮（`gpt-6.2-astra_09ce523_recheck_261130-1455.md`）
+
+第一轮的 8、14、15 已解决，其余部分解决；新报告 5 条 High、10 条 Medium、1 条 Low。除 M4 外都接受。
+
+| # | 级别 | 处理 |
+|---|---|---|
+| H1 | High | 位置比较加上 MCP 服务器（`server`），暂存分组的键也加上；git 资源的 attempt 记下 `git_remote` 和去掉凭据的 `git_url`，配置换了地方时用记下的；旧记录没有时提示先确认再 push |
+| H2 | High | 未带标记的验收：若有结果的源码校验被判不符、合并提交又没有别的结果覆盖，`merge_state` 给出 none，`rl task test` 说明并叫醒决定者（merge-check 事项） |
+| H3 | High | 校验文件先写 `.part` 再改名；只认 `ok` 和 `mismatch: <原因>`，空文件、截断、不可解码都算还不知道（unverified） |
+| H4 | High | 本机 checkout 的作业（shell 和调度器）都用同一个包装：进入 checkout 再跑，`run_dir` 写成绝对路径 |
+| H5 | High | 暂存时先建占用目录再置 ready；ready 的暂存没有占用目录时，删除和复用都保留不动并以 1 退出 |
+| M1 | Medium | Stop/UserPromptSubmit 钩子的查找、预热、读和记账共用一个截止时间；`Store.read/write` 的 timeout 也用于首次的格式检查 |
+| M2 | Medium | 判失联时若该行已被别处重新绑定，返回新的绑定，交接照常送达 |
+| M3 | Medium | `_v8` 按整条事件摘要（`<id> <状态>/<结果> -> <效果>`）和 attempt 对应观察，对不上或多于一条的留空 |
+| M4 | Medium | 不改。调度器（PBS、Slurm）取消作业时把信号发给作业的全部进程，程序先结束，包装随即写结束观察；只发给包装本身的信号要等程序结束才处理，文档写明。改成后台运行加 `wait` 会改变所有作业的标准输入和进程关系，代价大于这种少见的情形 |
+| M5 | Medium | 包装总是打印 rl 的回答；没记下时打印补记命令 |
+| M6 | Medium | 读 git 事实文件时只留持久的事实（0.7.0 写下的否定答案不再采信） |
+| M7 | Medium | 结束事项的键总带生效的结束观察 id |
+| M8 | Medium | 观察者的送达与提醒记账在一个 `handoff` 里；已键入但记账失败的说成已送达 |
+| M9 | Medium | 恢复后仍显示的上限文字（含时间）一直记到它从屏幕上消失或变了，工作期间不清；之后的新读数又有用完的窗口才算新的上限 |
+| M10 | Medium | `cd` 失败的提示用 shell 引号 |
+| Low | Low | `--cleanup <资源>` 匹配同一地点的所有资源名 |
 
 ## 11. 实现中的调整
 
