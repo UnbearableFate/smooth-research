@@ -2,7 +2,7 @@
 
 2026-11-30 · 已定（决定见第 10 节），未实现；第 9 节还有两项 llm-opt 本地的事待用户决定
 
-来源是 `/home/yu/workspace/llm-opt/docs/bug-report/` 下的六份问题记录（coordinator 与 scientist-H1 在 11-29 至 11-30 写的）。本文先逐条核对代码和 llm-opt 的记录，找出根因，再给修法。001 的修法经与用户讨论，从“给临时 checkout 补子模块”改成了改验收流程本身（第 1 节）；004 按用户要求扩大到“一个项目里跑着两份插件代码”（第 4 节）。第一轮评审（`reports/DOING/code_review/gpt-6.2-astra_177b9db_261130-0247.md`）的处理已并入正文，见第 11 节。按 AGENTS.md 第 4 条，本文是事前的参考，实现时按实际情况调整，再回写本文。
+来源是 `/home/yu/workspace/llm-opt/docs/bug-report/` 下的六份问题记录（coordinator 与 scientist-H1 在 11-29 至 11-30 写的）。本文先逐条核对代码和 llm-opt 的记录，找出根因，再给修法。001 的修法经与用户讨论，从“给临时 checkout 补子模块”改成了改验收流程本身（第 1 节）；004 按用户要求扩大到“一个项目里跑着几份插件代码”（第 4 节）。两轮评审的处理已并入正文，见第 11 节。llm-opt 之后又记了 007–010：008（测试期间工作树被改）和 010（残留的临时 checkout）并入第 1 节，007 和 009 不在本文范围（第 7 节）。按 AGENTS.md 第 4 条，本文是事前的参考，实现时按实际情况调整，再回写本文。
 
 ## 0. 结论一览
 
@@ -11,7 +11,7 @@
 | 001 | 交付和验收的检查跑在 `git worktree add` 出来的临时 checkout 里，它没有子模块，和 agent 实际干活的环境不同 | 不再在临时 checkout 里跑测试。研究者在交付前把主线合进分支、在自己的工作树里测；验收只合并，不跑测试，不因测试拒绝；主线移到的提交没测过就留标记，由验收人补测。取消 `--force --reason` | `tasks.py` 的交付与验收、`gitops.py`、`runs.py`、`compute.py`、`inbox.py`、角色卡、workflow.md |
 | 002 | 通知用不带 `--wait` 的 `herdr agent prompt` 键入，键入成功就记为 `typed`，不确认 agent 是否开始处理 | 改用已有的 `herdr.submit`（等 working 或 blocked）；没确认就不记 told，hook 和下一次键入照样能送到；同一事项连续三次没确认后，只停止键入 | `sessions.type_items`、`watch.look` |
 | 003 | 状态行写的是 `{state} by {holder}` | 显示验收人和验收方式（手动、交付时自动、中断后补完），持有人另列 | `verify.task_lines` |
-| 004 | 同一项目里 rl 有三个入口（hook、会话里的命令、终端里的 `rl`），各跑各的副本；观察者又只在启动时导入代码 | 项目记下自己用哪份 rl（由 hook 写），其余入口都跟着它；观察者发现记下的 rl 或其 build 变了就原地重新执行；`rl resume` 替换跟不上的观察者 | `launch.rl_command`、`cli.main`、`hooks.py`、`watch.py` |
+| 004 | 同一项目里 rl 有好几个入口（Claude 的 hook、Codex 的 hook、会话里的命令、终端里的 `rl`），各跑各的副本；观察者又只在启动时导入代码 | 项目记下自己用哪份 rl（只由 `rl start` 和 `rl upgrade --use-this` 写），每个 `bin/rl` 在开头转交给它；观察者跟上选定的 rl；`rl resume` 替换跟不上的观察者 | `plugin/bin/rl`、`launch.rl_command`、`upgrade.py`、`watch.py`、`rl setup --link` |
 | 005 | 标记是写下的事实，不会消失；显示时也不判断它后来是否已被满足 | 显示时按记录现算“已满足”，已满足的不再出现在 `rl status` 的未完成列表、待办附注和启动包里，`rl show` 仍全部列出并注明 | `flags.py`、`tasks.py`、`cli.status_lines`、`inbox._with_flags`、`pack.py`、`verify._flag_lines`、`research.show` |
 | 006 | 同 005；另外，已结束的评审轮里的 finding 没有任何办法关闭，后面每次派发、每个证据运行都会再打一次 `open-findings` | 005 的现算规则覆盖 `untested` 和 `open-findings`；后续评审轮的评审者能在结论里关闭同一任务前几轮留下的 finding | `reviews.answer`、`pack._reviewer` |
 
@@ -37,12 +37,14 @@
 
 现在 `tasks.passed_at` 按“同一提交、同一命令（execute 还要同一设计修订）的最近一次结果”判断，同一秒的失败优先（`tasks.py:467`）。新流程要用“tree 相同的另一提交上的结果”，所以把它扩成 `test_state(tx, project, task, commit) -> (outcome, tested_sha, inferred)`：
 
-- 候选结果：任务现在的测试命令（execute 加上适用的设计修订）在 `commit` 上，或在 tree 与 `commit` 相同的提交上的记录。
-- 取最近的一次；同一时刻有失败就算失败。`commit` 本身上的失败，优先于借自同 tree 其他提交的通过。
-- `inferred` 表示结果借自另一个提交：显示时写成 `same tree as <sha>, which passed`，表明这是推断。tree 相同只说明受版本控制的内容相同，子模块、未跟踪文件、git 父提交都可能不同。
-- 取不到 git 对象（例如只恢复了记录的快照）时返回 `unknown`，显示 `unknown from these records`，不报错，标记和待办照常可读。
+- 先看 `commit` 本身上的记录（任务现在的测试命令，execute 加上适用的设计修订），取最近一次；同一时刻有失败就算失败。有记录就以它为准。
+- `commit` 本身没有记录时，才看 tree 与它相同的提交，同样取最近一次。这时 `inferred` 为真，显示写成 `same tree as <sha>, which passed`，表明这是推断。tree 相同只说明受版本控制的内容相同，子模块、未跟踪文件、git 父提交都可能不同。所以 `commit` 本身上的失败永远不会被同 tree 提交上的通过盖过。
+- 返回值带上选中的那条记录（谁、何时），显示时引用它。
+- 取不到 git 对象（例如只恢复了记录的快照）时返回 `unknown`，显示 `unknown from these records`，不报错。
 
 交付、验收、第 5 节的“已满足”判断、待办和 check lines 都用这一个函数。
+
+**`rl task test` 只记下能归到提交上的结果**（llm-opt 008）。现在它在开始前取一次 HEAD，结束后只重查测试命令和设计（`tasks.py:404` 起）。T-0024 在 2337e06 上登记过一次失败，原因是测试运行中科学家改了同一个工作树。改为：结束后再查一次 HEAD 和受跟踪文件的改动，与开始时不同就不记录，输出说明“测试期间工作树变了，这次结果归不到 <sha>，重新测试”。这属于原则 2 的“记下来会是假的”。
 
 ### 1.3 新流程
 
@@ -59,24 +61,27 @@
 1. 保留现在的两项检查：读取之后任务没被改过（revision），任务分支的 HEAD 就是交付的提交。这两项属于“记不下来或会是假的”。
 2. 主线已经包含这次交付：主线不动，直接记 accepted，不打标记（保留现在的 contained 路径，`gitops.py:184`）。
 3. 否则照旧用 `gitops.merge_candidate` 做合并提交 M。有冲突就和现在一样：主线不动，任务回到研究者或交给验收人。冲突时做不出合并提交，也就记不下来。
-4. 先记 `merge_state: merging` 和 `merge_commit: M`（新的标记：主线正在移动），再快进主线，然后在同一个写事务里重读测试命令和结果，算 `test_state(M)`，记 accepted；不是通过就在同一事务里打 `untested`，`about` 写 `{kind: "merge", commit: M}`。
-5. 中断恢复：`merge_state: merging` 且 M 已在主线上，就按 M 记 accepted（即使主线之后又前进了，也保留 M），不看任何测试 job。M 不在主线上，就从记下的交付重新开始，仍受 revision 检查。
+4. 先记 `merge_state: merging` 和 `merge_commit: M`（新的标记：主线正在移动），再快进主线，然后在同一个写事务里重读测试命令和结果，算 `test_state(M)`，记 accepted；不是通过就在同一事务里打 `untested`，`about` 写 `{kind: "merge", commit: M}`。`task.accepted` 事件的摘要写明方式：`merged by hand`、`merged automatically on delivery` 或 `finished after an interruption`。
+5. 中断恢复：在检查任务 HEAD、重做合并之前，先看 `merge_state: merging` 记下的 M 是否已在主线上。在，就按 M 记 accepted（即使主线之后又前进了，也保留 M），不看任何测试 job。不在，就从记下的交付重新开始，仍受 revision 检查。
+6. 待办：任何处在 `merge_state: merging` 的任务（新流程中断的，和 schema 6 留下的，见 1.5），都给 `decider` 一条事项，文字不分新旧：“验收没有完成：`rl task accept T-x` 完成它”。`rl doctor` 不再把这种状态排除在“每个未完成记录都有人等”的检查之外（`inbox.py:191`、`:893`）。正常验收里这个状态只持续几秒，事项随即消失。
 
 hypothesis、tree、phase 任务本来就不跑测试，验收不变。
 
 **合并后的补测（`merge-check` 待办）。** 主线移到的 M 没有通过记录时，验收人（`decider`）有一条待办，主题是原任务，内容写明 M：
 
-- 什么时候结束：原任务的测试命令在一个**包含 M 的提交**上有了通过结果（M 本身、tree 与 M 相同的提交，或之后主线上的提交）。修复任务合进主线后再测、或者回滚之后再测，都能结束它；一个失败的历史提交永远不会变成通过，所以不要求 M 本身通过。
-- local 模式：验收后 `gitops.follow` 会把原任务工作树快进到 M。没能快进时（工作树动过或有未提交的改动），待办写明：任务已验收，工作树不再有人用，`git -C <worktree> checkout --detach <mainline>` 之后 `rl task test T-x`。`rl task test` 记的是工作树实际所在的提交，记录是真的。
-- job 模式：`rl run register --task T-x --purpose design-test --commit <mainline 的提交> ...`，再 `rl task test T-x --record ... --attempt ...`，结果绑在 run 和原任务上。
-- 测试失败时，待办换成另一种类型 `merge-failed`（“主线上 <sha> 的测试失败：开修复任务，或者回滚这次合并”），这样它对接收者是新事项，不会因为已告知过而不再送到。插件不自动回滚。结束条件同上。
+- 看哪些提交：只看**主线上**包含 M 的提交，即 M 本身，以及现在主线的祖先中 M 之后的提交。修复分支上还没合进主线的提交不算，它通过了也说明不了主线已经修好。
+- 怎么判断（`merge_state(tx, project, task)`，标记、`merge-check` 和 `merge-failed` 共用）：M 本身按 1.2 的 `test_state`（M 上的失败优先于同 tree 提交上的通过）；M 之后的主线提交只认它们自己上的记录。所有这些结果里取最近的一次：通过就结束，失败就是 `merge-failed`，没有就是 `merge-check`。修复合进主线后再测、或者回滚之后再测，都能结束它；一个失败的历史提交永远不会变成通过，所以不要求 M 本身通过。
+- local 模式：验收后 `gitops.follow` 会把原任务工作树快进到 M。工作树干净但没在主线上时，待办写明：任务已验收，`git -C <worktree> checkout --detach <mainline>` 之后 `rl task test T-x`。工作树有未提交的改动时，待办列出这些文件，不建议 detach（会覆盖或带走改动），由验收人决定先处理这些改动，或者改用 job 模式。`rl task test` 记的是工作树实际所在的提交，并在结束时复查（1.2），记录是真的。
+- job 模式：`rl run register --task T-x --purpose design-test --commit <主线上的提交> ...`，再 `rl task test T-x --record ... --attempt ...`，结果绑在 run 和原任务上。
+- 测试失败时，待办换成另一种类型 `merge-failed`（“主线上 <sha> 的测试失败：开修复任务，或者回滚这次合并”），这样它对接收者是新事项，不会因为已告知过而不再送到。记下这次失败的 `rl task test` 若不是验收人执行的，结果里带 `wake: [decider]`，不靠观察者也能送到。插件不自动回滚。
 - `rl doctor` 的 `leftovers`（`inbox.py:913` 起）把这两种事项排除在“已结束任务上还有待办”的检查之外。
 
 **公共准备任务**（协调者建的 prep，交付时由 CLI 自动验收，`tasks.py:792`）：
 
 - 交付的提交上 done check 是通过，就自动验收，走上面同一套验收步骤：主线动过也照样合并，合并提交没测过就打 `untested`，`merge-check` 交给协调者。没有特殊分支。
 - 不是通过：留在 delivered。
-- 待办（`inbox.py:319` 起）：一个公共准备任务处在 delivered、且不在 `merge_state: merging`，就给协调者一条“接受或退回”的事项，不再看它有没有 `done-check` 标记。交付已记下、自动验收还没开始时进程被杀，协调者也会收到这条事项，所以 `reconcile_merges` 里重启公共任务验收的那段可以删掉。
+- 待办（`inbox.py:319` 起）：一个公共准备任务处在 delivered、且不在 `merge_state: merging`，就给 `decider`（协调者）一条“接受或退回”的事项，不再看它有没有 `done-check` 标记。交付已记下、自动验收还没开始时进程被杀，协调者也会收到这条事项；记下 M 之后、主线移动之前被杀，由第 6 步的事项接手。所以 `reconcile_merges` 里重启公共任务验收的那段可以删掉。
+- `_deliver_work` 交付公共准备任务时唤醒 `decider`，和待办的接收者一致（现在唤醒的是 `answerer`，旧的委派式公共准备任务上两者可能不同，`tasks.py:484`）。
 
 **子模块。** 不在 `make_worktree` 里自动初始化：它在 store 的写事务里被调用（`_claim_changes`，`tasks.py:209`；create、claim、release、dispatch 和验收后的交接都会走到），一次慢的网络克隆会占住写锁，别的命令 60 秒后就报 `LOCKED`（`store.py:27`），这会让组件卡住研究（原则 3）。改为：claim、dispatch、release 和交接的输出里，若该提交有 gitlink 而工作树里的子模块未初始化（本地的 `git submodule status`，在事务之外），加一句下一步 `git -C <worktree> submodule update --init --recursive`。研究者卡里也写一句。
 
@@ -86,7 +91,7 @@ hypothesis、tree、phase 任务本来就不跑测试，验收不变。
 
 - `gitops.temp_checkout`，以及交付时在它里面跑 done check 的那一段。
 - 合并测试，包括 local 和 job 两种模式：新写入的 task 状态 `merging`、`merge_proc`、`_local_merge_running`、`STALE_MERGE_MINUTES`、`finish_merge`、`_round_jobs`、`_failed`、`_failed_tests`、旧的 `_recover`（由 1.3 第 5 步代替）、`reconcile_merges` 里收尾测试 job 和重启公共任务验收的部分、新登记的 `--purpose merge-test`（`runs.py:36`、`:71` 起）、`inbox.py:513` 起的 merge-test 事项、启动包里 "merge-test jobs" 的字样（`pack.py:302`）。
-- 候选分支 `sr-accept/<tag>/T-x`：不再新建。`repair_candidates` 和 `compute._push_candidates`（`compute.py:445` 起）保留，在旧的 merging 记录处理完之后，它们只做清理：删掉本地和远端残留的候选分支（远端仍按项目前缀、带租约删除）。
+- 候选分支 `sr-accept/<tag>/T-x`：不再新建。`repair_candidates` 和 `compute._push_candidates`（`compute.py:445` 起）保留，`_wanted` 改为：还有没结束的旧 merge-test attempt 的任务，保留它那次 attempt 的候选提交（计算端可能还要按分支取它）；其余的候选分支删掉（远端仍按项目前缀、带租约删除）。旧 attempt 都结束后，它们只做清理。
 - `rl task accept` 的 `--force` 和 `--reason`，以及 `FORCED`。
 - `workflow.md:206-211` 里讲合并测试和 `--force` 的那一段，改写为交付前测试、合并后补测。
 
@@ -97,10 +102,12 @@ hypothesis、tree、phase 任务本来就不跑测试，验收不变。
 升级到 schema 7（8.2）。旧的值都保留在枚举里：task_state 的 `merging`、merge_state 的 `merging`、run purpose 的 `merge-test`、flag code 的 `force`。
 
 - **schema 6 下正在验收的任务**（`state: merging`，或 `delivered` 且 `merge_state: merging`）：
-  - 待办：这样的任务给 `decider` 一条事项“这是旧式验收，`rl task accept T-x` 按新流程完成”；`rl doctor` 不再把 `merging` 状态排除在“每个未完成记录都有人等”的检查之外（`inbox.py:191`、`:893`）。
-  - `rl task accept` 先看旧候选：`merge_commit` 已在主线上，就按它记 accepted，保留这个 SHA，不看旧测试 job 的结果。否则把它当作 delivered，从记下的交付按新流程重新合并；外层检查和写锁内的检查（`tasks.py:945`）都接受 `merging`，仍受 revision 检查。
-  - 旧的 merge-test job 之后结束时，`rl run ended` / `rl run record` 照常记下它的结束、照常发运行结束的通知，只是不再移动主线（`runs.py` 里对 `finish_merge` 的回调去掉）。同一个旧登记请求重发时，仍按请求 id 幂等。
-- **旧的已验收任务**：local 合并测试的结果从来没写进 `Task.tests`，contained 的旧交付也可能没测过。check lines 对这些写 `merge test result not recorded (older acceptance)`，不推断。
+  - 待办：和新流程中断的验收用同一条规则、同一段文字（1.3 第 6 步），按记录的形状认，不分新旧。
+  - `rl task accept` 按 1.3 第 5 步：先看记下的 `merge_commit` 是否已在主线上，在就按它记 accepted，保留这个 SHA，不看旧测试 job 的结果。否则从记下的交付按新流程重新合并；外层检查和写锁内的检查（`tasks.py:945`）都接受 `merging`，仍受 revision 检查。
+  - **还在运行的旧进程**：一个 schema 6 的 local 验收可能正跑着最长 30 分钟的测试，跑完会用同一个 Store 调 `_conflict` 或 `_advance`。`Store.write` 只在加锁前看缓存的版本（`store.py:396` 起），所以它会写进已升级的项目。迁移把每个 `merge_state: merging` 任务的 `revision` 加一（记事件说明原因），旧进程的 `_same()` 检查（`tasks.py:1001`）随之失败，它什么都不写、主线不动。delivery、`merge_commit` 和待办都保留，供新流程恢复。新的 `Store.write` 在拿到写锁之后再查一次 schema 版本，以后的升级不再依赖这种围栏。
+  - 旧的 merge-test job 之后结束时，`rl run ended` / `rl run record` 照常记下它的结束，只是不再移动主线（`runs.py` 里对 `finish_merge` 的回调去掉）。`inbox.py:533` 起现在跳过已结束的 merge-test attempt，改为和其他测试用途一样给提交者一条运行结束的事项。
+  - `rl run register --purpose`：命令行的选项检查（`cli.py:1034`）在查重复请求（`runs.py:49`）之前。仍接受 `merge-test` 这个写法，使旧的同一请求重发时照样按请求 id 返回原结果；新的 `merge-test` 登记以 INVALID 拒绝，说明改用 `design-test`。
+- **旧的已验收任务**：local 合并测试的结果从来没写进 `Task.tests`，contained 的旧交付也可能没测过。check lines 对这些写 `merge test result not recorded (older acceptance)`，不推断。旧的 `task.accepted` 摘要分不出手动验收和交付时自动验收（都写 `merged at <sha>`），显示为中性的 `accepted (merged at <sha>), recorded by <actor>`。
 - 旧的 `force` 标记照样显示。
 
 ### 1.6 记下但这次不修
@@ -133,6 +140,8 @@ scientist-H1 的 Claude Code 会话记录（`~/.claude/projects/-home-yu-workspa
 - unconfirmed 时不写 told，写 notice 事件，摘要带完整的事项 key：`<key> to <name>: typed, not taken up`。命令照样成功，最多多等 5 秒，输出写“typed but not taken up; the observer or the next command types it again”。
 - 没写 told，这些事项仍在 `sessions.untold` 里：下一个交出工作的命令或观察者的下一拍会再键入，Stop hook 和 UserPromptSubmit hook（`hooks.py:121`、`:145`）也照样会在 agent 结束回合或用户说话时把它交出去。
 - 次数上限只管键入这一个渠道：键入前按完整 key 数 `not taken up` 事件，同一会话同一事项满 3 次就不再键入，`rl status` 在 sessions 部分列出“<name> did not take up notices: look at its pane”。told 不动，hook 不受影响。用完整 key 计数，同一任务的新一次交付（key 里的 revision 不同）不会被旧的次数拖累。
+- 观察者在 `watch.look` 挑“新事项”之前就把这些停止键入的事项滤掉，否则它们一直算新事项，会挡住同一会话其他事项的截止提醒（`watch.py:173` 起）。
+- 调 `submit` 时显式传 `timeout_ms=8000`（它的默认值是 20 秒，`herdr.py:16`）。herdr 本身在 5 秒内看不到 working 就返回 stalled。
 - `agents.deadlines` 的提醒保持不变。
 
 ### 2.3 要在实现时验证
@@ -148,50 +157,87 @@ scientist-H1 的 Claude Code 会话记录（`~/.claude/projects/-home-yu-workspa
 
 `verify.task_lines`（`verify.py:29`）的头一行是 `f"{tid} {task['state']} by {task['holder']}"`。改成：
 
-- 状态是 accepted 时，取该任务最后一个 `task.accepted` 事件，按它的摘要区分：
+- 状态是 accepted 时，取该任务最后一个 `task.accepted` 事件，按它的摘要（1.3 第 4 步写明了方式）区分：
   - 手动验收：`T-0004 accepted by scientist-H1 (13:03, merged 95f9f27cd6fe) · held by researcher-T-0004`（T-0004 在 13:00:21 开始验收，13:03:27 记下 accepted）。
   - 公共准备任务交付时自动验收：`accepted automatically on delivery (13:03, merged …)`，不写成交付它的研究者验收的。
-  - 中断后补完：`accepted (finished after an interruption by <actor>, …)`。
-  - 旧记录没有这个事件时只写 `accepted`。
+  - 中断后补完：`accepted (finished after an interruption by <actor>, …)`。旧的 `merged after its test job …` 摘要照原样显示。
+  - 旧的 `merged at <sha>` 分不出方式，显示中性的 `accepted (merged at <sha>), recorded by <actor>`（1.5）。
+  - 没有这个事件时只写 `accepted`。
 - 其他状态：`T-0023 active · held by researcher-T-0023`。
 
 check lines 里再加一行 `mainline`，用 `test_state` 写主线移到的提交测过没有：`same tree as <sha>, which passed`、`merge not tested (flag untested)`、`tested pass at <time> by <who>`，或 1.5 的 `merge test result not recorded (older acceptance)`。
 
-只改显示。后续工作发给谁，仍由 `answerer` / `decider` 决定，与事件里记的执行者无关。`hypothesis_lines` 里的 `H by holder` 指的是假设任务的科学家，意思没错，不改。
+只改显示。后续工作发给谁，仍由 `answerer` / `decider` 决定，与事件里记的执行者无关。
 
-## 4. 004 一个项目里跑着两份插件代码
+依赖 git 的各行（分支、提交数、受保护范围、主线）各自降级：取不到 git 对象时那一行写 `unknown from these records`，其余行照常输出。现在 `verify.task_lines:31` 在第一处 git 调用就失败，`rl show` 会把整段换成“not available”，`rl task check` 和展开的 inbox（`cli.py:531`、`pack.py:451`）直接报错。`hypothesis_lines` 里的 `H by holder` 指的是假设任务的科学家，意思没错，不改。
+
+## 4. 004 一个项目里跑着几份插件代码
 
 ### 4.1 核实
 
-同一个项目里，rl 有三个入口，各自决定跑哪份代码：
+同一个项目里，rl 有这些入口，各自决定跑哪份代码：
 
-- **hook**：Claude Code 按 `${CLAUDE_PLUGIN_ROOT}/bin/rl` 调用。llm-opt 各会话的 SessionStart 输出都写着 `CLI: /home/yu/workspace/smooth-research/dist/.../bin/rl`，所以 hook 跑的是 dist（marketplace 是 directory 源，指向 `dist/claude`）。
-- **会话里的命令**：用 tab 环境里的 `SMOOTH_RESEARCH_RL`，由打开会话的那个 rl 写入（`launch.new_tab`，`launch.py:179`；`sessions.py:253`）。
+- **Claude Code 的 hook**：按 `${CLAUDE_PLUGIN_ROOT}/bin/rl` 调用。llm-opt 里 Claude 会话的 SessionStart 输出写着 `CLI: /home/yu/workspace/smooth-research/dist/claude/.../bin/rl`（marketplace 是 directory 源，指向 `dist/claude`），build 源码前缀 `eddb706f8862c61d`。
+- **Codex 的 hook**：llm-opt 里 Codex 会话（评审者）的 SessionStart 输出写着 `~/.codex/plugins/cache/smooth-research/smooth-research/0.5.0/bin/rl`，源码前缀 `f5790f98d98629be`，`upgrade.same_source` 判为不同源码。SessionStart 告诉 agent 用这个 rl，所以评审者执行的命令也跑这份旧代码。
+- **会话里的命令**：用 tab 环境里的 `SMOOTH_RESEARCH_RL`，由打开会话的那个 rl 写入（`launch.new_tab`，`launch.py:179`；`sessions.py:253`），但 SessionStart 的提示可能让 agent 改用 hook 那份。
 - **终端里敲的 `rl`**：`~/.local/bin/rl`（`rl setup --link` 写的）读 `installed_plugins.json` 的 `installPath`，即 `~/.claude/plugins/cache/smooth-research/smooth-research/0.5.0`。这份是 11-29 07:09 安装时复制的，之后 dist 重建了多次，它没有跟着变：现在和 dist 相比，`cards.py`、`cli.py`、`flags.py`、`inbox.py`、`pack.py` 等都不同。
 
-`bin/rl` 总把 `SMOOTH_RESEARCH_RL` 设成自己（`plugin/bin/rl:26`）。所以从终端 `rl resume` 启动的观察者、打开的会话，全都跟着跑缓存那份；从 dist 启动的则跑 dist。004 里那个观察者（pid 1979465）就是这样跑了缓存的 0.5.0，而会话跑 dist，两边按不同的 `reviews_per_round` 工作。观察者又是常驻进程，代码只在启动时导入，`rl watch start` 在心跳新鲜时直接返回，心跳里也没有 build，`rl status` 看不出它跑的是哪份。
+每个 `bin/rl` 都把 `SMOOTH_RESEARCH_RL` 设成自己（`plugin/bin/rl:26`）。所以谁启动观察者、谁打开会话，后面就跟着跑谁的代码。004 里那个观察者（pid 1979465）就是这样跑了缓存的 0.5.0，而 Claude 会话跑 dist，两边按不同的 `reviews_per_round` 工作。观察者又是常驻进程，代码只在启动时导入，`rl watch start` 在心跳新鲜时直接返回，心跳里也没有 build，`rl status` 看不出它跑的是哪份。
 
-此外，心跳里的 pid 是最后一个写入者的：启动器建好窗格后写一次，`rl watch once` 也会写，然后退出（`watch.py:219`、`:282`）。所以按心跳里的 pid 去找观察者，可能找到一个已经退出的一次性进程。
+此外，心跳里的 pid 是最后一个写入者的：启动器建好窗格后写一次，`rl watch once` 也会写，然后退出（`watch.py:219`、`:282`）。现在 llm-opt 那个观察者（pid 2886434）的心跳只有 `tab, at, pid, generation, page_seq, page_at`。
 
-### 4.2 修法：项目记下自己用哪份 rl，其余入口都跟着它
+### 4.2 修法：项目记下自己用哪份 rl，所有入口在启动时转到它
 
-- **由 hook 记下。** hook 跑的是宿主（Claude Code 或 Codex）实际加载的那份插件，宿主更新插件时它跟着变，所以以它为准。hook 每次运行时，若 `research/state/rl.json` 里记的 rl 和自己不是同一份源码（用现有的 `upgrade.same_source` 比较 build id，它把同一源码的 Claude 和 Codex 构建视为相同），就把自己的路径写进去（`{rl, set_at, by}`，原子写）。只在不同时写，平时不产生写入。这是状态文件，和 `observer.json` 一样，不是研究记录，不涉及 schema；`research/state/` 在项目的 `.gitignore` 里。
-- **其余入口都用它。**
-  - `launch.rl_command()` 先读这个文件：记下的 rl 存在且可执行，就返回它，否则照旧返回自己。这一处改动覆盖了会话 tab 的环境、观察者的启动命令、状态栏、启动包和角色卡里的命令。
-  - CLI 入口（`hook` 子命令除外）发现自己和记下的 rl 不是同一份源码时，在读 stdin 之前 `os.execv` 到记下的 rl，参数不变。用环境变量 `SMOOTH_RESEARCH_DELEGATED=1` 防止来回执行。这样从终端敲 `rl resume`，跑的也是项目那份代码；旧的缓存副本碰到新 schema 的项目，也不会因为“新版本写的项目，只读不写”而卡住。
-  - 记下的 rl 不在了（目录被删、版本被清理），就跑自己，`rl status` 提示一句。
-- **观察者自己跟上。** 每拍结束时，比较“记下的 rl 及其插件目录里当前的 `.build-id`”和自己启动时的 rl、build。连续两拍不同，就打印一行，再 `os.execvp(记下的 rl, [rl, "watch", "run"])` 原地重新执行。连读两拍是为了避开构建写到一半的情况。重新执行仍在同一个 herdr 窗格里，进程号不变。dist 重建（同一路径，build-id 变了）和换了一份代码（路径变了）都走这一条。源码 checkout 的 build 是 `dev`，不按 build-id 比较。
-- **心跳只由常驻的观察者写自己的身份。** `rl watch run` 每拍写 `{pid, proc_start, build, rl, pane}`；启动器只写 `tab`、`pane` 和 `launched_at`，`rl watch once` 只写页面相关的字段，都不写 pid。`rl status` 的 observer 一行写 `running (build <id>, <rl>)`，再写一行 `project rl: <path> (build <id>)`，两者不一致时加一句说明。
-- **`rl resume` 替换跟不上的观察者。** 心跳没有 build（本修复之前的观察者），或 build 和项目记下的 rl 不一致、且超过两拍还没跟上时：用心跳里的 pid 和 `proc_start`，加上现有的 `_an_rl_watcher`、`_of_project` 确认它是本项目还活着的 `rl watch run`，发 SIGTERM，等它退出（最多 10 秒），再用记下的 rl 启动新的观察者（心跳里有窗格就在原窗格里），不再看旧心跳是否新鲜。确认不了就只提示，不杀进程。初稿担心两份 rl 互相替换、来回抢；现在所有入口都认同一个记录，这个顾虑没有了（第 10 节第 4 条随之修订）。
-- 不加 `rl watch restart`：观察者会自己跟上，旧观察者由 `rl resume` 替换一次就够了（原则 5）。
+**记录。** `research/state/rl` 是一行文本：项目选定的 `bin/rl` 的路径。纯文本是为了让 shell 包装脚本不靠 Python 就能读。它在 `research/state/` 下，被项目的 `.gitignore` 忽略，是状态文件，不是研究记录，不涉及 schema。
 
-### 4.3 局限
+**谁写。** 只在明确的动作里写，平常的 hook 和命令只读：
 
-同一项目里同时有 Claude 和 Codex 会话，而两边的插件不是同一份源码时，两边的 hook 会轮流改写这个文件。`rl status` 在发现记录最近被另一份源码改过时提示“Claude 和 Codex 的插件不是同一版本，请都更新”。这种情况还没有观察到，不再多做。
+- `rl start`：写成启动项目的那个 rl。
+- `rl upgrade --use-this`（给现有的 `rl upgrade` 加一个选项）：写成执行这条命令的 rl。用户更新了插件、或者要在 dist 和安装版之间切换时用。
+- 记录缺失或指向的东西不可用时，项目里第一个运行的 rl 把自己写进去。只有这时才自动写；之后两个宿主的 hook 都不会改它，Claude 和 Codex 的版本不同也不会来回改写。
+- 指向的路径必须是插件布局（`<root>/bin/rl` 可执行，且有 `<root>/src/smooth_research/cli.py`），否则视为不可用，`rl status` 说明原因。
 
-### 4.4 原则 5
+**谁读：`bin/rl` 在做任何事之前转交。** 在 `plugin/bin/rl` 的最前面，在检查或构建 Python 环境、解析版本相关的参数之前：
 
-防的损失：观察者和会话按两套规则工作（reviews_per_round），用户只能手动 kill 再重启；旧副本碰到新 schema 的项目会写不进去。一个状态文件加一次 exec 就能让所有入口跑同一份代码，比靠用户记住用哪个 rl、何时重启更短。
+1. 找项目：argv 里的 `--project X` 或 `--project=X`，否则 `SMOOTH_RESEARCH_PROJECT`，否则从当前目录向上找 `smooth-research.yaml`；找不到而当前目录在 git 的 linked worktree 里，就用主 checkout（`git rev-parse --git-common-dir` 的上一级），与 `find_project` 的规则一致（配置文件不提交，worktree 里没有它）。找不到项目就不转交。
+2. 读 `research/state/rl`。选定的 rl 可用、与自己的真实路径不同、并且不是同一份源码（比较两边的 `.build-id`，用 `same_source` 的规则；两边都是 `dev` 时只比路径）时，`exec` 到它，参数原样。exec 保留 stdin、stdout 和退出码，hook 的事件 JSON、状态栏的输入、`run ended` 的管道输入都没被读过。
+3. 防止来回：转交前设 `SMOOTH_RESEARCH_FORWARDED_FROM=<自己的路径>`。到达的一方先读出它再立即 unset，所以子进程（比如 `sessions.exec_coordinator` 把 `os.environ` 传给宿主进程，`sessions.py:245`）不会继承。带着这个变量到达时不再转交第二次。
+4. 选定的 rl 不可用时跑自己，输出照旧（`--json` 的输出不加杂文字），`rl status` 提示。
+
+hook 也走这一步，所以 Claude 和 Codex 的 hook 都按选定那份代码的规则算待办、写 told。`hook --host codex` 的处理在同一份 `src` 里（`hooks.py` 不分宿主，宿主差别只在 `hosts/*` 的清单），转到 Claude 构建的 rl 也能处理。hook 的项目按进程的环境和当前目录找；插件打开的会话的 tab 环境里有 `SMOOTH_RESEARCH_PROJECT`。事件里的 `cwd` 和进程当前目录不同时，可能找不到项目，这时 hook 跑自己那份，仍然可用。
+
+**Python 这边。** `launch.rl_command(project)` 返回项目选定的 rl（已经有 project 的调用方传进来：会话 tab 的环境、观察者的启动命令、状态栏、启动包和角色卡里的命令）。hook 输出的 `CLI: …` 也写选定的 rl。转交过来的进程知道自己是从哪份转来的；当这个来源和选定的 rl 不是同一份源码时，SessionStart 的输出加一句：“这个宿主的插件是 <来源>（build X），项目用的是 <选定>（build Y）；要改用这个宿主的版本，运行 `<来源> upgrade --use-this`”。是否切换由用户决定。
+
+**观察者。**
+
+- 心跳的身份只由常驻的 `rl watch run` 写：每拍写 `{pid, proc_start, build, rl, argv, pane, at}`，`proc_start` 取自 `/proc`。启动器只写另一个文件 `observer-launch.json`（`tab`、`pane`、`launched_at`）；`rl watch once` 把页面的新鲜度写进 `page.json`。三个文件各有一个写入者，不会互相覆盖字段。`alive()` 只看常驻观察者的心跳；`start()` 在最近两分钟内已经启动过、还没等到心跳时不再启动第二个。
+- 跟上选定的 rl：每拍结束时比较“选定的 rl 及其当前 `.build-id`”和自己启动时的 rl、build。连续两拍不同，就打印一行，`os.execv(选定的 rl, [选定的 rl] + 原来的参数)`，参数里的 `--project` 保留。exec 失败就继续跑旧代码并打印原因。dist 重建（同一路径，build-id 变了）和换了一份代码（路径变了）都走这一条。
+
+**`rl resume` 替换跟不上的观察者。** 只在不一致超过两拍时动手，而且要能确认对象：
+
+- 新式心跳：pid 和 `proc_start` 与 `/proc` 一致，命令行是本项目的 `rl watch run`（现有的 `_an_rl_watcher`、`_of_project`），并且命令行里的 rl 路径仍是旧的。exec 之后命令行会变，所以已经自己跟上的观察者不会被误杀。
+- 旧式心跳（没有 build，比如 llm-opt 现在那个）：按心跳里的 pid 检查；pid 不对（例如被 `watch once` 覆盖过）时，在 `/proc` 里找本项目的 `rl watch run`。恰好找到一个就是它；找到零个就当作没有观察者；多于一个就不动手，`rl resume` 输出要手动结束的 pid。
+- 确认后发 SIGTERM，最多等 10 秒确认它退出，再用选定的 rl 启动新的观察者（原窗格还在就用原窗格），记下启动。下一次 `rl resume` 或 `rl status` 若还没有新观察者的心跳，就报告出来。替换失败不影响 `rl resume` 的其他工作，也不影响各命令自己的交接通知。
+
+不加 `rl watch restart`：观察者会自己跟上，旧观察者由 `rl resume` 替换一次就够了（原则 5）。
+
+### 4.3 上线时第一个入口还是旧代码
+
+旧的副本里没有转交这一步，所以上线时要把每个入口换一次：
+
+- `~/.local/bin/rl`：用新版本运行一次 `rl setup --link`。新的链接脚本先按上面的规则找项目和选定的 rl，找不到再用已安装的插件。
+- Claude 和 Codex 的已安装插件：升版本号后各自更新插件（Claude 的 marketplace 是 dist 目录，版本号不变时缓存不会刷新），让它们的 hook 换成能转交的包装脚本。
+- 已经打开的会话可能记着旧的绝对路径：在 llm-opt 升级之后关掉重开（`rl resume` 会重开有工作的会话）。旧代码遇到 schema 7 的项目只读不写，不会写错，只会报错。
+- 第一次运行新版本时，若 `research/state/rl` 不存在，就由它写入自己（4.2）。llm-opt 应在 dist 下执行一次 `rl upgrade --use-this`，明确选定 dist。
+
+### 4.4 局限
+
+- Claude 和 Codex 的插件不是同一份源码时，两边都跑选定的那份；没被选定的那份只有包装脚本在起作用。这正是想要的结果。
+- 不在插件打开的会话里、又在项目目录之外调用 hook，可能找不到项目，那次 hook 跑自己那份。
+
+### 4.5 原则 5
+
+防的损失：观察者、Codex 评审者和 Claude 会话按不同版本的规则工作（reviews_per_round），用户只能手动 kill 再重启；旧副本碰到新 schema 的项目会写不进去。一个状态文件、包装脚本开头的一次 exec、`rl upgrade` 的一个选项，就能让所有入口跑同一份代码。哪份代码是对的，插件判断不了（同一版本号下内容可能不同），所以切换交给用户的明确动作，不自动选。
 
 ## 5. 005/006 已满足的标记不再列为未完成
 
@@ -208,8 +254,8 @@ check lines 里再加一行 `mainline`，用 `test_state` 写主线移到的提�
 | code | 判为已满足的条件 | llm-opt 上的结果 |
 |---|---|---|
 | `done-check` | `test_state(任务现在的 delivered commit)` 是通过 | T-0002：5aaff796 上最近一次是 10:27 的通过 → 满足；T-0006：b40ea4a1 上最近一次是 14:27 的通过 → 满足 |
-| `untested`（派发时打的） | `test_state(标记里的提交)` 是通过。提交取 `about.commit`，旧标记从正文 `at <12 位 hex>` 解析 | T-0023：014bb3e5 上 23:05 通过 → 满足 |
-| `untested`（验收时打的，`about.kind: merge`） | 与 `merge-check` 的结束条件相同：在包含 M 的提交上有了通过结果 | 新标记，llm-opt 上还没有 |
+| `untested`（派发或交付时打的） | `test_state(标记里的提交)` 是通过。提交取 `about.commit`，旧标记从正文 `at <12 位 hex>` 解析 | T-0023：014bb3e5 上 23:05 通过 → 满足 |
+| `untested`（验收时打的，`about.kind: merge`） | `merge_state` 是通过（1.3：只看主线上包含 M 的提交，M 上的失败优先） | 新标记，llm-opt 上还没有 |
 | `open-findings` | 标记点名的 finding 现在全部处于 `FINDING_CLOSED`。名单取 `about.findings`，旧标记从正文用 `RV-\d+#F\d+` 解析 | T-0023、RUN-0101：F14/F15 仍是 open → 不满足 |
 
 其他 code 一律不判为满足。`unreviewed` 也可以按“之后有覆盖该提交的评审通过”来判，但这次没有观察到这种噪声，不加（原则 5）。
@@ -254,6 +300,7 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
 - `rl compute steps` 的子模块打包方案（1.6，只加提示）。
 - `rl watch restart`（4.2）。
 - 不经评审结论关闭已结束轮的 finding（6.3）。
+- llm-opt 的 007（派发前检查实验的测试臂）和 009（验收后删除任务工作树）：新问题，不在本文范围。009 要和 1.3 的合并后补测一起考虑（补测要用原任务工作树）。
 
 ## 8. 测试与升级
 
@@ -263,20 +310,32 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
   - 交付前已合主线并测过：验收直接合并，不打 `untested`，check lines 写 `same tree as <sha>, which passed`。
   - contained 交付：主线不动，不打标记。
   - 交付后主线动过：验收照样合并，打 `untested`（`about.commit` 是 M），出现 `merge-check` 待办；在任务工作树里 `rl task test` 通过后，标记判为已满足，待办消失。
-  - `follow` 没能快进、主线随后又前进：按待办的说明 detach 到主线再测，通过结果在包含 M 的提交上，待办结束；在不包含 M 的提交上测，不结束。
-  - 已告知过的 `merge-check` 随后测试失败：变成 `merge-failed`，作为新事项送到；修复合进主线并测过后结束。每种状态下 `rl doctor` 都不报问题。
+  - `follow` 没能快进、主线随后又前进：工作树干净时按待办的说明 detach 到主线再测，待办结束；工作树有改动时待办列出文件、不建议 detach。
+  - 修复分支（从 M 派生、还没合进主线）上测试通过：待办不结束；合进主线、在主线上测过之后才结束。
+  - 交付的提交通过、M 本身失败（同 tree）：`merge-failed`，不被交付上的通过盖过。
+  - 已告知过的 `merge-check` 随后测试失败：变成 `merge-failed`；由别人记下的失败带 `wake` 送到验收人，观察者关闭时也能送到。每种状态下 `rl doctor` 都不报问题。
   - 结果选择：同 tree 的两个提交先通过后失败、设计修订变了但命令不变、job 的结果晚到。
+  - `rl task test` 期间改动工作树（或 HEAD 变了）：不记录结果，输出说明；开始时就有改动照旧拒绝。
   - 验收不再调用任何测试命令（打桩确认），`--force` 参数已不存在。合并冲突时行为与现在相同。
-  - 公共准备任务：有通过记录就自动验收（主线动过也合并并打 `untested`）；交付已记下、自动验收前进程被杀，协调者收到“接受或退回”的事项。
+  - 公共准备任务：有通过记录就自动验收（主线动过也合并并打 `untested`）；交付已记下、自动验收前进程被杀，协调者收到“接受或退回”的事项；记下 M 之后、主线移动前后被杀，`decider` 收到“验收没有完成”的事项；交付唤醒的人和事项的接收者相同（包括旧的委派式公共准备任务）。都在观察者关闭时检查接收者。
   - execute 交付时没有测试记录，打 `untested`；prep 交付时没有 done check 通过记录，打 `done-check`。
   - 中断恢复：主线移动之后、记录之前被杀，再次 `accept` 按 M 记 accepted，主线之后前进了也保留 M。
-  - 旧记录：用 schema 6 样例造 `state: merging`（带一个未结束的 merge-test job，并有一个依赖它的任务）和 `delivered + merge_state: merging`（M 已在主线上）两种任务，观察者关闭。升级后 decider 收到事项；`rl task accept` 分别按新流程合并、按旧 M 记 accepted；之后旧 job 结束，记下结束、发通知、主线不动；依赖任务照常被交接。
+  - 旧记录：用 schema 6 样例造 `state: merging`（带一个未结束的 merge-test job，并有一个依赖它的任务）和 `delivered + merge_state: merging`（M 已在主线上）两种任务，观察者关闭。升级后 decider 收到事项；`rl task accept` 分别按新流程合并、按旧 M 记 accepted；之后旧 job 结束，记下结束、提交者收到运行结束的事项、主线不动；依赖任务照常被交接；新流程验收之后在计算端按旧候选分支取提交仍然可行（分支在旧 attempt 结束前保留）。
+  - 正在运行的旧进程：让一个 schema 6 的 local 验收停在记下候选之后，迁移，再放它走成功和失败两条路：主线不动、任务状态不被改写、依赖任务的交接照常。
+  - `rl run register --purpose merge-test`：旧请求 id 重发返回原结果，新登记被拒绝；用真实命令行检查。
   - 子模块提示：带本地子模块（`file://`，测试里用 `-c protocol.file.allow=always`）的仓库，claim 后的输出有初始化提示，命令不访问网络。
   - `run_check` 的合流顺序：先往 stderr 写、再往 stdout 写，末尾是 stdout 的最后一行。
-  - 只恢复记录、没有 git 对象的快照：check lines、标记、待办都能读，显示 `unknown from these records`。
-- 002：用 tests 里现有的 `FakeHerdr`（`tests/test_watch.py`）让 `submit` 返回 unconfirmed：不写 told，写带完整 key 的事件；观察者重发；第三次之后不再键入，`rl status` 报告；此时 Stop hook 仍把事项交给 agent；同一任务新的一次交付会被键入。
-- 003：手动、交付时自动、中断后补完三种验收的显示；验收人与持有人不同时两者都显示；`mainline` 行的各种情况。
-- 004：hook 只在源码不同时写 `rl.json`；`rl_command()` 返回记下的 rl；CLI 入口转交一次且不来回（打桩 exec）；记下的 rl 不在时跑自己并提示；观察者连续两拍检测到变化后 exec（打桩）；`start → once → resume` 在同一新鲜期内，resume 找到的是常驻观察者而不是 once 的进程，替换后有新观察者的心跳；没有 pane 的旧心跳。
+  - 只恢复记录、没有 git 对象的快照：`rl show`、`rl task check` 和展开的 inbox 都能输出，依赖 git 的行各自写 `unknown from these records`，其余事实照常。
+- 002：用 tests 里现有的 `FakeHerdr`（`tests/test_watch.py`）让 `submit` 返回 unconfirmed：不写 told，写带完整 key 的事件；观察者重发；第三次之后不再键入，`rl status` 报告；此时 Stop hook 仍把事项交给 agent；同一任务新的一次交付会被键入；被停止键入的事项不挡住同一会话其他事项的截止提醒。
+- 003：手动、交付时自动、中断后补完三种验收的显示，以及旧的 `merged at` 摘要的中性显示；验收人与持有人不同时两者都显示；`mainline` 行的各种情况。
+- 004（用真实的包装脚本，不只打桩 exec）：
+  - 两份构建不同的 `bin/rl` 轮流作为 Claude 和 Codex 的 hook 入口：记录不变，两边都跑选定的那份；同一源码、不同宿主打包的两份不转交。
+  - 旧的 PATH 链接和新的链接：新链接在项目里转到选定的 rl。
+  - `--project` 在子命令前和子命令后两种位置；管道输入的 `run ended` 和状态栏；hook 的事件 JSON 原样送到、只读一次；退出码和 stdout 原样。
+  - 转交过的进程再启动一个子 rl（选定的 rl 在此期间变了）：子进程能正常转交，说明防循环的变量没有被继承。
+  - 选定的 rl 不可用、不是插件布局、两边都是 `dev`：跑自己，`--json` 输出不受影响。
+  - 只有 `rl start`、`rl upgrade --use-this` 和“记录缺失时的第一个 rl”会写记录。
+  - 观察者：两种启动方式（herdr 窗格、在项目外带 `--project` 前台运行）都能在选定的 rl 变了之后 exec 并保留 `--project`；exec 失败时继续跑；`start → once → resume` 在同一新鲜期内，resume 找到的是常驻观察者；旧式心跳（llm-opt 现在的形状）、pid 被 once 覆盖、窗格已被回收；已经自己 exec 过的观察者不会被 resume 杀掉；替换失败时各命令的交接通知照常。
 - 005：用 llm-opt 三个任务的形状造记录，覆盖表 5.2 的每一行，包括只能从正文解析的旧标记；`rl show RUN-0101` 的注明。
 - 006：RV-a 结束时留下 open finding，RV-b 用 `{"ref": "RV-a#Fn"}` 关闭后，两张 ticket 都有记录，`review_flags` 不再打 `open-findings`，旧标记判为满足；引用别的任务、未结束的轮或从结论评审里关闭，都被拒绝。
 
@@ -284,7 +343,8 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
 
 记录格式变了：标记多了 `about`，finding 多了 `closed_in`，`merge_state: merging` 在新流程里的含义（主线正在移动，不再有测试 job）也和旧流程不同，旧 CLI 看到新写的这种记录会按旧规则判断。按 AGENTS.md 第 4 条：
 
-- `SCHEMA_VERSION` 升到 7，走现有的备份和迁移路径（`upgrade.py:118` 起）。迁移本身不改任何记录，只记 `project.upgrade` 事件：可选键缺省即可，旧的验收中记录在第一次使用时按 1.5 处理。
+- `SCHEMA_VERSION` 升到 7，走现有的备份和迁移路径（`upgrade.py:118` 起）。迁移只做一件事：把每个 `merge_state: merging` 任务的 `revision` 加一，挡住还在运行的旧验收进程（1.5），并记事件说明。可选键缺省即可，旧的验收中记录在第一次使用时按 1.5 处理。
+- 新的 `Store.write` 在拿到写锁之后再查一次 schema 版本（`store.py:396` 起现在只在加锁前看缓存）。
 - 现有的 schema 6 冻结样例保持不变，新增一份 schema 7 样例（`tests/test_upgrade.py:55` 要求）。
 - 验证：旧 CLI 能读升级后的项目、但不写（`store.py:396` 起的检查）；旧的 merge-test attempt 能记下实际结束；旧登记请求重发仍然幂等。
 
@@ -293,12 +353,12 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
 - AGENTS.md 原则 2 最后一条改为“例外由用户逐条决定，并写进设计文档的决定记录。目前没有。”，与第 1 节的代码同一个提交。
 - 角色卡（研究者：交付前合主线、测试、初始化子模块；科学家和协调者：合并后补测）、`workflow.md`、`SKILL.md` 里讲验收的部分一起改。
 - 改完重新构建 dist，插件版本升一个次版本号（schema 变了）。
-- llm-opt：第一次运行新版本的 hook 会写下 `rl.json`，之后 `rl resume` 会替换现在那个旧观察者，不用手动操作。
+- 按 4.3 把每个入口换一次：`rl setup --link`；Claude 和 Codex 各自更新插件；llm-opt 在 dist 下执行 `rl upgrade --use-this`；关掉重开已打开的会话。之后 `rl resume` 会替换现在那个旧观察者。
 
 ## 9. 待用户决定（llm-opt 本地的事，插件不动）
 
-1. **llm-opt 的子模块 URL。** 共享配置里的 `submodule.vendor/muon-moe-routing.url` 指向 `.git/worktrees/T-0023/modules/...`。要不要恢复成 `.gitmodules` 里的 GitHub 地址？如果本机访问 GitHub 不稳定，也可以改成一个不随任务删除的本地镜像。研究者按 1.3 的提示初始化子模块时会用这个 URL，所以最好在上线前定下来。
-2. **llm-opt 的三个残留 checkout（约 15 GB）。** 新流程不再建临时 checkout，也就没有自动清理。要清理就手动执行一次 `git worktree remove --force` + `rm -rf` + `git worktree prune`。要现在做吗？
+1. ~~llm-opt 的子模块 URL~~：11-30 再查时，共享配置里指向 T-0023 工作树的那条 URL 已被去掉，初始化时会用 `.gitmodules` 里的地址。不再需要决定。
+2. **llm-opt 的三个残留 checkout（约 15 GB）。** llm-opt 的 010 记下了它们，绕过办法写的是确认没有进行中的验收后删除，但 11-30 再查时它们还在。新流程不再建临时 checkout，也就没有自动清理。要清理就手动执行一次 `git worktree remove --force` + `rm -rf` + `git worktree prune`。要现在做吗？
 
 ## 10. 决定记录
 
@@ -326,3 +386,16 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
 | Medium：004 心跳 pid 是最后写入者的，替换可能找错进程，旧心跳新鲜会让 start 不启动新的 | 修。心跳身份只由常驻观察者写，替换时等旧进程退出、不看旧心跳（4.2）。`rl watch restart` 随第 4 节重写已不再需要 |
 | Medium：006 的诊断错了，RV-0027 看到并核对过 F14/F15 | 修。诊断改为缺少跨轮关闭；关闭在同一事务里写两张 ticket，必须明确写出；写明 `--close` 的 JSON 写法（6） |
 | 其他：T-0002 的 done check 是 scientist-H1 改的；`compute._push_candidates` 的去留；`rl show RUN-0101` 的显示；只恢复记录的快照 | 修（0、1.4、5.3、1.2/8.1） |
+
+第二轮：`reports/DOING/code_review/gpt-6.2-astra_e4de491_recheck_261130-0302.md`，结论 request changes。第一轮的处理大多确认有效。
+
+| 发现 | 处理 |
+|---|---|
+| High：Claude 和 Codex 的 hook 在 llm-opt 里已经是不同源码，由 hook 写记录会来回改写；`hook` 子命令不转交，旧宿主仍按旧规则算待办 | 修。记录只由 `rl start`、`rl upgrade --use-this` 和“记录缺失时的第一个 rl”写；hook 也转交（4.2） |
+| High：旧的 PATH 入口没有转交代码；包装脚本在导入 Python 之前就检查和构建环境；防循环变量会被子进程继承 | 修。转交放在 `bin/rl` 最前面；上线时把每个入口换一次（4.3）；变量到达即 unset |
+| High：llm-opt 现在的观察者心跳没有 `proc_start`，按设计无法替换；exec 后 pid 不变，可能误杀已跟上的观察者；心跳多个写入者 | 修。旧式心跳走 `/proc` 查找分支；按命令行里的 rl 路径判断是否已跟上；三个文件各一个写入者；exec 保留 `--project`（4.2） |
+| High：新流程记下 M 之后、主线移动之前被杀，公共准备任务没人负责；唤醒的人和事项接收者不一致 | 修。所有 `merge_state: merging` 用同一条规则给 `decider` 事项；先认已落到主线的 M；交付唤醒 `decider`（1.3） |
+| High：修复分支上的通过会结束 `merge-check`；“任意同 tree 通过”会把 M 上的失败盖过；别人记下的失败送不到；`rl task test` 在活动工作树里跑（llm-opt 008） | 修。只看主线上包含 M 的提交，M 按 `test_state`；失败带 `wake`；`test_state` 先看本提交；`rl task test` 结束时复查 HEAD 和改动，变了就不记录（1.2、1.3） |
+| High：正在运行的 schema 6 验收会在升级后写入 | 修。迁移把验收中任务的 revision 加一作为围栏；新 `Store.write` 在锁内查版本（1.5、8.2） |
+| 其余：旧 attempt 还需要候选分支；`--purpose merge-test` 的解析与查重顺序；已结束的旧 merge-test 没有完成事项；停止键入的事项挡住截止提醒；`submit` 的超时；旧摘要分不出自动验收；交付时打的 `untested` 的满足规则；只恢复记录的快照在 `verify.task_lines` 就失败 | 修（1.4、1.5、2.2、3、5.2、3 末段） |
+
