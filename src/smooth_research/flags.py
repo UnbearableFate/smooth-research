@@ -109,7 +109,11 @@ def settled(tx: Tx, project, rec: dict, f: dict) -> str | None:
                 found = HEX12.search(f.get("text") or "")  # flags of older records name their commit in the text
                 commit = found[1] if found else None
             commit = _full_commit(project, rec, commit)
-            state = test_state(tx, project, rec, commit) if commit else None
+            # a dispatch flag names the design it sealed: only a pass of that design's tests settles it
+            target = (about["command"], about.get("design")) if about.get("command") else None
+            if about.get("kind") == "dispatch" and target is None:
+                return None  # which design it sealed is not recorded: no pass can be credited to it
+            state = test_state(tx, project, rec, commit, target) if commit else None
             return state.settled_text() if state and state.outcome == "pass" else None
         if code == "open-findings":
             refs = about.get("findings") or [f"{m[1]}#F{m[2]}" for m in FINDING_REF.finditer(f.get("text") or "")]

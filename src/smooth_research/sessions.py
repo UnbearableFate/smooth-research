@@ -414,12 +414,19 @@ def type_items(store: Store, s: dict, pane: str, items: list[inbox.Item], text: 
 
 def not_taken_up(tx: Tx, name: str) -> dict[str, int]:
     """Item key -> how often a notice of it was typed into the session and not taken up."""
-    counts: dict[str, int] = {}
-    tail = f" to {name}: {NOT_TAKEN}"
+    return not_taken_up_all(tx).get(name, {})
+
+
+def not_taken_up_all(tx: Tx) -> dict[str, dict[str, int]]:
+    """Session name -> item key -> notices of it typed and not taken up, from one reading of the notice events."""
+    counts: dict[str, dict[str, int]] = {}
+    marker = f": {NOT_TAKEN}"
     for e in tx.all("Event", type="notice"):
-        key, sep, _ = (e.get("summary") or "").partition(tail)
-        if sep:
-            counts[key] = counts.get(key, 0) + 1
+        head, sep, _ = (e.get("summary") or "").partition(marker)
+        key, to, name = head.rpartition(" to ") if sep else ("", "", "")
+        if to and key and " " not in name:
+            mine = counts.setdefault(name, {})
+            mine[key] = mine.get(key, 0) + 1
     return counts
 
 

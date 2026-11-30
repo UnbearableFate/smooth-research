@@ -230,3 +230,98 @@ def test_an_interrupted_contained_acceptance_finishes_as_contained(project, rl, 
     out = ok(rl("task", "accept", "T-0002", who=S))
     assert "holds the delivery already" in out and not untested(project, "T-0002")
     assert "merge-check" not in types(project, S) and git(root, "rev-parse", "HEAD") == tip
+
+
+# -- recheck of 3413a0d -------------------------------------------------------------------------------------------
+
+
+def test_a_contained_acceptance_on_an_ordinary_merge_suggests_no_revert(project, rl):
+    """Recheck finding 1: the mainline held the delivery; its tip is a merge of something else."""
+    prep(project, rl, check="test ! -f f.txt")
+    root = project.project.root
+    tip = gitops.head(project.project, "T-0002")
+    git(root, "checkout", "-q", "-b", "topic")
+    (root / "unrelated.txt").write_text("x\n")
+    git(root, "add", "unrelated.txt")
+    git(root, "commit", "-qm", "topic")
+    git(root, "checkout", "-q", "main")
+    git(root, "merge", "-q", "--no-ff", tip, "-m", "task in")
+    git(root, "merge", "-q", "--no-ff", "topic", "-m", "topic in")
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "holds the delivery already" in out
+    with project.write() as tx:
+        t = tx.require("T-0002")
+        fail = {"commit": t["merge_commit"], "command": "test ! -f f.txt", "outcome": "fail", "design": None,
+                "at": "2099-01-01T00:00:00Z", "by": S, "detail": "x"}
+        tx.update("T-0002", {"tests": [*(t.get("tests") or []), fail]})
+    from smooth_research import inbox
+    with project.read() as tx:
+        [item] = [i for i in inbox.for_recipient(tx, project.project.config, S) if i.type == "merge-failed"]
+    assert "revert -m" not in item.cmd and "no merge of it to revert" in item.cmd
+
+
+def test_the_first_failure_at_an_unflagged_merge_wakes_its_acceptor_and_shows_on_the_check(project, rl):
+    """Recheck finding 5: passes on the delivery (one parent), fails on the merge commit (two)."""
+    check = 'test "$(git rev-list --parents -n 1 HEAD | wc -w)" -lt 3'
+    prep(project, rl, check=check)
+    ok(rl("task", "test", "T-0002", who=R))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
+    move_mainline(project)
+    ok(rl("task", "accept", "T-0002", who=S))
+    with project.write() as tx:  # as if accepted on a same-tree pass: no untested flag
+        t = tx.require("T-0002")
+        tx.update("T-0002", {"flags": [f for f in t.get("flags") or [] if f["code"] != "untested"]})
+    code, out, err = rl("--json", "task", "test", "T-0002", who=R)
+    result = json.loads(out)
+    assert result["passed"] is False and result.get("wake") == [S]
+    assert "FAILED on the mainline" in ok(rl("task", "check", "T-0002", who=S))
+
+
+def test_an_older_record_of_a_contained_acceptance_is_read_from_its_event(project, rl):
+    """Recheck finding 8: a mainline merge whose first parent is the delivery is not taken for an acceptance's."""
+    prep(project, rl)
+    root = project.project.root
+    d = gitops.head(project.project, "T-0002")
+    x = move_mainline(project)
+    git(root, "checkout", "-q", "--detach", d)
+    git(root, "merge", "-q", "--no-ff", x, "-m", "merge the mainline into the delivery")
+    m = git(root, "rev-parse", "HEAD")
+    git(root, "checkout", "-q", "main")
+    git(root, "merge", "-q", "--ff-only", m)
+    ok(rl("task", "test", "T-0002", who=R))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
+    with project.write() as tx:
+        tx.update("T-0002", {"merge_state": "merging", "merge_commit": m, "merge_contained": None})
+        tx.event("task.merging", "T-0002", f"merge commit {m[:12]} of delivery {d[:12]} (the mainline holds the "
+                                           "delivery)")
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "holds the delivery already" in out and not untested(project, "T-0002")
+
+
+def test_a_result_whose_copies_differed_at_import_is_in_the_cleanup_hint(project, rl):
+    """Recheck finding 2: the task's copy of an ambiguous artifact is listed."""
+    flow.delivered(project, rl)
+    with project.write() as tx:
+        res = tx.all("Result")[0]
+        v = [{"path": "out/mixed.bin", "check": "ambiguous_locally",
+              "copies": [{"at": "project", "local_digest": "blake2b:aaa"},
+                         {"at": "task", "local_digest": "blake2b:bbb"}]}]
+        tx.update(res["id"], {"verification": [*(res.get("verification") or []), *v]})
+    ok(rl("task", "accept", "T-0002", who=S))
+    text = "\n".join(tasks.worktree_hint(project, "T-0002"))
+    assert "out/mixed.bin blake2b:bbb" in text and "copies differed at import" in text
+
+
+def test_a_dispatch_flag_is_settled_only_by_a_pass_of_the_design_it_sealed(project, rl):
+    """Recheck finding 7."""
+    flow.dispatched(project, rl)
+    ok(rl("task", "claim", "T-0002", who=S))
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", "false", "--reason", "r2", who=S))
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    ok(rl("task", "claim", "T-0002", who=S))
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", "true", "--reason", "r3", who=S))
+    ok(rl("task", "test", "T-0002", who=S))
+    shown = ok(rl("show", "T-0002"))
+    line = next(x for x in shown.splitlines() if "`false`" in x)
+    assert "settled" not in line

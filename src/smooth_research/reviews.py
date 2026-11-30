@@ -625,8 +625,29 @@ def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]]) 
         raise RLError("NOT_FOUND", f"{ref} does not exist")
     if f["status"] in FINDING_CLOSED:
         raise RLError("INVALID", f"{ref} is {f['status']} already")
+    if not holds_finding(tx.project, o, f, (t.get("passes") or [{}])[-1].get("commit")):
+        raise RLError("INVALID", f"{ref} was raised at {raised_at(o, f)[:12] or '?'}, which this round's commit does "
+                                 "not hold: a fix is credited at that commit or a later one")
     return other, f
 
+
+def raised_at(o: dict, f: dict) -> str:
+    """The commit of the pass of round o that raised finding f ('' when the record does not say)."""
+    passes = o.get("passes") or []
+    n = f.get("pass") or 0
+    return (passes[n - 1].get("commit") or "") if 0 < n <= len(passes) else ""
+
+
+def holds_finding(project, o: dict, f: dict, at: str | None) -> bool:
+    """A round reviewing commit at can close finding f of round o: at is the commit f was raised at, or a later one
+    (git says it holds it). Not when git cannot say, nor for a target that is no commit."""
+    raised = raised_at(o, f)
+    if not raised or not at:
+        return False
+    if raised == at:
+        return True
+    from .gitops import contains
+    return bool(project is not None and contains(project, raised, at))
 
 def earlier_round(o: dict, t: dict) -> bool:
     """Round o was opened before round t (ticket numbers grow)."""

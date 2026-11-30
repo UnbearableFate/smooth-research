@@ -488,3 +488,21 @@ def test_a_refused_switch_keeps_the_earlier_choice(project, rl, tmp_path, monkey
     code, _, err = rl("upgrade", "--use-this")
     assert code == 1 and "newer smooth-research" in err
     assert launch.read_pin(project.project) == (a, None)
+
+
+def test_a_switch_whose_record_fails_restores_the_earlier_choice(project, rl, tmp_path, monkeypatch):
+    """Recheck of 3413a0d, finding 3: restored inside the write lock, before another writer can run."""
+    from smooth_research.store import Tx
+    a, b = _fake_plugin(tmp_path / "a", "aaaa-1"), _fake_plugin(tmp_path / "b", "bbbb-1")
+    launch.write_pin(project.project, a)
+    real = Tx.event
+
+    def event(self, type_, *args, **kw):
+        if type_ == "project.rl":
+            raise OSError("disk full")
+        return real(self, type_, *args, **kw)
+    monkeypatch.setattr(Tx, "event", event)
+    monkeypatch.setenv("SMOOTH_RESEARCH_RL", b)
+    with pytest.raises(OSError):
+        rl("upgrade", "--use-this")
+    assert launch.read_pin(project.project) == (a, None)

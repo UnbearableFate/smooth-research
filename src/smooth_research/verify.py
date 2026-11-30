@@ -49,16 +49,16 @@ def mainline_text(tx: Tx, project: Project, task: dict) -> str | None:
     an acceptance."""
     if task["state"] != "accepted" or not task.get("merge_commit"):
         return None
-    from .tasks import merge_flag, merge_state, test_state
-    if merge_flag(task):
-        state = merge_state(tx, project, task)
-        if state is None or state.outcome == "unknown":
+    from .tasks import merge_state, test_state
+    state = merge_state(tx, project, task)  # flagged, or failed at the merge commit since (owed a check then)
+    if state is not None:
+        if state.outcome == "unknown":
             return UNKNOWN
         if state.outcome == "pass":
             return f"merge {state.commit[:12]} " + state.text()
         if state.outcome == "fail":
             return f"merge test FAILED on the mainline: {state.text()} (merge-failed)"
-        return f"merge {merge_flag(task)['about']['commit'][:12]} not tested (flag untested)"
+        return f"merge {state.commit[:12]} not tested (flag untested)"
     accepted = [e for e in tx.all("Event", entity_id=task["id"]) if e["type"] == "task.accepted"]
     newer = accepted and any(e["type"] == "task.merging" for e in tx.all("Event", entity_id=task["id"])
                              if (e.get("summary") or "").startswith("merge commit "))

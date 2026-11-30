@@ -386,9 +386,10 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], 
         tests = [x for x in t.get("tests") or [] if x["commit"] == commit]
         material += [f"tests at this commit: {', '.join(x['outcome'] for x in tests) or 'none recorded'}"]
         # findings ended rounds of this task left open: this round's verdict may close them (llm-opt bugfix design 6)
-        from .reviews import earlier_round, open_findings, task_rounds
+        from .reviews import earlier_round, holds_finding, open_findings, task_rounds
         left = [(o, f) for o in task_rounds(tx, t["id"]) if o.get("review_kind") == "design" and earlier_round(o, r)
-                and o["status"] in ("passed", "closed") for f in open_findings(o)]
+                and o["status"] in ("passed", "closed") for f in open_findings(o)
+                if holds_finding(store.project, o, f, commit)]
         if left:
             material += ["open findings of earlier rounds of this task (close one you checked with --close "
                          "'[{\"ref\": \"RV-x#Fn\", \"status\": \"fixed\"}]'):"]

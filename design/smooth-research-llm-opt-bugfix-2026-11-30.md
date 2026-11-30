@@ -448,3 +448,17 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
 | 中：同一任务上的多个问题共用 key，次数被重复计算、挡住新问题的通知 | 修。问题和回答的 key 带消息 id；一次提交里同一 key 只计一次。升级后仍开着的问题会被当作新事项再通知一次 |
 | 中：中断恢复丢了 contained 的判断 | 修。记合并提交时同时记 `merge_contained`（schema 7 的可选字段）；旧记录按提交的父提交判断 |
 | 其他：status 重复计算 inbox、死代码、`tests/flow.py` 末尾空行 | 修。status 复用已算的事项；删 `inbox._with_flags`、`tasks.test_runs`、`sessions.stopped_typing` |
+
+第二轮：`reports/DOING/code_review/gpt-6.2-astra_3413a0d_recheck_261130-0528.md`，结论 request changes。
+
+| 发现 | 处理 |
+|---|---|
+| 高：主线已含交付（contained）而 tip 是别的合并时，仍建议 `revert -m 2` | 修。只在合并提交是验收做的（`merge_contained` 为假、第一父是交付）时给 revert；否则只给 `git log` 范围，说明没有可撤的合并 |
+| 高：导入时主 checkout 与任务工作树内容不同（`copies`）的文件不在清理清单里 | 修。清单读 `copies`，列出任务那份的路径和摘要 |
+| 高：选定 rl 的回滚在锁外、首次写入不加锁 | 修。回滚在写事务之内完成；`ensure_pin` 持写锁 |
+| 高：`--project B` 启动的观察者在环境变量指向 A 时每拍读回 A | 修。`_fresh` 按已解析的项目根显式重读 |
+| 高：无标记合并第一次失败不唤醒验收人；check lines 修好后仍显示旧失败 | 修。`before` 为空按“无需补测”处理，第一次失败也唤醒；`mainline_text` 一律用 `merge_state` |
+| 高：改过目标的旧请求能关闭在新代码上提出的 finding | 修。只在当前轮的提交包含提出 finding 那次评审的提交时才能关闭，启动包按同样条件列出 |
+| 中：后一个设计修订的测试能“满足”前一次派发的标记 | 修。派发标记记下命令和设计键，按它判断；没记的派发标记不判为满足 |
+| 中：旧记录恢复时把形状相同的主线合并当成验收的合并 | 修。先看记下合并提交的 `task.merging` 事件，没有事件再看父提交 |
+| 中：观察者测试读 `/proc` 有竞态；低：status 每个会话读一遍通知事件 | 修。子进程先报就绪再断言；通知计数一次读完 |

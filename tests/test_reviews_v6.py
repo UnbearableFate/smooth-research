@@ -528,3 +528,14 @@ def test_a_later_round_or_a_closed_finding_is_not_closed_by_ref(project, rl):
     with project.read() as tx, pytest.raises(RLError) as err:
         reviews._earlier_finding(tx, rv2, "RV-0001#F1", {})
     assert "fixed already" in err.value.message
+
+
+def test_a_fix_is_credited_only_at_or_after_the_commit_the_finding_was_raised_at(project, rl):
+    """Recheck of 3413a0d, finding 6: a round at an older commit cannot close a finding raised on newer code."""
+    c1 = setup(project)
+    c2 = commit(project, "src/sim.py", SIM + "\n# later\n")
+    o = {"passes": [{"commit": c1}, {"commit": c2}]}
+    assert reviews.holds_finding(project.project, o, {"pass": 1}, c2)
+    assert reviews.holds_finding(project.project, o, {"pass": 2}, c2)
+    assert not reviews.holds_finding(project.project, o, {"pass": 2}, c1)
+    assert not reviews.holds_finding(project.project, o, {}, c2)

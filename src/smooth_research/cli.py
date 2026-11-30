@@ -283,7 +283,7 @@ def status_lines(store: Store) -> list[str]:
         over = sorted(n for n in opened if n not in {i.to for i in items} and sessions.finished(tx, n))
         lines.append(f"work ended, session still open ({len(over)}):")
         lines += [f"  {n}: rl session close {n}" for n in over]
-        missed = {n: sessions.not_taken_up(tx, n) for n in opened}
+        missed = {n: c for n, c in sessions.not_taken_up_all(tx).items() if n in opened}
         deaf: dict[str, list[str]] = {}
         for i in items:
             if i.to in missed and missed[i.to].get(i.key(), 0) >= sessions.TYPE_TRIES:
@@ -432,23 +432,21 @@ def _use_this(store: Store) -> dict:
         raise RLError("INVALID", f"{why}: rl upgrade --use-this chooses a plugin's bin/rl")
     # under the records' write lock, after the store found it can write this project: a switch refused there
     # (a project upgraded by a newer plugin) leaves the earlier choice; two switches do not interleave
-    path, earlier, wrote = launch.pin_path(store.project), None, False
-    try:
-        with store.write() as tx:
-            earlier = path.read_bytes() if path.exists() else None
-            before, _ = launch.read_pin(store.project)
-            was = f", was {before}" if before and before != me else ""
-            launch.write_pin(store.project, me)
-            wrote = True
+    path = launch.pin_path(store.project)
+    with store.write() as tx:  # every pin writer holds the records' write lock (launch.ensure_pin too)
+        earlier = path.read_bytes() if path.exists() else None
+        before, _ = launch.read_pin(store.project)
+        was = f", was {before}" if before and before != me else ""
+        launch.write_pin(store.project, me)
+        try:
             tx.event("project.rl", None, f"the project runs on {me} (build {upgrade.build()}){was}")
-    except BaseException:
-        if wrote:  # the record of the switch was not written: the earlier choice stands
+        except BaseException:  # the record of the switch was not written: the earlier choice stands
             if earlier is None:
                 path.unlink(missing_ok=True)
             else:
                 from .util import atomic_write
                 atomic_write(path, earlier)
-        raise
+            raise
     report = upgrade.report(store)
     head = (f"the project runs on {me} (build {upgrade.build()}) from now on: every rl, hook and the observer "
             f"forward to it{was}")
@@ -1217,7 +1215,8 @@ def main(argv: list[str] | None = None) -> int:
     store = getattr(args, "store", None)
     if store is not None and not store.read_only and _writes(args):
         try:  # the first command that writes records chooses this rl when the project has no usable choice
-            launch.ensure_pin(store.project)
+            with store._lock(exclusive=True):  # as rl upgrade --use-this writes it: one writer at a time
+                launch.ensure_pin(store.project)
         except Exception:
             pass
     if store is not None and isinstance(result, dict) and (result.get("wake") or result.get("close")):

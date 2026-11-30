@@ -299,7 +299,7 @@ class Rules:
         if state.outcome == "fail":
             self.add(type="merge-failed", to=to, subject=t["id"], extra={"rev": state.key},
                      ask=f"the mainline at {state.commit[:12]} fails {t['id']}'s tests: open a repair task, or revert "
-                         "the merge", cmd=f"rl task create .. | {revert_command(self.project, m)}",
+                         "the merge", cmd=f"rl task create .. | {revert_command(self.project, t, m)}",
                      since=self.since([t["id"]]), frm=(state.record or {}).get("by") or "cli",
                      note=f"{state.text()}: {(state.record or {}).get('detail') or ''}"[:300])
             return
@@ -860,18 +860,21 @@ def recipients(tx: Tx, config: dict, types: tuple[str, ...]) -> list[str]:
     return sorted({i.to for i in all_items(tx, config) if i.type in types and i.to != "user"})
 
 
-def revert_command(project, m: str) -> str:
-    """How to take a task's changes back off the mainline: a merge commit made at acceptance or by the researcher
-    has the delivery first and the mainline it merged second, so it is reverted to its second parent (-m 2: the
-    mainline's own work stays); a commit the mainline fast-forwarded to is reverted down to where it was."""
+def revert_command(project, task: dict, m: str) -> str:
+    """How to take a task's changes back off the mainline, only when its acceptance made the merge commit (the
+    delivery first, the mainline it merged second: reverted to its second parent, -m 2, the mainline's own work
+    stays). A mainline that held the delivery already has no merge of it to revert: the acceptor works out the
+    change (git log), or repairs it in a task."""
     from . import gitops
+    if task.get("merge_contained") is not False:  # contained, or an older record that does not say
+        return "git log <the mainline before the acceptance>.." + f"{m[:12]} (no merge of it to revert)"
     try:
         parents = gitops.git(gitops.top(project), "rev-list", "--parents", "-n", "1", m, check=False).split()[1:]
     except RLError:
         parents = []
-    if len(parents) == 2:
+    if len(parents) == 2 and parents[0] == task.get("delivered_commit"):
         return f"git revert -m 2 {m[:12]}"
-    return f"git revert --no-edit <the mainline before the acceptance>..{m[:12]}"
+    return f"git log <the mainline before the acceptance>..{m[:12]} (no merge of it to revert)"
 
 
 def merge_check_steps(project, task: dict, m: str) -> str:

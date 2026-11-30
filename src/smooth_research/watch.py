@@ -316,7 +316,7 @@ def _fresh(store: Store) -> Store:
     """The store with the project's configuration read again (every command reads it; the observer once a beat)."""
     from .project import find_project
     try:
-        return Store(find_project(start=store.project.root), store.actor)
+        return Store(find_project(str(store.project.root)), store.actor)  # this project, whatever the env says
     except RLError:
         return store  # a configuration that does not read now: the last one that did
 

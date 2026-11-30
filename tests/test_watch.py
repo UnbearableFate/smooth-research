@@ -357,15 +357,31 @@ def test_an_observer_started_here_for_another_project_is_not_this_ones(project, 
     import subprocess
     other = tmp_path / "other"
     other.mkdir()
-    proc = subprocess.Popen(["sh", "-c", "sleep 30; :", "rl", "--project", str(other), "watch", "run"],
-                            cwd=project.project.root)
+    proc = subprocess.Popen(["sh", "-c", "echo up; sleep 30; :", "rl", "--project", str(other), "watch", "run"],
+                            cwd=project.project.root, stdout=subprocess.PIPE, text=True)
     try:
+        assert proc.stdout.readline().strip() == "up"  # its arguments are in place once it runs its script
         assert watch._project_of(proc.pid) == other.resolve()
         assert not watch._of_project(project, proc.pid)
-        same = subprocess.Popen(["sh", "-c", "sleep 30"], cwd=project.project.root)
+        same = subprocess.Popen(["sh", "-c", "echo up; sleep 30; :"], cwd=project.project.root,
+                                stdout=subprocess.PIPE, text=True)
         try:
+            assert same.stdout.readline().strip() == "up"
             assert watch._of_project(project, same.pid)
         finally:
             same.kill()
+            same.wait()
     finally:
         proc.kill()
+        proc.wait()
+
+
+def test_the_observer_reads_its_own_project_again_whatever_the_environment_says(project, tmp_path, monkeypatch):
+    """Recheck of 3413a0d, finding 4: rl --project B watch run with SMOOTH_RESEARCH_PROJECT=A stays on B."""
+    from smooth_research import research
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "plan.md").write_text("# plan\n")
+    research.init_project(other, "plan.md", "other")
+    monkeypatch.setenv("SMOOTH_RESEARCH_PROJECT", str(other))
+    assert watch._fresh(project).project.root == project.project.root

@@ -452,7 +452,8 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
     out = {**_result(tid, f"{tid} tests {'pass' if ok else 'FAIL'} at {at[:12]} ({command})"
                      + ("" if ok else f": {detail}") + _manifest_note(store, tid, at), fl, warnings=warnings),
            "passed": ok}
-    if after and before and (after.outcome, after.key) != (before.outcome, before.key):
+    seen = (before.outcome, before.key) if before else ("pass", None)  # no merge check owed before: as if passed
+    if after and (after.outcome, after.key) != seen and (before or after.outcome == "fail"):
         if after.outcome == "pass":
             out["summary"] += f"\nthe merge check of {tid} is done: {after.settled_text()}"
             hint = worktree_hint(store, tid)
@@ -805,6 +806,12 @@ def _results_in(tx: Tx, project, task: dict, path) -> tuple[list[str], list[str]
                 here.append(f"{rel} {digest} ({res['id']})")
             elif where == "checkout" and (inner / rel).is_file():
                 maybe.append(f"{rel} {digest} ({res['id']})")
+            # copies that differed at import (ambiguous): the task's copy is one of them
+            for c in v.get("copies") or [] if not where else []:
+                if (c.get("at") == "task" and run.get("task_id") == task["id"]) or \
+                        (c.get("at") == "checkout" and (inner / rel).is_file()):
+                    (here if c.get("at") == "task" else maybe).append(
+                        f"{rel} {(c.get('local_digest') or '')[:24]} ({res['id']}; copies differed at import)")
     return here, maybe
 
 
@@ -875,9 +882,10 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
             if exp.get("design_commit") and exp.get("manifest_digest") != digest:
                 raise RLError("INVALID", f"{exp['id']}@{exp['revision']} was sealed with another manifest: a changed "
                                          f"manifest is a new revision (rl experiment set {exp['id']} --reason ..)")
-            if test_state(tx, store.project, task, commit, (exp["semantic_tests"], design_key(exp))).outcome != "pass":
+            sealing = (exp["semantic_tests"], design_key(exp))
+            if test_state(tx, store.project, task, commit, sealing).outcome != "pass":
                 fl.add("untested", f"no passing test of `{exp['semantic_tests']}` at {commit[:12]} is recorded",
-                       about={"kind": "dispatch", "commit": commit})
+                       about={"kind": "dispatch", "commit": commit, "command": sealing[0], "design": sealing[1]})
             review_flags(store, tx, tid, commit, fl)
             if not exp.get("design_commit"):
                 tx.update(exp["id"], {"design_commit": commit, "sealed_at": now_utc(), "sealed_by": tid,
@@ -1145,10 +1153,17 @@ def _merge(store: Store, tid: str, seen: int, by: str, how: str) -> str:
             and gitops.is_ancestor(store.project, earlier, gitops.mainline(store.project)):
         if task.get("merge_contained") is not None:  # decided when the merge commit was recorded
             contained = bool(task["merge_contained"])
-        else:  # an older record: a merge commit made for it has the delivery as its first parent of two
-            parents = gitops.git(gitops.top(store.project), "rev-list", "--parents", "-n", "1", earlier,
-                                 check=False).split()[1:]
-            contained = not (len(parents) == 2 and parents[0] == delivered)
+        else:  # an older record: the event that recorded the commit says, else its shape (a merge commit made for
+            # it has the delivery as its first parent of two)
+            with store.read() as tx:
+                said = [e["summary"] for e in tx.all("Event", entity_id=tid) if e["type"] == "task.merging"
+                        and (e.get("summary") or "").startswith(f"merge commit {earlier[:12]}")]
+            if said:
+                contained = "(the mainline holds the delivery)" in said[-1]
+            else:
+                parents = gitops.git(gitops.top(store.project), "rev-list", "--parents", "-n", "1", earlier,
+                                     check=False).split()[1:]
+                contained = not (len(parents) == 2 and parents[0] == delivered)
         return _record_accept(store, tid, earlier, delivered, seen, by, "finished after an interruption",
                               contained=contained)
     head = gitops.head(store.project, tid)
