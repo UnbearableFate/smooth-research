@@ -69,8 +69,8 @@ hypothesis、tree、phase 任务本来就不跑测试，验收不变。
 
 **合并后的补测（`merge-check` 待办）。** 主线移到的 M 没有通过记录时，验收人（`decider`）有一条待办，主题是原任务，内容写明 M：
 
-- 看哪些提交：只看**主线上**包含 M 的提交，即 M 本身，以及现在主线的祖先中 M 之后的提交。修复分支上还没合进主线的提交不算，它通过了也说明不了主线已经修好。
-- 怎么判断（`merge_state(tx, project, task)`，标记、`merge-check` 和 `merge-failed` 共用）：M 本身按 1.2 的 `test_state`（M 上的失败优先于同 tree 提交上的通过）；M 之后的主线提交只认它们自己上的记录。所有这些结果里取最近的一次：通过就结束，失败就是 `merge-failed`，没有就是 `merge-check`。修复合进主线后再测、或者回滚之后再测，都能结束它；一个失败的历史提交永远不会变成通过，所以不要求 M 本身通过。
+- 看哪些提交：M 本身，以及之后**确实当过主线最新提交**、并且包含 M 的提交：记录里其他任务验收时的 `merge_commit`，和测试记录时的主线最新提交（`rl task test` 记下结果时顺带记下当时的主线 SHA，相等才算）。只看祖先关系不够：修复分支合进主线后，分支上的提交也成了主线的祖先，但合并后的 tree 可能不同（llm-opt 里 T-0006 的交付 b40ea4a 成为主线祖先时，合并后的提交和它差 35 个文件）。所以修复分支上的测试，合并之前和之后都不算，要在合并后的主线提交上再测。
+- 怎么判断（`merge_state(tx, project, task)`，标记、`merge-check` 和 `merge-failed` 共用）：M 本身按 1.2 的 `test_state`（M 上的失败优先于同 tree 提交上的通过）；之后的主线提交只认它们自己上的记录。所有这些结果里取最近的一次：通过就结束，失败就是 `merge-failed`，没有就是 `merge-check`。修复合进主线后再测、或者回滚之后再测，都能结束它；一个失败的历史提交永远不会变成通过，所以不要求 M 本身通过。
 - local 模式：验收后 `gitops.follow` 会把原任务工作树快进到 M。工作树干净但没在主线上时，待办写明：任务已验收，`git -C <worktree> checkout --detach <mainline>` 之后 `rl task test T-x`。工作树有未提交的改动时，待办列出这些文件，不建议 detach（会覆盖或带走改动），由验收人决定先处理这些改动，或者改用 job 模式。`rl task test` 记的是工作树实际所在的提交，并在结束时复查（1.2），记录是真的。
 - job 模式：`rl run register --task T-x --purpose design-test --commit <主线上的提交> ...`，再 `rl task test T-x --record ... --attempt ...`，结果绑在 run 和原任务上。
 - 测试失败时，待办换成另一种类型 `merge-failed`（“主线上 <sha> 的测试失败：开修复任务，或者回滚这次合并”），这样它对接收者是新事项，不会因为已告知过而不再送到。记下这次失败的 `rl task test` 若不是验收人执行的，结果里带 `wake: [decider]`，不靠观察者也能送到。插件不自动回滚。
@@ -194,12 +194,13 @@ check lines 里再加一行 `mainline`，用 `test_state` 写主线移到的提�
 
 - `rl start`：写成启动项目的那个 rl。
 - `rl upgrade --use-this`（给现有的 `rl upgrade` 加一个选项）：写成执行这条命令的 rl。用户更新了插件、或者要在 dist 和安装版之间切换时用。
-- 记录缺失或指向的东西不可用时，项目里第一个运行的 rl 把自己写进去。只有这时才自动写；之后两个宿主的 hook 都不会改它，Claude 和 Codex 的版本不同也不会来回改写。
-- 指向的路径必须是插件布局（`<root>/bin/rl` 可执行，且有 `<root>/src/smooth_research/cli.py`），否则视为不可用，`rl status` 说明原因。
+- 这两条命令**不转交**：由被直接调用的那份 rl 执行，迁移也由它做。否则从 A 切到 B 时，B 会先把命令转给 A，迁移就由 A 做了。
+- 记录缺失或指向的东西不可用时，项目里第一个**会写记录的**命令把自己的 rl 写进去；`--read-only` 的调用从不写它（只读调用连锁文件都不建，`cli.py:35`）。只有这时才自动写；之后两个宿主的 hook 都不会改它，Claude 和 Codex 的版本不同也不会来回改写。
+- 指向的必须是一个插件的 `bin/rl`：可执行，并且按包装脚本自己找包的规则（`plugin/bin/rl:19-23`：包装脚本上一级有 `pyproject.toml` 就是它，否则再上一级，源码 checkout 的 `plugin/bin/rl` 就是这种）能找到 `src/smooth_research/cli.py`。否则视为不可用，`rl status` 说明原因。
 
 **谁读：`bin/rl` 在做任何事之前转交。** 在 `plugin/bin/rl` 的最前面，在检查或构建 Python 环境、解析版本相关的参数之前：
 
-1. 找项目：argv 里的 `--project X` 或 `--project=X`，否则 `SMOOTH_RESEARCH_PROJECT`，否则从当前目录向上找 `smooth-research.yaml`；找不到而当前目录在 git 的 linked worktree 里，就用主 checkout（`git rev-parse --git-common-dir` 的上一级），与 `find_project` 的规则一致（配置文件不提交，worktree 里没有它）。找不到项目就不转交。
+1. 找项目：直接用包装脚本里现有的 `find_project`（`plugin/bin/rl:80-96`）：`--project`，否则 `SMOOTH_RESEARCH_PROJECT`，否则先把 linked worktree 映射到主 checkout 里对应的目录，再向上找 `smooth-research.yaml`。先映射再找很重要：llm-opt 的 `smooth-research.yaml` 是提交了的，任务工作树里也有一份，先在工作树里找就会停在那里，给每个工作树各建一份选择。生成的 PATH 链接用同一段代码。找不到项目就不转交。
 2. 读 `research/state/rl`。选定的 rl 可用、与自己的真实路径不同、并且不是同一份源码（比较两边的 `.build-id`，用 `same_source` 的规则；两边都是 `dev` 时只比路径）时，`exec` 到它，参数原样。exec 保留 stdin、stdout 和退出码，hook 的事件 JSON、状态栏的输入、`run ended` 的管道输入都没被读过。
 3. 防止来回：转交前设 `SMOOTH_RESEARCH_FORWARDED_FROM=<自己的路径>`。到达的一方先读出它再立即 unset，所以子进程（比如 `sessions.exec_coordinator` 把 `os.environ` 传给宿主进程，`sessions.py:245`）不会继承。带着这个变量到达时不再转交第二次。
 4. 选定的 rl 不可用时跑自己，输出照旧（`--json` 的输出不加杂文字），`rl status` 提示。
@@ -215,7 +216,7 @@ hook 也走这一步，所以 Claude 和 Codex 的 hook 都按选定那份代码
 
 **`rl resume` 替换跟不上的观察者。** 只在不一致超过两拍时动手，而且要能确认对象：
 
-- 新式心跳：pid 和 `proc_start` 与 `/proc` 一致，命令行是本项目的 `rl watch run`（现有的 `_an_rl_watcher`、`_of_project`），并且命令行里的 rl 路径仍是旧的。exec 之后命令行会变，所以已经自己跟上的观察者不会被误杀。
+- 新式心跳：pid 和 `proc_start` 与 `/proc` 一致，命令行是本项目的 `rl watch run`（现有的 `_an_rl_watcher`、`_of_project`），并且进程环境里的 `SMOOTH_RESEARCH_BUILD`（`/proc/<pid>/environ`，包装脚本在 exec 时设的）仍不是选定的那份。只看命令行不够：dist 原地重建后再 exec，命令行、pid 和启动时间都不变；环境里的 build 会变，所以已经自己跟上的观察者不会被误杀。
 - 旧式心跳（没有 build，比如 llm-opt 现在那个）：按心跳里的 pid 检查；pid 不对（例如被 `watch once` 覆盖过）时，在 `/proc` 里找本项目的 `rl watch run`。恰好找到一个就是它；找到零个就当作没有观察者；多于一个就不动手，`rl resume` 输出要手动结束的 pid。
 - 确认后发 SIGTERM，最多等 10 秒确认它退出，再用选定的 rl 启动新的观察者（原窗格还在就用原窗格），记下启动。下一次 `rl resume` 或 `rl status` 若还没有新观察者的心跳，就报告出来。替换失败不影响 `rl resume` 的其他工作，也不影响各命令自己的交接通知。
 
@@ -223,12 +224,12 @@ hook 也走这一步，所以 Claude 和 Codex 的 hook 都按选定那份代码
 
 ### 4.3 上线时第一个入口还是旧代码
 
-旧的副本里没有转交这一步，所以上线时要把每个入口换一次：
+旧的副本里没有转交这一步，所以上线时要把每个入口换一次。整个切换不要求关掉任何会话，也不打断正在工作的 agent：
 
-- `~/.local/bin/rl`：用新版本运行一次 `rl setup --link`。新的链接脚本先按上面的规则找项目和选定的 rl，找不到再用已安装的插件。
-- Claude 和 Codex 的已安装插件：升版本号后各自更新插件（Claude 的 marketplace 是 dist 目录，版本号不变时缓存不会刷新），让它们的 hook 换成能转交的包装脚本。
-- 已经打开的会话可能记着旧的绝对路径：在 llm-opt 升级之后关掉重开（`rl resume` 会重开有工作的会话）。旧代码遇到 schema 7 的项目只读不写，不会写错，只会报错。
-- 第一次运行新版本时，若 `research/state/rl` 不存在，就由它写入自己（4.2）。llm-opt 应在 dist 下执行一次 `rl upgrade --use-this`，明确选定 dist。
+- 找一个安静的时刻做：`rl status` 和 herdr 里没有会话处在 working（空闲的会话可以开着）。有会话在工作就等它这一回合结束，不关它。
+- 按顺序：重建 dist；用新版本运行一次 `rl setup --link`（新的链接脚本先按上面的规则找项目和选定的 rl，找不到再用已安装的插件）；升版本号后 Claude 和 Codex 各自更新插件（Claude 的 marketplace 是 dist 目录，版本号不变时缓存不会刷新）；最后在 llm-opt 里用 dist 的 rl 执行 `rl upgrade --use-this`，它写下选择并迁移到 schema 7。
+- 之后，tab 环境里记着 dist 路径的会话，下一条命令就跑新代码（dist 是原地重建的）。记着旧缓存路径的会话（llm-opt 里的 Codex 评审者），若那个旧目录还在，下一次写入会得到旧代码自己的“项目由更新的插件写过，只读”的报错，不会写错。协调者在它们空闲时关掉，`rl resume` 再按有没有工作重开，重开后用选定的 rl。
+- 在安静时刻之外切换的残余风险：一个已经过了打开数据库这一步的 schema 6 进程（例如正在跑的 `rl task test`，或在临时 checkout 里跑 done check 的 prep 交付），还会按旧规则写一次。这些写入在 schema 7 下仍是格式正确的记录（schema 7 只加可选键），只是带着旧规则的语义：测试期间工作树被改的问题（008）在旧代码里本来就有；验收中的任务由迁移的 revision 围栏挡住（1.5）。这是一次性的切换，用安静时刻来避开，不为它另造机制。
 
 ### 4.4 局限
 
@@ -311,7 +312,7 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
   - contained 交付：主线不动，不打标记。
   - 交付后主线动过：验收照样合并，打 `untested`（`about.commit` 是 M），出现 `merge-check` 待办；在任务工作树里 `rl task test` 通过后，标记判为已满足，待办消失。
   - `follow` 没能快进、主线随后又前进：工作树干净时按待办的说明 detach 到主线再测，待办结束；工作树有改动时待办列出文件、不建议 detach。
-  - 修复分支（从 M 派生、还没合进主线）上测试通过：待办不结束；合进主线、在主线上测过之后才结束。
+  - 修复分支（从 M 派生）上测试通过：合并之前不结束；合并之后，在主线又独立前进过的情况下，待办仍不结束；在合并后的主线提交上测过才结束。
   - 交付的提交通过、M 本身失败（同 tree）：`merge-failed`，不被交付上的通过盖过。
   - 已告知过的 `merge-check` 随后测试失败：变成 `merge-failed`；由别人记下的失败带 `wake` 送到验收人，观察者关闭时也能送到。每种状态下 `rl doctor` 都不报问题。
   - 结果选择：同 tree 的两个提交先通过后失败、设计修订变了但命令不变、job 的结果晚到。
@@ -334,8 +335,10 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
   - `--project` 在子命令前和子命令后两种位置；管道输入的 `run ended` 和状态栏；hook 的事件 JSON 原样送到、只读一次；退出码和 stdout 原样。
   - 转交过的进程再启动一个子 rl（选定的 rl 在此期间变了）：子进程能正常转交，说明防循环的变量没有被继承。
   - 选定的 rl 不可用、不是插件布局、两边都是 `dev`：跑自己，`--json` 输出不受影响。
-  - 只有 `rl start`、`rl upgrade --use-this` 和“记录缺失时的第一个 rl”会写记录。
-  - 观察者：两种启动方式（herdr 窗格、在项目外带 `--project` 前台运行）都能在选定的 rl 变了之后 exec 并保留 `--project`；exec 失败时继续跑；`start → once → resume` 在同一新鲜期内，resume 找到的是常驻观察者；旧式心跳（llm-opt 现在的形状）、pid 被 once 覆盖、窗格已被回收；已经自己 exec 过的观察者不会被 resume 杀掉；替换失败时各命令的交接通知照常。
+  - 只有 `rl start`、`rl upgrade --use-this` 和“记录缺失时第一个会写记录的命令”会写记录；`--read-only` 作为第一个调用时记录仍不存在。
+  - 已选定 A，用 B 执行 `rl upgrade --use-this`：命令不被转交，迁移由 B 做，记录变成 B。
+  - 任务工作树里（`smooth-research.yaml` 被提交、没有 `SMOOTH_RESEARCH_PROJECT`）调用：找到的是主 checkout，跑项目选定的那份，工作树里不出现第二份记录（扩展 `tests/test_setup.py:144` 的工作树测试）。
+  - 观察者：两种启动方式（herdr 窗格、在项目外带 `--project` 前台运行）都能在选定的 rl 变了之后 exec 并保留 `--project`；exec 失败时继续跑；`start → once → resume` 在同一新鲜期内，resume 找到的是常驻观察者；旧式心跳（llm-opt 现在的形状）、pid 被 once 覆盖、窗格已被回收；dist 原地重建后：旧 build 还在跑的观察者被替换，已经 exec 过、还没写下一次心跳的观察者不被替换；替换失败时各命令的交接通知照常。
 - 005：用 llm-opt 三个任务的形状造记录，覆盖表 5.2 的每一行，包括只能从正文解析的旧标记；`rl show RUN-0101` 的注明。
 - 006：RV-a 结束时留下 open finding，RV-b 用 `{"ref": "RV-a#Fn"}` 关闭后，两张 ticket 都有记录，`review_flags` 不再打 `open-findings`，旧标记判为满足；引用别的任务、未结束的轮或从结论评审里关闭，都被拒绝。
 
@@ -353,7 +356,7 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
 - AGENTS.md 原则 2 最后一条改为“例外由用户逐条决定，并写进设计文档的决定记录。目前没有。”，与第 1 节的代码同一个提交。
 - 角色卡（研究者：交付前合主线、测试、初始化子模块；科学家和协调者：合并后补测）、`workflow.md`、`SKILL.md` 里讲验收的部分一起改。
 - 改完重新构建 dist，插件版本升一个次版本号（schema 变了）。
-- 按 4.3 把每个入口换一次：`rl setup --link`；Claude 和 Codex 各自更新插件；llm-opt 在 dist 下执行 `rl upgrade --use-this`；关掉重开已打开的会话。之后 `rl resume` 会替换现在那个旧观察者。
+- 按 4.3 在安静时刻把每个入口换一次：重建 dist；`rl setup --link`；Claude 和 Codex 各自更新插件；llm-opt 在 dist 下执行 `rl upgrade --use-this`；记着旧路径的会话在空闲时关掉重开。之后 `rl resume` 会替换现在那个旧观察者。
 
 ## 9. 待用户决定（llm-opt 本地的事，插件不动）
 
@@ -398,4 +401,14 @@ T-0023 已验收，F14/F15 在记录里仍是 open，它们的 `open-findings` �
 | High：修复分支上的通过会结束 `merge-check`；“任意同 tree 通过”会把 M 上的失败盖过；别人记下的失败送不到；`rl task test` 在活动工作树里跑（llm-opt 008） | 修。只看主线上包含 M 的提交，M 按 `test_state`；失败带 `wake`；`test_state` 先看本提交；`rl task test` 结束时复查 HEAD 和改动，变了就不记录（1.2、1.3） |
 | High：正在运行的 schema 6 验收会在升级后写入 | 修。迁移把验收中任务的 revision 加一作为围栏；新 `Store.write` 在锁内查版本（1.5、8.2） |
 | 其余：旧 attempt 还需要候选分支；`--purpose merge-test` 的解析与查重顺序；已结束的旧 merge-test 没有完成事项；停止键入的事项挡住截止提醒；`submit` 的超时；旧摘要分不出自动验收；交付时打的 `untested` 的满足规则；只恢复记录的快照在 `verify.task_lines` 就失败 | 修（1.4、1.5、2.2、3、5.2、3 末段） |
+
+第三轮（本评审点的最后一轮）：`reports/DOING/code_review/gpt-6.2-astra_83e77ce_recheck_261130-0314.md`，结论 request changes。确认公共准备任务两个中断窗口、M 上失败的优先、旧验收的围栏都已解决。剩下的五条都修了；按“每个评审点最多三轮”，不再复审，留到实现后的代码评审里验证。
+
+| 发现 | 处理 |
+|---|---|
+| High：转交会截走切换选择的那条命令，迁移由旧的那份做；只读调用会创建选择；插件布局的校验会拒绝源码 checkout 的 `plugin/bin/rl` | 修。`rl start` 和 `rl upgrade --use-this` 不转交；只读调用从不写选择；校验按包装脚本自己的找包规则（4.2） |
+| High：llm-opt 的 `smooth-research.yaml` 是提交了的，“找不到才映射主 checkout”会给每个工作树各建一份选择 | 修。直接用包装脚本现有的 `find_project`（先映射再找）（4.2） |
+| High：修复分支合进主线后，分支上之前的测试会被当作主线已测 | 修。之后的提交必须确实当过主线最新提交（其他任务的 `merge_commit`，或测试时记下的主线最新 SHA）（1.3） |
+| High：上线要求关掉会话，正在工作的会话关不了；正在跑的 v6 测试和交付会在迁移后写入 | 修。切换不要求关会话，选安静时刻，旧路径的会话在空闲时重开；残余风险写明（4.3） |
+| Medium：dist 原地重建后再 exec，命令行不变，按命令行判断会误杀已跟上的观察者 | 修。按 `/proc/<pid>/environ` 里的 `SMOOTH_RESEARCH_BUILD` 判断（4.2） |
 
