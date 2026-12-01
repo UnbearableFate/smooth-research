@@ -54,7 +54,7 @@ def types(store: Store, who: str, reports: bool = False) -> list[str]:
 
 
 def worktree(store: Store, tid: str) -> Path:
-    return store.project.worktrees_dir / tid
+    return gitops.worktree_path(store.project, tid)
 
 
 DRAFT = """\

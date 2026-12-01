@@ -103,7 +103,9 @@ def restore(snapshot: str, into: str) -> dict:
                        + ("all verified" if not problems else f"PROBLEMS: {problems}")
                        + (f"\nrecords upgraded from format {version} to {SCHEMA_VERSION}; see rl upgrade"
                           if store.upgraded else "")
-                       + "\nNothing was queried or restarted. Check unknown attempts with your execution tool.\n\n"
+                       + "\nNothing was queried or restarted. Check unknown attempts with your execution tool."
+                       + "\nThis copy continues the project it came from (same project id): running it beside the "
+                         "original in the same repository or workspace is not supported.\n\n"
                        + pack["summary"]}
 
 

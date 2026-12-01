@@ -1,7 +1,8 @@
 """Git for task branches and worktrees, design commits, protected scope and the merge on acceptance (design 6.5).
 
-Every task that is claimed gets the branch sr/T-xxxx and the worktree <project>-worktrees/T-xxxx, made from the
-mainline at that moment. Acceptance merges: a merge commit of the delivered commit and the mainline is made
+Every task that is claimed gets a branch and a worktree <repository>-worktrees/<the branch without sr/>, made from the
+mainline at that moment: the branch is sr/<project id>/T-xxxx for a project made after design 12-01 (D2: a second
+project in the same repository does not meet the first one's branches and directories), sr/T-xxxx for an older one. Acceptance merges: a merge commit of the delivered commit and the mainline is made
 without touching any checkout and the mainline moves to it (a fast-forward of the main checkout); the task branch
 then follows. No test runs at acceptance (llm-opt bugfix design 1.3): the researcher tests in its own worktree
 before delivering, and a merge commit nobody tested is flagged for its acceptor to test. Only the CLI moves the
@@ -81,8 +82,22 @@ def rev(project: Project, ref: str) -> str | None:
     return git(top(project), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False) or None
 
 
-def branch_name(task_id: str) -> str:
-    return f"sr/{task_id}"
+def branch_prefix(project: Project) -> str:
+    """Where the names of this project's task branches begin: its Meta's branch_prefix (sr/<project id>/ for a project
+    made after design 12-01), else sr/ (older projects: their names do not change). A store read it already; this
+    reads it once when no store has (no lock is held then)."""
+    if project.branch_prefix is None:
+        from .store import Store
+        try:
+            with Store(project, "git", read_only=True).read():
+                pass
+        except RLError:
+            project.branch_prefix = "sr/"
+    return project.branch_prefix or "sr/"
+
+
+def branch_name(project: Project, task_id: str) -> str:
+    return branch_prefix(project) + task_id
 
 
 def prefix(project: Project) -> str:
@@ -92,7 +107,8 @@ def prefix(project: Project) -> str:
 
 
 def worktree_path(project: Project, task_id: str) -> Path:
-    return project.worktrees_dir / task_id
+    """<repository>-worktrees/ and the branch's name without its sr/ (the project id's directory, then the task)."""
+    return project.worktrees_dir / branch_name(project, task_id).removeprefix("sr/")
 
 
 def checkout_in(project: Project, task_id: str) -> Path:
@@ -102,7 +118,7 @@ def checkout_in(project: Project, task_id: str) -> Path:
 
 def make_worktree(project: Project, task_id: str) -> tuple[str, Path]:
     """The task's branch and worktree, made from the mainline on first use, then reused."""
-    root, branch = top(project), branch_name(task_id)
+    root, branch = top(project), branch_name(project, task_id)
     path = worktree_path(project, task_id)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -224,7 +240,7 @@ def merge_candidate(project: Project, task_id: str, delivered: str) -> tuple[str
         return None, [x for x in lines[1:] if x.strip()][:20] or [(out.stderr or out.stdout).strip()[-300:]], False
     tree = lines[0].strip()
     commit = git(root, "commit-tree", tree, "-p", delivered, "-p", main, "-m",
-                 f"Merge {mainline(project)} into {branch_name(task_id)} for acceptance of {task_id}")
+                 f"Merge {mainline(project)} into {branch_name(project, task_id)} for acceptance of {task_id}")
     return commit, [], False
 
 
@@ -291,7 +307,7 @@ def only_under(project: Project, base: str, tip: str, allowed: str) -> list[str]
 
 def fork_point(project: Project, task_id: str) -> str | None:
     """Where the task branch left the mainline."""
-    return git(top(project), "merge-base", mainline(project), branch_name(task_id), check=False) or None
+    return git(top(project), "merge-base", mainline(project), branch_name(project, task_id), check=False) or None
 
 
 def tracked_and_committed(project: Project, task_id: str, paths: list[str]) -> list[str]:

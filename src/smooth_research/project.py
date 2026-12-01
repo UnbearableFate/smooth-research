@@ -7,7 +7,7 @@ import json
 import os
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -95,6 +95,7 @@ class Project:
     root: Path
     config: dict
     checkout: Path | None = None
+    branch_prefix: str | None = field(default=None, repr=False, compare=False)  # Meta's, once a store has read it
 
     def __post_init__(self) -> None:
         self.checkout = self.checkout or self.root

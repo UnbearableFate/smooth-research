@@ -362,9 +362,10 @@ class Rules:
         to = decider(t)
         if to != "coordinator" and not any(s["name"] == to and s["status"] == "open" for s in self.sessions):
             to = "coordinator"
+        branch = t.get("branch") or gitops.branch_name(self.project, t["id"])
         self.add(type="cleanup-worktree", to=to, subject=t["id"], ask=f"remove {t['id']}'s worktree if nothing in "
                  "it is needed", cmd=f"git worktree remove {path}", since=t.get("accepted_at") or self.since([t["id"]]),
-                 frm="cli", note=removal_text(t["id"], path))
+                 frm="cli", note=removal_text(t["id"], path, branch))
 
     def researcher_tasks(self) -> None:
         for t in self.tasks:
@@ -1083,7 +1084,8 @@ def merge_check_steps(project, task: dict, m: str) -> str:
         return (f"rl run register --task {tid} --request-id <new id> --purpose design-test --commit {tip[:12]} "
                 f"--minutes N [--resource R], then rl task test {tid} --record pass|fail --attempt <ATT>")
     if not path.is_dir():
-        return (f"its worktree is gone: git worktree add {path} {task.get('branch') or gitops.branch_name(tid)}; "
+        branch = task.get("branch") or gitops.branch_name(project, tid)
+        return (f"its worktree is gone: git worktree add {path} {branch}; "
                 f"git -C {path} checkout --detach {tip[:12]}"
                 + (f"; git -C {path} submodule update --init --recursive" if links else "")
                 + f"; then rl task test {tid} (in {inner})")

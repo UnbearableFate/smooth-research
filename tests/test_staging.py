@@ -16,7 +16,7 @@ import yaml
 from conftest import git
 from flow import ok
 
-from smooth_research import compute
+from smooth_research import compute, gitops
 from smooth_research.project import find_project
 from smooth_research.store import Store
 
@@ -261,7 +261,7 @@ def test_the_host_script_fetches_the_pushed_commit_and_stages_it_from_repo_git(p
     configure(project, tmp_path / "ws", connect="ssh", host="box", jobs="shell", code="git", git_url=str(origin))
     a = register(rl, "a")
     wt = flow.worktree(project, "T-0002")
-    git(wt, "push", "-q", str(origin), "HEAD:refs/heads/sr/T-0002")
+    git(wt, "push", "-q", str(origin), f"HEAD:refs/heads/{gitops.branch_name(project.project, 'T-0002')}")
     [script] = scripts(ok(rl("compute", "steps", "--attempt", a, who=R)))
     done = sh(script)
     assert done.returncode == 0, done.stderr

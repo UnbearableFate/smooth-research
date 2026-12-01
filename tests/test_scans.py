@@ -5,7 +5,7 @@ import flow
 import pytest
 import scans
 
-from smooth_research import inbox, pack, page
+from smooth_research import gitops, inbox, pack, page
 from smooth_research.roles import parse
 
 
@@ -15,7 +15,6 @@ def grow(store, units: int, first: int = 10) -> None:
     cleanup is reported); a hypothesis task of its own past its envelope lines, with an execute task under it that
     holds the usage and a drafted verdict. Each has a run with an ended attempt, its result, a usage record covering
     it and the event of that usage."""
-    root = store.project.worktrees_dir
     with store.write() as tx:
         for n in range(first, first + 4 * units, 4):
             for k, kind in enumerate(("execute", "clean", "hypothesis")):
@@ -26,12 +25,13 @@ def grow(store, units: int, first: int = 10) -> None:
                 if kind in ("execute", "clean"):
                     tx.create("Task", {"id": tid, "title": f"unit {n}", "kind": "execute", "state": "accepted",
                                        "revision": 3, "creator": "scientist-H1", "holder": f"researcher-{tid}",
-                                       "branch": f"sr/{tid}", "worktree": str(root / tid), "delivered_commit": sha,
+                                       "branch": gitops.branch_name(store.project, tid),
+                                       "worktree": str(gitops.worktree_path(store.project, tid)), "delivered_commit": sha,
                                        "merge_commit": sha, "merge_state": "merged",
                                        "flags": [owed] if kind == "execute" else [],
                                        "delivered_at": "2026-12-01T00:00:00+00:00"})
                     tx.link("part_of", tid, "T-0001")
-                    (root / tid).mkdir(parents=True, exist_ok=True)
+                    gitops.worktree_path(store.project, tid).mkdir(parents=True, exist_ok=True)
                     who = f"researcher-{tid}"
                 else:
                     tx.create("Task", {"id": tid, "title": f"hypothesis task {n}", "kind": "hypothesis",

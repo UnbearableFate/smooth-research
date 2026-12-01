@@ -7,6 +7,8 @@ import gitspy
 import pytest
 from test_scans import grow
 
+from smooth_research import gitops
+
 
 @pytest.fixture
 def busy(project, rl):
@@ -16,8 +18,9 @@ def busy(project, rl):
     grow(project, 3)
     with project.write() as tx:  # a researcher's task whose prerequisite was accepted: is its branch behind the mainline?
         tx.create("Task", {"id": "T-0300", "title": "after", "kind": "execute", "state": "active", "revision": 2,
-                           "creator": "scientist-H1", "holder": "researcher-T-0300", "branch": "sr/T-0300",
-                           "worktree": str(project.project.worktrees_dir / "T-0300")})
+                           "creator": "scientist-H1", "holder": "researcher-T-0300",
+                           "branch": gitops.branch_name(project.project, "T-0300"),
+                           "worktree": str(gitops.worktree_path(project.project, "T-0300"))})
         tx.link("depends_on", "T-0300", "T-0010")  # the first grown task: accepted, with its merge commit
     return project
 

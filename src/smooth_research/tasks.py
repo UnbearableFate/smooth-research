@@ -255,7 +255,7 @@ def claim(store: Store, actor: Actor, tid: str) -> dict:
         nxt = []
         if waiting and not task.get("worktree"):
             nxt.append(f"its branch starts before {', '.join(waiting)} is in: when it is accepted, merge the "
-                       f"mainline into {gitops.branch_name(tid)}")
+                       f"mainline into {gitops.branch_name(store.project, tid)}")
         if task.get("worktree"):
             changes = {**_hold(tx, task, actor.name), "revision": task["revision"] + 1,
                        **({"state": "active"} if task["state"] == "blocked" else {})}
@@ -780,7 +780,7 @@ def _after_accept(store: Store, tid: str) -> dict:
                 wake.append(d["creator"])
         elif d.get("holder"):
             nxt.append(f"{d['id']} ({d['holder']}) was started before {tid} was accepted: merge the mainline into "
-                       f"{gitops.branch_name(d['id'])}")
+                       f"{gitops.branch_name(store.project, d['id'])}")
             wake.append(d["holder"])
     if task["kind"] == "hypothesis":
         with store.read() as tx:
@@ -829,12 +829,12 @@ def cleanup_waits(tx: Tx, project, task: dict) -> list[str]:
     return waits
 
 
-def removal_text(tid: str, path) -> str:
+def removal_text(tid: str, path, branch: str) -> str:
     """How an accepted task's worktree is removed, when the records know of nothing left to do there."""
     return (f"{tid}'s worktree {path}: the records know of no merge check, job or result handling left there. "
             f"The acceptor decides whether to remove it: git worktree remove {path} (no --force; it removes "
             f"ignored files such as .venv too; first make sure no session or background process still works "
-            f"there; the branch {gitops.branch_name(tid)} stays). If git refuses (submodules, changes, "
+            f"there; the branch {branch} stays). If git refuses (submodules, changes, "
             "untracked files), look at the worktree and its submodules and keep what is needed")
 
 
@@ -859,7 +859,7 @@ def worktree_hint(store: Store, tid: str) -> list[str]:
         out.append(f"keep {tid}'s worktree {path} for now (the acceptor decides): still to do there: "
                    + "; ".join(waits))
     else:
-        out.append(removal_text(tid, path))
+        out.append(removal_text(tid, path, task.get("branch") or gitops.branch_name(store.project, tid)))
     if read_here:
         out.append(f"registered results read from {tid}'s worktree (keep a copy elsewhere or confirm they are not "
                    f"needed; all {len(read_here)}): " + "; ".join(read_here))
@@ -1089,7 +1089,7 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
     head = gitops.head(store.project, tid)
     bad = gitops.tracked_and_committed(store.project, tid, outputs)
     if bad:
-        raise RLError("INVALID", f"outputs not committed on {gitops.branch_name(tid)}: {', '.join(bad)} (an output "
+        raise RLError("INVALID", f"outputs not committed on {gitops.branch_name(store.project, tid)}: {', '.join(bad)} (an output "
                                  "is recorded at the delivered commit)")
     with store.read() as tx:
         task = tx.require(tid, "Task")
@@ -1113,7 +1113,7 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
     nxt = []
     if tip and gitops.contains(store.project, tip, head) is False:
         nxt.append(f"{head[:12]} does not hold the mainline: the acceptance merges it again and the merge commit is "
-                   f"to be tested then (merge the mainline into {gitops.branch_name(tid)}, rl task test {tid} and "
+                   f"to be tested then (merge the mainline into {gitops.branch_name(store.project, tid)}, rl task test {tid} and "
                    "deliver again to spare that)")
     with store.write() as tx:
         task = tx.require(tid, "Task")

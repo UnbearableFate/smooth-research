@@ -541,7 +541,10 @@ class Store:
         self._ready(self._left(until), until)
         with self._lock(exclusive=False, timeout=self._left(until)), self._open(write=False, until=until) as db, \
                 db.read() as txn:
-            yield Tx(txn, False, self.actor, self.project)
+            tx = Tx(txn, False, self.actor, self.project)
+            if self.project.branch_prefix is None:
+                self.project.branch_prefix = tx.meta().get("branch_prefix") or "sr/"
+            yield tx
 
     @contextmanager
     def write(self, timeout: float | None = None) -> Iterator[Tx]:
@@ -560,6 +563,7 @@ class Store:
                 db.write() as txn:
             tx = Tx(txn, True, self.actor, self.project)
             meta = tx.meta()
+            self.project.branch_prefix = meta.get("branch_prefix") or "sr/"
             found = meta.get("schema_version")
             if isinstance(found, int) and found > SCHEMA_VERSION:  # upgraded by a newer plugin since this one looked
                 raise RLError("UNSUPPORTED", f"this project was upgraded by a newer smooth-research meanwhile (record "
