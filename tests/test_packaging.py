@@ -17,6 +17,17 @@ build_plugins = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build_plugins)
 
 
+def copy_sources(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in build_plugins.PACKAGE_FILES:
+        if (REPO / name).is_file():
+            shutil.copy2(REPO / name, repo / name)
+    for name in (".claude-plugin", ".agents", "src", "plugin", "hosts"):
+        shutil.copytree(REPO / name, repo / name, ignore=shutil.ignore_patterns("__pycache__"))
+    return repo
+
+
 @pytest.fixture(scope="module")
 def built(tmp_path_factory):
     out = tmp_path_factory.mktemp("dist")
@@ -40,13 +51,7 @@ def test_the_claude_and_codex_builds_of_one_tree_share_the_source_part_of_their_
     claude, codex = (records[t]["build_id"].split("-") for t in ("claude", "codex"))
     assert claude[0] == codex[0] and claude[1] != codex[1]  # rl reads a project both use as unchanged
     assert (out / "codex/plugins/smooth-research/.build-id").read_text().strip() == records["codex"]["build_id"]
-    repo = tmp_path / "repo"  # a copy of the sources, to change one file at a time
-    repo.mkdir()
-    for name in build_plugins.PACKAGE_FILES:
-        if (REPO / name).is_file():
-            shutil.copy2(REPO / name, repo / name)
-    for name in (".claude-plugin", ".agents", "src", "plugin", "hosts"):
-        shutil.copytree(REPO / name, repo / name, ignore=shutil.ignore_patterns("__pycache__"))
+    repo = copy_sources(tmp_path)  # a copy of the sources, to change one file at a time
     host = repo / "hosts/claude/skills/smooth-research/references/host.md"
     host.write_text(host.read_text() + "\nOne more host note.\n")
     again = {r["target"]: r["build_id"] for r in build_plugins.build(["claude", "codex"], tmp_path / "dist", repo)}
@@ -90,3 +95,57 @@ def test_identifier_normalization():
     assert literature.normalize("https://doi.org/10.1000/XYZ.1.") == {"doi": "10.1000/xyz.1"}
     with pytest.raises(RLError):
         literature.normalize("not an id")
+
+
+def tree_digest(root: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_every_build_has_a_directory_of_its_own_that_later_builds_leave_alone(tmp_path):
+    """Design 2026-12-01, H10: dist/<host> links to the current build, which never changes once made, so a project's
+    pin names the build itself, and an older build stays where a project, a rollback or a printed script may use it."""
+    repo, out = copy_sources(tmp_path), tmp_path / "dist"
+    first = {r["target"]: r for r in build_plugins.build(["claude", "codex"], out, repo)}
+    link = out / "claude"
+    assert link.is_symlink() and (link / "BUILD.json").is_file()
+    first_dir = link.resolve()
+    assert first_dir == out / ".builds" / f"claude-{first['claude']['build_id']}"
+    before = tree_digest(first_dir)
+    rl = first_dir / "plugins/smooth-research/bin/rl"
+    assert rl.is_file() and (link / "plugins/smooth-research/bin/rl").resolve() == rl  # the link path reaches it
+    (repo / "src/smooth_research/store.py").write_text((repo / "src/smooth_research/store.py").read_text() + "\n")
+    second = {r["target"]: r for r in build_plugins.build(["claude", "codex"], out, repo)}
+    assert second["claude"]["build_id"] != first["claude"]["build_id"]
+    assert link.resolve() == out / ".builds" / f"claude-{second['claude']['build_id']}"  # the link moved on
+    assert tree_digest(first_dir) == before and rl.is_file()  # the first build is as it was, usable by its pin
+    assert sorted(p.name for p in (out / ".builds").iterdir()) == sorted(
+        f"{t}-{r['build_id']}" for r in (*first.values(), *second.values()) for t in [r["target"]])
+    again = {r["target"]: r for r in build_plugins.build(["claude", "codex"], out, repo)}  # the same sources
+    assert again["claude"]["build_id"] == second["claude"]["build_id"]
+    assert len(list((out / ".builds").iterdir())) == 4  # no new directory for an equal build
+    assert not any(p.name.startswith((".build-", ".claude.link", ".codex.link")) for p in out.iterdir())
+
+
+def test_a_dist_directory_of_the_earlier_layout_becomes_a_build_of_its_own(tmp_path):
+    repo, out = copy_sources(tmp_path), tmp_path / "dist"
+    [old] = build_plugins.build(["claude"], out, repo)
+    # the earlier layout: the build itself is dist/claude
+    kept = out / ".builds" / f"claude-{old['build_id']}"
+    (out / "claude").unlink()
+    kept.rename(out / "claude")
+    (out / ".builds").rmdir()
+    before = tree_digest(out / "claude")
+    (repo / "src/smooth_research/store.py").write_text((repo / "src/smooth_research/store.py").read_text() + "\n")
+    [new] = build_plugins.build(["claude"], out, repo)
+    assert (out / "claude").is_symlink() and (out / "claude").resolve().name == f"claude-{new['build_id']}"
+    assert tree_digest(out / ".builds" / f"claude-{old['build_id']}") == before  # the old one was moved, not changed
+
+
+def test_a_failed_build_leaves_the_current_link_alone(tmp_path):
+    repo, out = copy_sources(tmp_path), tmp_path / "dist"
+    [good] = build_plugins.build(["claude"], out, repo)
+    (repo / "hosts/claude/skills/smooth-research/SKILL.md").write_text("{{no_such_placeholder}}\n")
+    with pytest.raises(ValueError):
+        build_plugins.build(["claude"], out, repo)
+    assert (out / "claude").resolve().name == f"claude-{good['build_id']}"
+    assert not any(p.name.startswith(".build-") for p in out.iterdir())

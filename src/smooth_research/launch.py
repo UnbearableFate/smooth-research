@@ -17,7 +17,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from . import adapters, herdr, usage
+from . import adapters, herdr, switch, usage
 from .project import ENV_CHECKOUT, ENV_PROJECT, agent_args
 from .roles import ENV_SESSION
 from .store import Store
@@ -159,9 +159,24 @@ def unusable(rl: str) -> str | None:
     return None
 
 
+def pin_format(rl: str) -> int:
+    """The storage format of the records the bin/rl at rl writes: its records_format= line near the top; a launcher
+    without one (0.7.0 and before) writes format 1."""
+    try:
+        with open(rl, encoding="utf-8", errors="replace") as source:
+            for _, line in zip(range(80), source):
+                found = re.match(r"records_format=(\d+)\b", line)
+                if found:
+                    return int(found.group(1))
+    except OSError:
+        pass
+    return 1
+
+
 def read_pin(project) -> tuple[str | None, str | None]:
     """(the rl the project chose, None) when usable; (None, why not) when the file is there but unusable; (None,
-    None) when there is none."""
+    None) when there is none. A pin that writes an older storage format than the project's records (research/state/
+    rl-format) cannot open them: it is unusable (design 2026-12-01, 2.2, rule 4)."""
     try:
         rl = pin_path(project).read_text().splitlines()[0].strip()
     except (OSError, IndexError):
@@ -169,6 +184,9 @@ def read_pin(project) -> tuple[str | None, str | None]:
     if not rl:
         return None, None
     why = unusable(rl)
+    if not why and (mine := pin_format(rl)) < (theirs := switch.read_format(project)):
+        why = (f"{rl} writes records in format {mine} and cannot open this project's, which are in format {theirs} "
+               "(LatticeDB 0.18)")
     return (None, why) if why else (rl, None)
 
 
@@ -177,16 +195,62 @@ def write_pin(project, rl: str) -> None:
     atomic_write(pin_path(project), (rl + "\n").encode())
 
 
-def ensure_pin(project) -> str | None:
-    """A command that writes records: when the project has no usable choice yet, this rl becomes it."""
+def _earlier(project) -> bytes | None:
+    try:
+        return pin_path(project).read_bytes()
+    except OSError:
+        return None
+
+
+def put_back(project, earlier: bytes | None) -> None:
+    """The pin as it was (no file if there was none), after a transaction that should have recorded its change
+    did not commit."""
+    from .util import atomic_write
+    if earlier is None:
+        pin_path(project).unlink(missing_ok=True)
+    else:
+        atomic_write(pin_path(project), earlier)
+
+
+def choose(store, rl: str, because: str, only_unusable: bool = False) -> str | None:
+    """The project runs on rl from now on: the pin and a project.rl event in one write transaction, so a pin
+    change is always recorded, and put back when the transaction does not commit. only_unusable: only when there is no
+    usable choice (read again under the lock). Returns what the event said, None when nothing was changed."""
+    project = store.project
+    earlier = _earlier(project)
+    try:
+        with store.write() as tx:
+            before, why = read_pin(project)
+            if only_unusable and before:
+                return None
+            note = (f"the project runs on {rl} (build {rl_build(rl)}), {because}"
+                    + (f"; before: {before}" if before and before != rl else "")
+                    + (f"; its earlier choice was not usable: {why}" if why else ""))
+            write_pin(project, rl)
+            tx.event("project.rl", None, note)
+    except BaseException:
+        put_back(project, earlier)
+        raise
+    return note
+
+
+def ensure_pin(store) -> str | None:
+    """A command that wrote records: when the project has no usable choice yet, this rl becomes it. Read first
+    without the lock (nearly always the answer); a choice that exists but cannot be used (too old for the records'
+    format, or gone) is replaced under the records' write lock and recorded (project.rl); none at all is simply
+    written, as before. Raises what went wrong: the caller says it as a warning and the next command that writes
+    tries again."""
+    project = store.project
     rl = own_rl()
     if rl is None or unusable(rl) or read_pin(project)[0]:
         return None
-    try:
-        write_pin(project, rl)
-    except OSError:
+    if not pin_path(project).exists():
+        with store._lock(exclusive=True):  # as every pin writer: the records' write lock
+            if not read_pin(project)[0] and not pin_path(project).exists():
+                write_pin(project, rl)
+                return rl
         return None
-    return rl
+    return rl if choose(store, rl, "the project's earlier choice could not be used", only_unusable=True) else None
 
 
 def differs(rl_a: str, build_a: str, rl_b: str, build_b: str) -> bool:

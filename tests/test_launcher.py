@@ -1,0 +1,343 @@
+"""The launcher's choice of environment and its build locks (design 2026-12-01, 2.2 rules 1-3, H2, H3, H5).
+
+The project's own environment serves one build only: the one the project chose, once its records are in that build's
+storage format; a source checkout's environment holds dependencies only and its code comes from its own src/; a
+dependency stamp is not proof of the library a process loads; a build lock leaves nothing behind when the process is
+killed; a hook never ends in exit 2. The environments are stand-ins and uv is a fake that logs its calls (lab.py)."""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from lab import ENGINE, Lab
+
+pytestmark = pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock (util-linux)")
+
+
+@pytest.fixture
+def lab(tmp_path):
+    return Lab(tmp_path)
+
+
+def where(lines) -> str:
+    """Which environment ran the command (the stand-in says it)."""
+    [ran] = lines
+    return ran["env"]
+
+
+# -- rule 1: whose records the project's environment may be under ------------------------------------------------
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("records, no choice yet", "plugin"),
+    ("records in format 1 under a choice of this build (rebuilt in place)", "plugin"),
+    ("records in format 2 under a choice of this build", "project"),
+    ("records in format 2 under a choice of another build of the same source", "project"),
+    ("records in format 2, no choice", "plugin"),
+    ("no records yet", "project"),
+])
+def test_the_projects_environment_serves_only_the_chosen_build_once_its_records_are_in_its_format(lab, case, expected):
+    this, sibling = lab.plugin("this", "aaaa-claude"), lab.plugin("sibling", "aaaa-codex")
+    lab.own_env()
+    if case.startswith("records, no"):
+        lab.records()
+    elif "format 1" in case:
+        lab.records(marker=1)
+        lab.pin(this)
+    elif "format 2 under a choice of this" in case:
+        lab.records(marker=2)
+        lab.pin(this)
+    elif "another build" in case:
+        lab.records(marker=2)
+        lab.pin(sibling)
+    elif "no choice" in case:
+        lab.records(marker=2)
+    done, lines = lab.run(this, "status")
+    assert done.returncode == 0, done.stderr
+    assert where(lines) == expected, case
+
+
+def test_a_project_without_its_own_environment_runs_on_the_plugin(lab):
+    this = lab.plugin("this", "aaaa-1")
+    lab.records(marker=2)
+    lab.pin(this)
+    done, lines = lab.run(this, "status")
+    assert where(lines) == "plugin"
+
+
+def test_a_stale_environment_is_not_read_with_read_only_and_the_plugin_serves_instead(lab):
+    this = lab.plugin("this", "aaaa-1")
+    lab.fake_uv()
+    lab.records(marker=2)
+    lab.pin(this)
+    lab.own_env(stamped=False)  # the dependencies changed: the stamp is not the plugin's
+    done, lines = lab.run(this, "--read-only", "status")
+    assert where(lines) == "plugin" and "--read-only" in done.stderr and "not updated" in done.stderr
+    assert lab.uv_calls() == []  # nothing was added to the project
+
+
+def test_init_and_setup_leave_the_environment_of_a_project_whose_records_they_do_not_run_yet(lab):
+    this = lab.plugin("this", "aaaa-1")
+    log = lab.fake_uv()
+    lab.records(marker=1)
+    lab.own_env()
+    done, lines = lab.run(this, "init")
+    assert where(lines) == "plugin" and lab.uv_calls() == []
+    done, _ = lab.run(this, "setup")
+    assert done.returncode == 0 and "was left as it is" in done.stderr
+    assert [c for c in lab.uv_calls() if c[0] == "add"] == []  # the plugin's environment only
+    # chosen and in the format: setup rebuilds it too
+    lab.records(marker=2)
+    lab.pin(this)
+    done, _ = lab.run(this, "setup")
+    assert "project environment ready" in done.stdout and [c for c in lab.uv_calls() if c[0] == "add"]
+
+
+def test_init_dir_finds_the_project_of_the_directory_it_makes_not_the_one_it_is_called_from(lab, tmp_path):
+    a, b = lab.plugin("a", "aaaa-1"), lab.plugin("b", "bbbb-1")
+    lab.fake_uv()
+    other = tmp_path / "other"
+    (other / "research" / "state").mkdir(parents=True)
+    (other / "smooth-research.yaml").write_text("{}\n")
+    (other / "research" / "state" / "research.lattice").write_bytes(b"x")
+    (other / "research" / "state" / "rl").write_text(b + "\n")  # the other project is started and chose b
+    lab.pin(a)  # the current project chose a
+    done, lines = lab.run(b, "init", "--dir", str(other))  # called as b, from inside the project that chose a
+    assert done.returncode == 0, done.stderr
+    assert lines[0]["rl"] == b and lines[0]["arrived"] == ""  # the other project's own choice is b: no forwarding to a
+    done, lines = lab.run(a, "init", "--dir", str(other))  # called as a: forwarded to b, the other project's choice
+    assert lines[0]["rl"] == b and lines[0]["arrived"] == a
+
+
+def test_start_goes_to_the_choice_of_a_started_project_and_runs_here_in_a_new_one(lab, tmp_path):
+    a, b = lab.plugin("a", "aaaa-1"), lab.plugin("b", "bbbb-1")
+    lab.pin(b)
+    _, [ran] = lab.run(a, "start", "--plan", "plan.md")  # no records yet: nothing to hand over to
+    assert ran["rl"] == a and ran["arrived"] == ""
+    lab.records(marker=2)
+    _, [ran] = lab.run(a, "start", "--plan", "plan.md")  # started: the choice runs it
+    assert ran["rl"] == b and ran["arrived"] == a
+    _, [ran] = lab.run(a, "upgrade", "--use-this")  # the one command that changes the choice runs where it is called
+    assert ran["rl"] == a and ran["arrived"] == ""
+
+
+def test_a_choice_that_writes_an_older_storage_format_than_the_records_is_not_forwarded_to(lab):
+    new, old = lab.plugin("new", "nnnn-1"), lab.plugin("old", "oooo-1")
+    text = Path(old).read_text()
+    assert text.count("records_format=2") == 1
+    Path(old).write_text(text.replace("records_format=2", "records_format=1"))  # a launcher of 0.7.0 has no line at all
+    lab.records(marker=2)
+    lab.pin(old)
+    _, [ran] = lab.run(new, "status")
+    assert ran["rl"] == new and ran["arrived"] == ""
+    Path(old).write_text(text)  # a choice of this storage format is followed
+    _, [ran] = lab.run(new, "status")
+    assert ran["rl"] == old and ran["arrived"] == new
+
+
+def test_the_path_link_does_not_forward_to_a_choice_that_cannot_open_the_records(lab, tmp_path):
+    chosen, installed = lab.plugin("chosen", "cccc-1"), lab.plugin("inst", "iiii-1")
+    bin_dir = tmp_path / "bin"
+    env = {"SMOOTH_RESEARCH_BIN": str(bin_dir)}
+    assert lab.run(installed, "setup", "--link", **env)[0].returncode == 0
+    link = str(bin_dir / "rl")
+    lab.pin(chosen)
+    lab.records(marker=2)
+    _, [ran] = lab.run(link, "status", **env)
+    assert ran["rl"] == chosen  # a choice that opens format 2
+    text = Path(chosen).read_text()
+    Path(chosen).write_text(text.replace("records_format=2", "records_format=1"))
+    _, [ran] = lab.run(link, "status", **env)  # not the old choice: the plugin that wrote the link runs it
+    assert ran["build"] == "iiii-1" and ran["arrived"] == ""
+
+
+# -- rule 2: the library in the environment is the one this build locks ----------------------------------------------
+
+
+def test_a_matching_stamp_is_not_enough_the_library_installed_must_be_the_locked_one(lab):
+    this = lab.plugin("this", "aaaa-1")
+    lab.fake_uv()
+    lab.records(marker=2)
+    lab.pin(this)
+    lab.own_env(engine="0.15.0")  # the stamp says rl's dependencies, the environment holds the old library
+    done, lines = lab.run(this, "status")
+    assert done.returncode == 0 and where(lines) == "project"
+    assert [c[0] for c in lab.uv_calls()] == ["add"]  # updated first, with the dependencies of this build
+    assert any(a.startswith("latticedb==") for a in lab.uv_calls()[0])
+    done, lines = lab.run(this, "status")  # now it is the locked one: nothing to update
+    assert [c[0] for c in lab.uv_calls()] == ["add"]
+
+
+def test_an_environment_that_has_the_locked_library_is_used_without_uv(lab):
+    this = lab.plugin("this", "aaaa-1")
+    lab.fake_uv()
+    lab.records(marker=2)
+    lab.pin(this)
+    lab.own_env()
+    done, lines = lab.run(this, "status")
+    assert where(lines) == "project" and lab.uv_calls() == []
+
+
+# -- H3: uv add fails ------------------------------------------------------------------------------------------------
+
+
+def test_when_uv_add_fails_the_command_runs_on_the_plugins_environment_with_a_warning(lab):
+    this = lab.plugin("this", "aaaa-1")
+    lab.fake_uv()
+    lab.records(marker=2)
+    lab.pin(this)
+    lab.own_env(stamped=False)
+    done, lines = lab.run(this, "status", FAKE_UV_FAIL="add")
+    assert done.returncode == 0 and where(lines) == "plugin"
+    assert "uv add" in done.stderr and "failed" in done.stderr and "runs on the plugin's environment" in done.stderr
+
+
+def test_init_does_not_run_without_the_environment_it_exists_to_make(lab):
+    this = lab.plugin("this", "aaaa-1")
+    lab.fake_uv()
+    lab.own_env(stamped=False)
+    done, lines = lab.run(this, "init", FAKE_UV_FAIL="add")
+    assert done.returncode == 1 and lines == [] and "uv add" in done.stderr
+
+
+# -- rule 3: source checkouts -----------------------------------------------------------------------------------------
+
+
+def test_two_source_checkouts_run_their_own_code_each_on_the_dependencies_of_their_own_lock(lab):
+    a, b = lab.plugin("a"), lab.plugin("b")  # no .build-id: source checkouts, their lock files differ
+    _, [ran_a] = lab.run(a, "status")
+    _, [ran_b] = lab.run(b, "status")
+    assert ran_a["src"] == str(Path(a).parent.parent / "src") and ran_b["src"] == str(Path(b).parent.parent / "src")
+    envs = sorted(p.name for p in lab.home.iterdir() if p.name.startswith("env-dev-"))
+    assert len(envs) == 2
+
+
+def test_a_source_checkouts_environment_is_rebuilt_when_its_lock_file_changed(lab):
+    a = lab.plugin("a")
+    lab.fake_uv()
+    root = Path(a).parent.parent
+    (root / "uv.lock").write_text("# a new lock\n")  # the checkout moved on: no environment for this lock yet
+    done, lines = lab.run(a, "status")
+    assert done.returncode == 0 and where(lines) == "plugin"
+    sync = [c for c in lab.uv_calls() if c[0] == "sync"]
+    assert len(sync) == 1 and "--no-install-project" in sync[0] and "--no-editable" not in sync[0]
+    env = next(p for p in lab.home.iterdir() if p.name.startswith("env-dev-") and (p / "uv.lock").read_text() == "# a new lock\n")
+    assert (env / ".ready").exists()
+    done, lines = lab.run(a, "status")  # the same lock: nothing to build again
+    assert len([c for c in lab.uv_calls() if c[0] == "sync"]) == 1
+
+
+# -- H2: build locks leave nothing behind ----------------------------------------------------------------------------
+
+
+def test_a_builder_killed_mid_build_leaves_no_lock_and_the_next_command_builds_at_once(lab):
+    this = lab.plugin("this", "zzzz-1")
+    shutil.rmtree(lab.home / "env-zzzz-1")  # no environment yet: the first command builds it
+    lab.fake_uv()
+    first = subprocess.Popen([this, "status"], cwd=lab.project, env={**lab.env, "FAKE_UV_SLEEP": "30",
+                                                                   "FAKE_UV_SLEEP_ON": "sync"},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not any(c[0] == "sync" for c in lab.uv_calls()):
+        time.sleep(0.05)
+    assert any(c[0] == "sync" for c in lab.uv_calls())
+    os.killpg(first.pid, signal.SIGKILL)  # the build, the launcher and everything it started
+    first.wait()
+    started = time.monotonic()
+    done, lines = lab.run(this, "status")
+    assert done.returncode == 0 and where(lines) == "plugin"
+    assert time.monotonic() - started < 10  # not 600 seconds of silence
+    assert len([c for c in lab.uv_calls() if c[0] == "sync"]) == 2
+
+
+def test_a_second_command_waits_for_a_build_in_progress_and_uses_its_result(lab):
+    this = lab.plugin("this", "zzzz-1")
+    shutil.rmtree(lab.home / "env-zzzz-1")
+    lab.fake_uv()
+    first = subprocess.Popen([this, "status"], cwd=lab.project, env={**lab.env, "FAKE_UV_SLEEP": "2",
+                                                                   "FAKE_UV_SLEEP_ON": "sync"},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not any(c[0] == "sync" for c in lab.uv_calls()):
+        time.sleep(0.05)
+    done, lines = lab.run(this, "status")  # comes while the first still builds: waits, then runs on what it built
+    assert done.returncode == 0 and where(lines) == "plugin" and "waiting for the build in progress" in done.stderr
+    first.communicate()
+    assert len([c for c in lab.uv_calls() if c[0] == "sync"]) == 1  # built once
+
+
+def tools_without_flock(tmp_path: Path) -> Path:
+    """A PATH of the tools the launcher needs, without flock (macOS has none)."""
+    bin_dir = tmp_path / "noflock"
+    bin_dir.mkdir()
+    for tool in ("sh", "sed", "awk", "cat", "cksum", "cut", "dirname", "basename", "grep", "mkdir", "rm", "sleep",
+                 "uname", "date", "cmp", "cp", "tail", "head", "git", "python3", "env", "printf", "ls", "true",
+                 "tr", "uniq", "sort", "touch", "wc", "mv", "readlink", "id", "hostname", "kill"):
+        found = shutil.which(tool)
+        if found:
+            (bin_dir / tool).symlink_to(found)
+    return bin_dir
+
+
+def test_without_flock_two_takers_of_a_dead_holders_lock_both_say_how_to_remove_it_and_take_nothing(lab, tmp_path):
+    this = lab.plugin("this", "zzzz-1")
+    shutil.rmtree(lab.home / "env-zzzz-1")
+    lab.fake_uv()
+    bin_dir = tools_without_flock(tmp_path)
+    fake = lab.tmp / "fakebin"
+    env = {**lab.env, "PATH": f"{fake}:{bin_dir}"}
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    lock = lab.home / "env-zzzz-1.building"
+    lock.mkdir(parents=True)
+    host = subprocess.run(["uname", "-n"], capture_output=True, text=True).stdout.strip()
+    (lock / "holder").write_text(f"{host} pid {dead.pid} since long ago\n")
+    procs = [subprocess.Popen([this, "status"], cwd=lab.project, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) for _ in range(2)]
+    for proc in procs:
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 3 and f"process {dead.pid}" in err and "rm -r" in err and "has ended" in err, err
+    assert lock.is_dir() and not any(c[0] == "sync" for c in lab.uv_calls())  # neither took it over
+
+
+# -- H5: a hook is never told to block --------------------------------------------------------------------------------
+
+
+def test_a_hook_whose_command_exits_2_ends_with_an_empty_answer_and_exit_0(lab):
+    this = lab.plugin("this", "aaaa-1")
+    done, _ = lab.run(this, "hook", "stop", "--host", "claude", stdin="{}", FAKE_EXIT="2")
+    assert done.returncode == 0 and done.stdout.strip().splitlines()[-1] == "{}"
+    done, _ = lab.run(this, "status", FAKE_EXIT="2")  # any other command keeps its exit code
+    assert done.returncode == 2
+    done, _ = lab.run(this, "hook", "stop", "--host", "claude", stdin="{}", FAKE_EXIT="1")
+    assert done.returncode == 1  # only the code a host reads as "block" is turned
+
+
+def test_a_hook_that_cannot_find_uv_is_not_a_block_either(lab, tmp_path):
+    this = lab.plugin("this", "yyyy-1")
+    shutil.rmtree(lab.home / "env-yyyy-1")
+    bin_dir = tools_without_flock(tmp_path)
+    (bin_dir / "flock").unlink(missing_ok=True)
+    env = {**lab.env, "PATH": str(bin_dir)}
+    done = subprocess.run([this, "hook", "stop"], cwd=lab.project, env=env, input="{}", capture_output=True, text=True)
+    assert done.returncode == 0 and done.stdout.strip() == "{}"
+    # and a hook that arrives with the arguments of an older manifest is parsed by this build's launcher untouched
+    done, [ran] = lab.run(lab.plugin("again", "aaaa-2"), "hook", "session-start", "--host", "codex", stdin="{}")
+    assert ran["args"] == ["hook", "session-start", "--host", "codex"]
+
+
+def test_a_plugin_reached_through_a_link_names_the_build_itself_not_the_link(lab, tmp_path):
+    """H10: dist/<host> is a link to the current build; what a pin and the commands printed for agents hold is the
+    resolved path of the build, which never changes."""
+    real = lab.plugin("builds/real", "aaaa-1")
+    link = tmp_path / "link-to-the-build"
+    link.symlink_to(Path(real).parent.parent)
+    done, [ran] = lab.run(str(link / "bin" / "rl"), "status")
+    assert ran["rl"] == str(Path(real).resolve()) and "link-to-the-build" not in ran["rl"]

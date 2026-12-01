@@ -10,28 +10,52 @@
 # rl's own code comes from this plugin (src/) and is never installed into the project. When a plugin update
 # changes rl's dependencies, the first command updates the project's (uv add; commit pyproject.toml and uv.lock).
 #
-# Outside a research project (a session hook elsewhere, the status line) and in a project made before projects
-# had an environment of their own (`rl init` there gives it one), rl runs on the plugin's environment: built
-# with uv from the plugin's pinned package, one per plugin build, by the first command that needs it (the
-# session-start hook starts that in the background; `rl setup` rebuilds it). Builds run one at a time.
+# The project's environment serves one build only (design 2026-12-01, 2.2, rules 1-3): the one the project chose
+# (research/state/rl) once the records are in this build's storage format (research/state/rl-format = records_format
+# below). Until then, and for a project that chose nothing yet, the records are opened and switched by this plugin's own
+# environment, so no launcher changes the project's environment under records an older rl still opens. The project's
+# environment counts as ready when its dependency stamp matches and the library it holds is the version this build
+# locks (read from its dist-info). When `uv add` cannot make it ready, the command runs on the plugin's environment.
+#
+# Outside a research project (a session hook elsewhere, the status line) and in a project that does not run on
+# its own environment, rl runs on the plugin's environment: built with uv from the plugin's pinned package, one per
+# plugin build, by the first command that needs it (the session-start hook starts that in the background; `rl setup`
+# rebuilds it). A source checkout has no build id: its environment holds only the dependencies of its uv.lock (one
+# per lock file), and its code is loaded from its own src/. Builds run one at a time (a file lock the system
+# releases when the process ends).
 # `rl setup --link` writes ~/.local/bin/rl, which runs the installed plugin's rl, so `rl` works in any terminal.
 #
 # A project runs on one rl: the one it chose in research/state/rl (rl start, rl upgrade --use-this, else the first
 # command that writes records). Every bin/rl and the link forward to it before doing anything (below).
 set -eu
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# a hook never ends in exit 2, which a host reads as "block": this script runs again as a child, and a 2 becomes {}
+if [ "${1-}" = hook ] && [ -z "${SMOOTH_RESEARCH_HOOK_GUARD-}" ]; then
+  guarded=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/rl
+  SMOOTH_RESEARCH_HOOK_GUARD=1 "$guarded" "$@" && exit 0 || code=$?
+  [ "$code" -eq 2 ] && { echo '{}'; exit 0; }
+  exit "$code"
+fi
+unset SMOOTH_RESEARCH_HOOK_GUARD
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)  # resolved: a pin and the commands printed for agents name the build itself
 root=$(dirname -- "$here")
 package=$root
 [ -f "$package/pyproject.toml" ] || package=$(dirname -- "$root")  # source checkout: plugin/ inside the repo
 build=$(cat "$root/.build-id" 2>/dev/null || echo dev)
+records_format=2  # the storage format of the records this build writes (LatticeDB 0.18): src/smooth_research/schema.py
 home=${SMOOTH_RESEARCH_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/smooth-research}
-env_dir="$home/env-$build"
+if [ "$build" = dev ]; then  # a source checkout: one environment per lock file, holding only the dependencies
+  lock_sum=$(cksum < "$package/uv.lock" 2>/dev/null | cut -d' ' -f1)
+  env_dir="$home/env-dev-${lock_sum:-nolock}"
+else
+  env_dir="$home/env-$build"
+fi
 SMOOTH_RESEARCH_RL="$here/rl"
 SMOOTH_RESEARCH_BUILD=$build
 export SMOOTH_RESEARCH_RL SMOOTH_RESEARCH_BUILD
 # rl's dependencies (one quoted entry per line of the dependencies list) and lowest Python, from its package
 deps=$(awk '/^dependencies = \[/ { on = 1; next } on && /^\]/ { exit }
             on && match($0, /"[^"]+"/) { print substr($0, RSTART + 1, RLENGTH - 2) }' "$package/pyproject.toml")
+declared_engine=$(printf '%s\n' "$deps" | sed -n 's/^latticedb==//p')  # the records library version this build locks
 min_python=$(sed -n 's/^requires-python = ">=\([0-9][0-9.]*\)".*/\1/p' "$package/pyproject.toml")
 default_python=3.13
 # what uv init writes to .gitignore when it creates the git repository itself (it writes none inside one)
@@ -78,10 +102,14 @@ flag() {  # option $1 is among the remaining arguments
   return 1
 }
 
-find_project() {  # the research project of this command: --project, $SMOOTH_RESEARCH_PROJECT, else the nearest
+find_project() {  # the research project of this command: --project (rl init: --dir, the directory it makes the
+  # project of, resolved before anything is forwarded), $SMOOTH_RESEARCH_PROJECT, else the nearest
   # directory with smooth-research.yaml above the working directory, looked up in the main checkout when the
   # working directory is in a linked git worktree (a researcher's)
   if p=$(option --project "$@"); then (CDPATH= cd -- "$p" 2>/dev/null && pwd -P); return; fi
+  if [ "$(subcommand "$@" || true)" = init ] && p=$(option --dir "$@"); then
+    (CDPATH= cd -- "$p" 2>/dev/null && pwd -P); return
+  fi
   if [ -n "${SMOOTH_RESEARCH_PROJECT-}" ]; then (CDPATH= cd -- "$SMOOTH_RESEARCH_PROJECT" 2>/dev/null && pwd -P); return; fi
   d=$(pwd -P)
   g=$d
@@ -109,10 +137,12 @@ subcommand() {  # the command word among the arguments (global options may come 
   return 1
 }
 
-forwardable() {  # every command goes to the rl the project chose, except the ones that choose it or make it:
-  # rl start and rl upgrade --use-this run on the rl called (it also upgrades the records), init and setup too
+forwardable() {  # every command goes to the rl the project chose, except the ones that choose it or make it: rl
+  # start and rl init of a project that has no records yet make them, setup and rl upgrade --use-this run on the rl
+  # called (it also upgrades the records); in a started project start and init go to its rl like the rest
   case $(subcommand "$@" || true) in
-    start|init|setup) return 1 ;;
+    setup) return 1 ;;
+    start|init) fp=$(find_project "$@") && [ -f "$fp/research/state/research.lattice" ] || return 1 ;;
     upgrade) if flag --use-this "$@"; then return 1; fi ;;
   esac
   return 0
@@ -120,7 +150,8 @@ forwardable() {  # every command goes to the rl the project chose, except the on
 
 pinned_rl() {  # the bin/rl the project of this command chose (research/state/rl), when it is a plugin's bin/rl:
   # executable, with its package where bin/rl looks for it (the directory above bin/ holds pyproject.toml, else
-  # the one above that, as in a source checkout's plugin/)
+  # the one above that, as in a source checkout's plugin/), and one that writes the storage format the records are in
+  # (research/state/rl-format, none: 1; the pin's records_format= line, none: 1): an older one cannot open them
   pp=$(find_project "$@") || return 1
   pin=$(sed -n 1p "$pp/research/state/rl" 2>/dev/null) || return 1
   [ -n "$pin" ] && [ -f "$pin" ] && [ -x "$pin" ] || return 1
@@ -128,6 +159,9 @@ pinned_rl() {  # the bin/rl the project of this command chose (research/state/rl
   pk=$pr
   [ -f "$pk/pyproject.toml" ] || pk=$(dirname -- "$pr")
   [ -f "$pk/src/smooth_research/cli.py" ] || return 1
+  want=$(sed -n '1s/^\([0-9][0-9]*\).*/\1/p' "$pp/research/state/rl-format" 2>/dev/null) || want=
+  has=$(sed -n 's/^records_format=\([0-9][0-9]*\).*/\1/p' "$pin" 2>/dev/null | sed -n 1p) || has=
+  [ "${has:-1}" -ge "${want:-1}" ] || return 1
   printf '%s\n' "$pin"
 }
 # <<< finding the project and its rl
@@ -141,52 +175,119 @@ at_least() {  # version $1 >= version $2 (major.minor)
 # Before anything else (no environment is checked or built, stdin is not read): a command in a project that chose
 # another rl, of other code, goes to that rl with its arguments as they are. SMOOTH_RESEARCH_FORWARDED_FROM says it
 # came that way; it is read here and removed at once, so no child process inherits it, and a command that came that
-# way is never sent on again. The CLI reads where it came from once (SMOOTH_RESEARCH_ARRIVED_FROM).
+# way is never sent on again. The CLI reads where it came from once (SMOOTH_RESEARCH_ARRIVED_FROM). Whether the
+# chosen rl is this build (the same file, or a build of the same source) is kept for the choice of environment below.
 arrived_from=${SMOOTH_RESEARCH_FORWARDED_FROM-}
 unset SMOOTH_RESEARCH_FORWARDED_FROM
 SMOOTH_RESEARCH_ARRIVED_FROM=$arrived_from
 export SMOOTH_RESEARCH_ARRIVED_FROM
-self="$(CDPATH= cd -- "$here" && pwd -P)/rl"
-if [ -z "$arrived_from" ] && forwardable "$@" && pin=$(pinned_rl "$@"); then
+self="$here/rl"
+pin=$(pinned_rl "$@" 2>/dev/null) || pin=
+pin_is_me=0
+if [ -n "$pin" ]; then
   pin_real="$(CDPATH= cd -- "$(dirname -- "$pin")" && pwd -P)/$(basename -- "$pin")"
   pin_build=$(cat "$(dirname -- "$(dirname -- "$pin_real")")/.build-id" 2>/dev/null || echo dev)
   # other code: another file that is not a build of the same source (two source checkouts always differ)
   if [ "$pin_real" != "$self" ] &&
      { { [ "$pin_build" = dev ] && [ "$build" = dev ]; } || [ "${pin_build%%-*}" != "${build%%-*}" ]; }; then
-    SMOOTH_RESEARCH_FORWARDED_FROM=$self
-    export SMOOTH_RESEARCH_FORWARDED_FROM
-    exec "$pin" "$@"
+    if [ -z "$arrived_from" ] && forwardable "$@"; then
+      SMOOTH_RESEARCH_FORWARDED_FROM=$self
+      export SMOOTH_RESEARCH_FORWARDED_FROM
+      exec "$pin" "$@"
+    fi
+  else
+    pin_is_me=1
   fi
 fi
 
-locked() {  # $1 lock directory, $2 readiness check, $3 build, $4 force|auto: one build at a time, then use it
+# one build at a time: where flock exists (Linux), a file lock the system releases when the process ends, so a killed
+# build leaves nothing behind; without it (macOS) a directory lock that names its holder and is never taken over by
+# itself: a lock whose holder is gone is said so at once, with the command that removes it
+locked() {  # $1 lock name, $2 readiness check, $3 build, $4 force|auto: one build at a time, then use it; 1 when the build failed
+  if command -v flock >/dev/null 2>&1; then locked_flock "$@"; else locked_dir "$@"; fi
+}
+
+locked_flock() {
+  lock="$1.flock"
+  exec 9>>"$lock"
   waited=0
-  until mkdir "$1" 2>/dev/null; do  # another rl is building it: wait, then use it
-    if [ "$4" != force ] && $2; then return 0; fi
+  until flock -n 9; do  # another rl is building it: wait, then use it
+    if [ "$4" != force ] && $2; then exec 9>&-; return 0; fi
+    if [ "$waited" -eq 0 ]; then say "waiting for the build in progress ($(cat "$lock" 2>/dev/null || echo unknown holder))"; fi
     if [ "$waited" -ge 600 ]; then
-      say "$1 has been held for 10 minutes; if no build is running, remove it and retry"
+      say "the build lock $lock has been held for 10 minutes by $(cat "$lock" 2>/dev/null || echo an unknown process)"
       exit 3
     fi
     sleep 1
     waited=$((waited + 1))
   done
-  held=$1
-  trap 'rmdir "$held" 2>/dev/null' EXIT INT TERM
-  if [ "$4" = force ] || ! $2; then $3; fi
-  rmdir "$1" 2>/dev/null || true
-  trap - EXIT INT TERM
+  printf '%s pid %s since %s\n' "$(uname -n)" "$$" "$(date '+%Y-%m-%d %H:%M:%S')" > "$lock" 2>/dev/null || true
+  rc=0
+  if [ "$4" = force ] || ! $2; then $3 || rc=$?; fi
+  exec 9>&-
+  return "$rc"
 }
+
+locked_dir() {
+  waited=0
+  until mkdir "$1" 2>/dev/null; do  # another rl is building it: wait, then use it
+    if [ "$4" != force ] && $2; then return 0; fi
+    holder=$(cat "$1/holder" 2>/dev/null || echo unknown)
+    hh=${holder%% *}
+    hp=${holder#* pid }; hp=${hp%% *}
+    if [ "$hh" = "$(uname -n)" ] && [ -n "$hp" ] && ! kill -0 "$hp" 2>/dev/null; then
+      say "the build lock $1 was left by process $hp on this machine, which has ended: remove it (rm -r '$1') and run this again"
+      exit 3
+    fi
+    if [ "$waited" -eq 0 ]; then say "waiting for the build in progress (held by $holder)"; fi
+    if [ "$waited" -ge 600 ]; then
+      say "$1 has been held for 10 minutes by $holder; if no build is running, remove it (rm -r '$1') and retry"
+      exit 3
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  printf '%s pid %s since %s\n' "$(uname -n)" "$$" "$(date '+%Y-%m-%d %H:%M:%S')" > "$1/holder" 2>/dev/null || true
+  held=$1
+  trap 'rm -rf "$held" 2>/dev/null' EXIT INT TERM HUP
+  rc=0
+  if [ "$4" = force ] || ! $2; then $3 || rc=$?; fi
+  rm -rf "$1" 2>/dev/null || true
+  trap - EXIT INT TERM HUP
+  return "$rc"
+}
+
+# rl's code on a Python that has its dependencies (-I: nothing from the working directory or PYTHON*)
+boot='import sys
+sys.path.insert(0, sys.argv.pop(1))
+sys.argv[0] = "rl"
+from smooth_research.cli import main
+sys.exit(main())'
 
 # -- the plugin's environment ---------------------------------------------------------------------------------
 
-plugin_ready() { [ -f "$env_dir/.ready" ] && [ -x "$env_dir/bin/rl" ]; }
+plugin_ready() {
+  [ -f "$env_dir/.ready" ] || return 1
+  if [ "$build" = dev ]; then  # the dependencies of this checkout's lock file, and no code of its own
+    [ -x "$env_dir/bin/python" ] && cmp -s "$package/uv.lock" "$env_dir/uv.lock"
+  else
+    [ -x "$env_dir/bin/rl" ]
+  fi
+}
 
 build_plugin() {
-  say "building the CLI environment of plugin build $build (once per plugin version)"
   rm -f "$env_dir/.ready"
-  # --reinstall-package: uv keys a built local package on pyproject.toml alone, so a changed source would reuse the old wheel
-  UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --project "$package" --frozen --no-dev --no-editable --reinstall-package smooth-research --quiet
-  "$env_dir/bin/rl" --help >/dev/null
+  if [ "$build" = dev ]; then
+    say "building the dependency environment of this source checkout's lock file (its code runs from its src/)"
+    UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --project "$package" --frozen --no-dev --no-install-project --quiet
+    "$env_dir/bin/python" -I -c 'import latticedb, yaml'
+    cp "$package/uv.lock" "$env_dir/uv.lock"
+  else
+    say "building the CLI environment of plugin build $build (once per plugin version)"
+    # --reinstall-package: uv keys a built local package on pyproject.toml alone, so a changed source would reuse the old wheel
+    UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --project "$package" --frozen --no-dev --no-editable --reinstall-package smooth-research --quiet
+    "$env_dir/bin/rl" --help >/dev/null
+  fi
   : > "$env_dir/.ready"
 }
 
@@ -194,6 +295,11 @@ plugin_env() {  # $1 force|auto
   need_uv
   mkdir -p "$home"
   locked "$env_dir.building" plugin_ready build_plugin "$1"
+}
+
+run_plugin() {  # rl on the plugin's environment
+  if [ "$build" = dev ]; then exec "$env_dir/bin/python" -I -c "$boot" "$package/src" "$@"; fi
+  exec "$env_dir/bin/rl" "$@"
 }
 
 # -- the project's environment (target: the project directory) --------------------------------------------------
@@ -205,17 +311,39 @@ own_env() {  # the project has an environment of its own: rl's records library i
   [ -n "$target" ] && [ -f "$target/pyproject.toml" ] && grep -q '"latticedb' "$target/pyproject.toml"
 }
 
-project_ready() {
-  [ -x "$target/.venv/bin/python" ] && [ "$(cat "$target/.venv/.smooth-research-deps" 2>/dev/null)" = "$deps" ]
+records_in_this_format() {  # the records are in the storage format this build writes (research/state/rl-format)
+  found=$(sed -n '1s/^\([0-9][0-9]*\).*/\1/p' "$target/research/state/rl-format" 2>/dev/null) || found=
+  [ "${found:-1}" -eq "$records_format" ]
 }
 
-build_project() {
+env_allowed() {  # rule 1: the project's environment is made, used and updated only for a project with no records
+  # yet (rl init, rl start) and, once its records are in this build's storage format, for the build it chose
+  [ -f "$target/research/state/research.lattice" ] || return 0
+  [ "$pin_is_me" = 1 ] && records_in_this_format
+}
+
+project_env_allowed() { own_env && env_allowed; }
+
+installed_engine() {  # the version of the records library in the project's environment, from its dist-info
+  for d in "$target"/.venv/lib/python*/site-packages/latticedb-*.dist-info; do
+    [ -d "$d" ] || continue
+    v=${d##*/latticedb-}
+    printf '%s\n' "${v%.dist-info}"
+  done
+}
+
+project_ready() {  # rule 2: the dependency stamp matches and the library in it is the version this build locks
+  [ -x "$target/.venv/bin/python" ] && [ "$(cat "$target/.venv/.smooth-research-deps" 2>/dev/null)" = "$deps" ] || return 1
+  [ -z "$declared_engine" ] || [ "$(installed_engine)" = "$declared_engine" ]
+}
+
+build_project() {  # 1 when it could not be made (and says why)
   if [ ! -e "$target/pyproject.toml" ]; then
     name=$(basename -- "$target" | sed 's/[^A-Za-z0-9._-][^A-Za-z0-9._-]*/-/g; s/^[-._]*//; s/[-._]*$//')
     if ! out=$(cd "$target" && uv init . --no-workspace --python="$python" --name "${name:-research}" --quiet 2>&1)
     then
       say "uv init . --no-workspace --python=$python failed in $target: $(printf '%s' "$out" | tail -n 3)"
-      exit 1
+      return 1
     fi
     say "made $target a uv project for Python $python (uv init: pyproject.toml, .python-version, src/<package>/)"
   fi
@@ -230,7 +358,7 @@ build_project() {
   if ! out=$(uv add --project "$target" --quiet $deps 2>&1); then
     set +f
     say "uv add $(echo $deps) failed in $target: $(printf '%s' "$out" | tail -n 3)"
-    exit 1
+    return 1
   fi
   set +f
   printf '%s' "$deps" > "$target/.venv/.smooth-research-deps"
@@ -247,12 +375,8 @@ project_env() {  # $1 force|auto
   locked "$home/locks/project-$(printf '%s' "$target" | cksum | cut -d' ' -f1)" project_ready build_project "$1"
 }
 
-run_project() {  # rl's code from this plugin on the project's interpreter (-I: nothing from cwd or PYTHON*)
-  exec "$target/.venv/bin/python" -I -c 'import sys
-sys.path.insert(0, sys.argv.pop(1))
-sys.argv[0] = "rl"
-from smooth_research.cli import main
-sys.exit(main())' "$package/src" "$@"
+run_project() {  # rl's code from this plugin on the project's interpreter
+  exec "$target/.venv/bin/python" -I -c "$boot" "$package/src" "$@"
 }
 
 # -- rl on PATH (rl setup --link) ---------------------------------------------------------------------------------
@@ -322,8 +446,9 @@ if [ "${1-}" = setup ]; then
 usage: rl setup [--project PROJECT]
        rl setup --link
 
-Rebuild this plugin's Python environment, and the research project's own .venv when the project has one
-(--project, $SMOOTH_RESEARCH_PROJECT, else the nearest directory with smooth-research.yaml).
+Rebuild this plugin's Python environment, and the research project's own .venv when the project has one and runs
+on this plugin with its records in this plugin's format (--project, $SMOOTH_RESEARCH_PROJECT, else the nearest
+directory with smooth-research.yaml); otherwise the project's environment is left as it is.
 
 options:
   -h, --help  show this help and do nothing
@@ -351,7 +476,7 @@ case ${1-} in
   init)
     for arg in "$@"; do  # help builds nothing in the directory
       case $arg in
-        -h|--help) plugin_ready || plugin_env auto; exec "$env_dir/bin/rl" "$@" ;;
+        -h|--help) plugin_ready || plugin_env auto; run_plugin "$@" ;;
       esac
     done
     python=$(option --python "$@") || python=$default_python
@@ -366,8 +491,14 @@ case ${1-} in
     dir=$(option --dir "$@") || dir=.
     mkdir -p -- "$dir"
     target=$(CDPATH= cd -- "$dir" && pwd -P)
+    if ! env_allowed; then
+      # a started project whose records this plugin does not run yet: init only writes the configuration, and the
+      # project's environment stays as it is (rule 1); the plugin's environment does that
+      plugin_ready || plugin_env auto
+      run_plugin "$@"
+    fi
     for_init=1
-    project_env auto  # the environment first: the configuration is written on it
+    project_env auto || exit 1  # init exists to make the project's environment: no other one stands in for it
     run_project "$@"
     ;;
   setup)
@@ -375,8 +506,12 @@ case ${1-} in
     plugin_env force
     target=$(find_project "$@") || target=
     if own_env; then
-      project_env force
-      echo "smooth-research project environment ready: $target/.venv"
+      if env_allowed; then
+        project_env force || exit 1
+        echo "smooth-research project environment ready: $target/.venv"
+      else
+        say "the project's own environment ($target/.venv) was left as it is: its records are not in this plugin's storage format yet, or the project runs on another plugin build (rl upgrade --use-this chooses this one and switches the records, with a copy of the old ones)"
+      fi
     fi
     echo "smooth-research CLI ready: $here/rl (plugin environment $env_dir)"
     exit 0
@@ -384,7 +519,8 @@ case ${1-} in
 esac
 
 target=$(find_project "$@") || target=
-if own_env; then
+if project_env_allowed; then
+  use_plugin=
   if ! project_ready; then
     case ${1-} in
       hook)  # never block or break the host session: update in the background, say so (at session start only)
@@ -398,15 +534,15 @@ if own_env; then
         ;;
       usage) [ "${2-}" = statusline ] && exit 0 ;;  # the status line never waits for a build
     esac
-    if ! flag --read-only "$@"; then
-      project_env auto
-    elif [ -x "$target/.venv/bin/python" ]; then
-      say "--read-only: $target/.venv is not updated for this plugin version (uv add); reading with it as it is"
-    else
-      no_env=1  # --read-only and no environment made yet: read with the plugin's (below)
+    if flag --read-only "$@"; then
+      say "--read-only: $target/.venv is not updated for this plugin version (uv add); reading on the plugin's environment"
+      use_plugin=1
+    elif ! project_env auto; then
+      say "the project's environment could not be updated (above); this command runs on the plugin's environment"
+      use_plugin=1
     fi
   fi
-  [ -n "${no_env-}" ] || run_project "$@"
+  [ -n "$use_plugin" ] || run_project "$@"
 fi
 
 if ! plugin_ready; then
@@ -424,4 +560,4 @@ if ! plugin_ready; then
   esac
   plugin_env auto
 fi
-exec "$env_dir/bin/rl" "$@"
+run_plugin "$@"

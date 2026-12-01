@@ -1,4 +1,4 @@
-"""Record types, enumerations and relations of the research graph (schema 8).
+"""Record types, enumerations and relations of the research graph (schema 9).
 
 Hypotheses, experiments, evidence, decisions, tasks, papers and phases are graph nodes; documents, runs, attempts,
 execution references, observations, results, usage, sessions, dialogue entries, asks, tickets and events are
@@ -13,7 +13,16 @@ from dataclasses import dataclass, field
 
 # The record format. A change that older records do not already satisfy raises it and adds a migration to
 # upgrade.MIGRATIONS; tests open the frozen project of every supported earlier version (tests/fixtures/projects/).
-SCHEMA_VERSION = 8
+# Schema 9 (design 2026-12-01) also moves the records to LatticeDB 0.18 (RECORDS_FORMAT 2), whose files 0.15 cannot
+# open: that step is a switch (switch.py), not only a migration. Schema 9 is settled all at once: a later change of
+# the format is schema 10, never a rewrite of 9.
+SCHEMA_VERSION = 9
+# The storage format of the records library this build writes: 1 is LatticeDB 0.15 (builds up to 0.7.0; no marker
+# file), 2 is LatticeDB 0.18 (schema 9 on). research/state/rl-format holds the project's; bin/rl declares the same
+# number as records_format= (tests check the two agree). ENGINE_VERSION is the exact LatticeDB this build locks
+# (pyproject.toml, uv.lock): the native library a process loaded must report it before the records are written.
+RECORDS_FORMAT = 2
+ENGINE_VERSION = "0.18.1"
 # Projects made before the 2026-11 redesign (schema < 5) are not opened: they continue with the plugin that made
 # them (design 10.4; a one-time exception, 2026-11-25). Schema 5 projects are upgraded in place (upgrade.py).
 MIN_SCHEMA_VERSION = 5
@@ -129,7 +138,9 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        merge_state=F(enum="merge_state"), merge_note=F(), merge_commit=F(), requirement=F(), done_check=F(),
        mandate_ref=F(), estimate=F(), released_at=F(), delivered_at=F(), outputs=F("json"), tests=F("json"),
        fast_lane=F("bool"), scientist_session=F(), dispatch_note=F(), state_note=F(), sealed_design=F("json"),
-       flags=F("json"), merge_proc=F("json"), merge_contained=F("bool")),
+       flags=F("json"), merge_proc=F("json"), merge_contained=F("bool"),
+       # schema 9: every delivery, in order: commit, outputs, limitations, state_note, conclusion, time, by
+       deliveries=F("json")),
     # scientist_limit: older records only (schema 6 removes it)
     _e("Phase", "PH", graph=True, title=F(required=True), budget=F(), scientist_limit=F("int")),
     # an ask is on a task, or (the user's approval of a recorded tree) on a decision
@@ -145,7 +156,9 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        host=F(required=True), entry=F(), model=F(), effort=F(), status=F(required=True, enum="session_status"),
        herdr_pane=F(), herdr_tab=F(), host_session_id=F(), cwd=F(), ended_at=F(), last_prompt_at=F(),
        last_seq=F("int"), last_user_at=F(), last_active_at=F(), conversations=F("int"), needs_decision=F(),
-       context_tokens=F("int"), told=F("json"), reminded=F("json"), terminal=F("json")),
+       context_tokens=F("int"), told=F("json"), reminded=F("json"), terminal=F("json"),
+       # schema 9: the event that recorded the dialog the session stands at (a new dialog is a new instance)
+       needs_decision_id=F()),
     _e("Message", "MSG", kind=F(required=True, enum="message_kind"), subject=F(required=True),
        from_role=F(required=True), to_role=F(required=True), text=F(required=True), refs=F("json"),
        in_reply_to=F(), finding=F(), closed_at=F()),
@@ -161,7 +174,10 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        ended_note=F(), handled_at=F(),
        # schema 8 (design 2026-11-30 bugfix 010-012, 3.2): its own expected duration, when it was first seen
        # running, and which end observation its submitter disposed of (a correction of that end undoes it)
-       minutes=F("float"), started_at=F(), disposed_at=F(), disposed_of=F()),
+       minutes=F("float"), started_at=F(), disposed_at=F(), disposed_of=F(),
+       # schema 9: the project id of the project that registered it, which its run directory, claims and executor
+       # request keys carry; an attempt without one was registered by the older rule and keeps its older names
+       namespace=F()),
     _e("ExecRef", "X", kind=F(required=True, enum="exec_kind"), executor_namespace=F(required=True),
        opaque_id=F(required=True), locator=F()),
     _e("Observation", "OBS", attempt_id=F(required=True), source=F(required=True), observed_at=F(required=True),

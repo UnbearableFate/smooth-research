@@ -6,6 +6,11 @@
 Shared sources: the Python package (pyproject.toml, uv.lock, src/smooth_research) and plugin/ (bin/rl and
 the skills). Host adapters: hosts/<host>/ (manifest, hooks, host notes, substitutions.json). Placeholders such
 as {{rl}} in skills and agents are filled per host. Only the standard library is used; digests are blake2b.
+
+Every build lives in a directory of its own, dist/.builds/<host>-<build id>/, that is never changed once made, and
+dist/<host> is a symbolic link to the current one, replaced atomically: a project's pin (research/state/rl) names
+the build itself, not a path whose content changes under it. Old builds are not deleted (a project may still use
+one, a rollback may need it, a printed job script may name it).
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -147,6 +153,34 @@ def archive(source: Path, output: Path, prefix: str) -> None:
             bundle.writestr(info, path.read_bytes())
 
 
+BUILDS = ".builds"
+
+
+def _link(output: Path, target: str, build_dir: Path) -> None:
+    """dist/<target> as a relative symbolic link to build_dir, put in place by renaming a new link over the old
+    one, so a reader sees the old build or the new one."""
+    link = output / target
+    temp = output / f".{target}.link-{os.getpid()}"
+    temp.unlink(missing_ok=True)
+    temp.symlink_to(os.path.relpath(build_dir, output))
+    os.replace(temp, link)
+
+
+def _adopt(output: Path, target: str) -> None:
+    """The earlier layout kept the build itself at dist/<target>. It becomes a build directory of its own, named by the
+    build id its BUILD.json holds, so that the link can take its place; its content is not touched."""
+    old = output / target
+    if old.is_symlink() or not old.exists():
+        return
+    record = json.loads((old / "BUILD.json").read_text(encoding="utf-8"))
+    kept = output / BUILDS / f"{target}-{record['build_id']}"
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    if kept.exists():  # the same build was kept already: the old directory is only a copy of it
+        shutil.rmtree(old)
+    else:
+        old.rename(kept)
+
+
 def build(targets: list[str], output: Path, repo: Path = REPO) -> list[dict]:
     output, repo = output.resolve(), repo.resolve()
     protected = [repo / d for d in ("src", "plugin", "hosts", "scripts", "tests", "design")]
@@ -156,7 +190,10 @@ def build(targets: list[str], output: Path, repo: Path = REPO) -> list[dict]:
     output.mkdir(parents=True, exist_ok=True)
     for target in targets:
         old = output / target
-        if old.is_symlink() or (old.exists() and not (old / "BUILD.json").is_file()):
+        if old.is_symlink():
+            if BUILDS not in Path(os.readlink(old)).parts:
+                raise ValueError(f"refusing to replace a link that is not to a build: {old}")
+        elif old.exists() and not (old / "BUILD.json").is_file():
             raise ValueError(f"refusing to replace a directory that is not a build: {old}")
     results = []
     with tempfile.TemporaryDirectory(prefix=".build-", dir=output) as work:
@@ -167,10 +204,13 @@ def build(targets: list[str], output: Path, repo: Path = REPO) -> list[dict]:
             archive(staging / target, staging / name, f"{NAME}-{target}")
             results.append({**record, "archive": str(output / name)})
         for record in results:
-            old = output / record["target"]
-            if old.exists():
-                shutil.rmtree(old)
-            (staging / record["target"]).replace(old)
+            target = record["target"]
+            _adopt(output, target)
+            kept = output / BUILDS / f"{target}-{record['build_id']}"
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            if not kept.exists():  # a build that exists is that build: equal sources give an equal id, and it is kept as it is
+                (staging / target).rename(kept)
+            _link(output, target, kept)
             name = Path(record["archive"]).name
             (staging / name).replace(output / name)
     return results
@@ -187,7 +227,7 @@ def main() -> int:
         parser.exit(2, f"build failed: {exc}\n")
     for r in results:
         print(f"{r['target']}: {len(r['files'])} files, build {r['build_id']} -> "
-              f"{args.output / r['target'] / 'plugins' / NAME}  ({r['archive']})")
+              f"{(args.output / r['target']).resolve() / 'plugins' / NAME}  (dist/{r['target']} links to it; {r['archive']})")
     return 0
 
 

@@ -93,11 +93,13 @@ def test_a_later_format_upgrades_the_frozen_project_in_place_with_a_copy(tmp_pat
     assert [b.name.split("-")[1] for b in backups] == [str(nxt - 1)]
     with Store(find_project(), "test").read() as tx:
         assert tx.meta()["schema_version"] == nxt
-        events = [e["summary"] for e in tx.all("Event") if e["type"] == "project.upgrade"]
+        events = [e["summary"] for e in tx.all("Event")
+                  if e["type"] == "project.upgrade" and f"schema {nxt - 1} -> {nxt}" in e["summary"]]
     assert len(events) == 1 and "1 hypothesis(es) looked at" in events[0]
     assert rl("upgrade")[0] == 0  # nothing more to do the second time
     with Store(find_project(), "test").read() as tx:
-        assert len([e for e in tx.all("Event") if e["type"] == "project.upgrade"]) == 1
+        assert len([e for e in tx.all("Event") if e["type"] == "project.upgrade"
+                    and f"schema {nxt - 1} -> {nxt}" in e["summary"]]) == 1
 
 
 def test_schema_7_fences_a_task_merging_under_the_old_rules(tmp_path, rl, monkeypatch):

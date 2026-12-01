@@ -69,15 +69,15 @@ def restore(snapshot: str, into: str) -> dict:
     project = Project(root, load_config(root))
     if project.db_path.exists():
         raise RLError("CONFLICT", f"{root} already has a research database; restore into a new directory")
-    Store.create(project)
+    # the Meta record as the snapshot had it, and nothing added to it: a project restored from an older snapshot gets
+    # its project_id from the migration like one upgraded in place, a restored schema 9 keeps its own (it is the same
+    # project, continued)
+    Store.create(project, meta={**data["meta"], "schema_version": version})
     project.objects_dir.mkdir(parents=True, exist_ok=True)
     for obj in (source / "objects").glob("*"):
         if not (project.objects_dir / obj.name).exists():
             shutil.copyfile(obj, project.objects_dir / obj.name)
     with Database(project.db_path) as db, db.write() as txn:
-        meta_id = txn.get_nodes_by_label("Meta")[0]
-        for key, value in {**data["meta"], "schema_version": version}.items():
-            txn.set_property(meta_id, key, value)
         ids = {}
         for label, rows in data["nodes"].items():
             for props in rows:

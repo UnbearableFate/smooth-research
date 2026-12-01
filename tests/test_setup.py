@@ -161,7 +161,8 @@ def test_a_project_made_before_its_own_environment_runs_on_the_plugins_until_rl_
     done = rl(root, "upgrade")
     assert done.returncode == 0, done.stderr
     assert "not the project's own: rl init in the project root makes one" in done.stdout
-    assert Path(os.environ["SMOOTH_RESEARCH_HOME"], "env-dev", ".ready").exists()  # the plugin's, built once
+    # the plugin's, built once: a source checkout's holds the dependencies of its lock file (named by its checksum)
+    assert list(Path(os.environ["SMOOTH_RESEARCH_HOME"]).glob("env-dev-*/.ready"))
     done = rl(root, "init")
     assert done.returncode == 0 and "configuration kept" in done.stdout, done.stderr
     assert (root / ".venv/bin/python").exists() and set(DEPS) <= set(dependencies(root))

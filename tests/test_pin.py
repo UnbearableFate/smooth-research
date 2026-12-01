@@ -23,60 +23,7 @@ from smooth_research.util import RLError, now_utc
 REPO = Path(__file__).resolve().parents[1]
 LAUNCHER = REPO / "plugin" / "bin" / "rl"
 
-FAKE_ENV = """#!{python}
-import json, os, subprocess, sys
-stdin = "" if sys.stdin.isatty() else sys.stdin.read()
-print(json.dumps({{"rl": os.environ.get("SMOOTH_RESEARCH_RL"), "build": os.environ.get("SMOOTH_RESEARCH_BUILD"),
-                  "args": sys.argv[1:], "fwd": os.environ.get("SMOOTH_RESEARCH_FORWARDED_FROM"),
-                  "arrived": os.environ.get("SMOOTH_RESEARCH_ARRIVED_FROM"), "stdin": stdin}}), flush=True)
-child = os.environ.pop("FAKE_CHILD", None)
-if child:  # a command this process starts, after the project chose another rl meanwhile
-    open(os.environ["FAKE_PIN_FILE"], "w").write(os.environ["FAKE_NEW_PIN"] + "\\n")
-    subprocess.run([child, "status"], env=os.environ)
-sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
-"""
-
-
-class Lab:
-    """Plugins (copies of bin/rl with a stand-in environment each) and a project, in tmp_path."""
-
-    def __init__(self, tmp: Path):
-        self.tmp = tmp
-        self.home = tmp / "home"
-        self.project = tmp / "proj"
-        (self.project / "research" / "state").mkdir(parents=True)
-        (self.project / "smooth-research.yaml").write_text("{}\n")
-        self.env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "SMOOTH_RESEARCH_HOME": str(self.home),
-                    "CLAUDE_CONFIG_DIR": str(tmp / "no-claude"), "CODEX_HOME": str(tmp / "no-codex")}
-
-    def plugin(self, name: str, build: str | None = None) -> str:
-        root = self.tmp / name
-        (root / "bin").mkdir(parents=True)
-        (root / "src" / "smooth_research").mkdir(parents=True)
-        (root / "src" / "smooth_research" / "cli.py").write_text("")
-        shutil.copy(LAUNCHER, root / "bin" / "rl")
-        shutil.copy(REPO / "pyproject.toml", root / "pyproject.toml")
-        if build:
-            (root / ".build-id").write_text(build + "\n")
-        env_dir = self.home / f"env-{build or 'dev'}"
-        if not (env_dir / ".ready").exists():
-            (env_dir / "bin").mkdir(parents=True)
-            (env_dir / "bin" / "rl").write_text(FAKE_ENV.format(python=sys.executable))
-            (env_dir / "bin" / "rl").chmod(0o755)
-            (env_dir / ".ready").write_text("")
-        return str(root / "bin" / "rl")
-
-    def pin(self, rl: str) -> None:
-        (self.project / "research" / "state" / "rl").write_text(rl + "\n")
-
-    def pinned(self) -> str:
-        return (self.project / "research" / "state" / "rl").read_text().strip()
-
-    def run(self, rl: str, *args, cwd=None, stdin="", **env):
-        done = subprocess.run([rl, *map(str, args)], cwd=cwd or self.project, capture_output=True, text=True,
-                              input=stdin, env={**self.env, **env}, timeout=60)
-        lines = [json.loads(x) for x in done.stdout.splitlines() if x.startswith("{")]
-        return done, lines
+from lab import FAKE_ENV, Lab  # noqa: E402  (the launcher test lab, shared with test_launcher.py)
 
 
 @pytest.fixture
@@ -212,7 +159,7 @@ def _fake_plugin(root: Path, build: str | None = None) -> str:
     (root / "src" / "smooth_research").mkdir(parents=True)
     (root / "src" / "smooth_research" / "cli.py").write_text("")
     (root / "pyproject.toml").write_text("")
-    (root / "bin" / "rl").write_text("#!/bin/sh\n")
+    (root / "bin" / "rl").write_text("#!/bin/sh\nrecords_format=2\n")  # as a launcher of this build declares
     (root / "bin" / "rl").chmod(0o755)
     if build:
         (root / ".build-id").write_text(build)
@@ -453,12 +400,21 @@ def test_status_names_the_projects_rl_and_an_unusable_choice(project, tmp_path):
     assert upgrade.same_source("nnnn-1", "nnnn-2") and launch.differs(new, "nnnn-1", new, "nnnn-2")
 
 
-def test_rl_start_chooses_the_rl_that_starts_the_project(project, rl, tmp_path, monkeypatch):
+def test_rl_start_keeps_a_usable_choice_and_chooses_when_there_is_none(project, rl, tmp_path, monkeypatch):
+    """Design 2026-12-01, H4: bin/rl sends a start in a started project to its pin, so a start that reaches Python
+    there runs on the pinned code: it does not change the choice. Only a project with no usable choice (new, or the
+    pin is gone) gets this rl, and says so in an event."""
     a, b = _fake_plugin(tmp_path / "a", "aaaa-1"), _fake_plugin(tmp_path / "b", "bbbb-1")
     launch.write_pin(project.project, b)
     monkeypatch.setenv("SMOOTH_RESEARCH_RL", a)
     assert rl("start")[0] == 0
+    assert launch.read_pin(project.project) == (b, None)  # a usable choice stays
+    shutil.rmtree(tmp_path / "b")  # its plugin is gone: the choice is unusable
+    assert rl("start")[0] == 0
     assert launch.read_pin(project.project) == (a, None)
+    with project.read() as tx:
+        said = [e["summary"] for e in tx.all("Event") if e["type"] == "project.rl"]
+    assert len(said) == 1 and "chosen by rl start" in said[0] and "not usable" in said[0]
 
 
 def test_a_replaced_observer_whose_pane_is_gone_starts_in_a_new_tab(project, panes, tmp_path):

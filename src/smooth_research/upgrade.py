@@ -4,7 +4,9 @@ A plugin update never stops a project. The records are upgraded in place the fir
 under the write lock, the database files are copied to research/state/backups/ first, then every migration
 between the stored schema and this one runs in one transaction, and a project.upgrade event says what changed.
 Migrations only add or fill in: they never remove a record, change a recorded fact or touch a sealed document.
-A project written by a newer plugin stays readable, but this CLI writes nothing to it.
+A project written by a newer plugin stays readable, but this CLI writes nothing to it. When the upgrade also moves
+the records to a newer storage format (schema 9: LatticeDB 0.18, which 0.15 cannot open) it is a switch (switch.py):
+the same steps, with the plugin choice and the format marker around them.
 
 What a migration cannot do (old configuration keys, files where an older layout put them, drafts and notes in an
 older shape) the agent adjusts itself; `rl upgrade` lists it and `rl upgrade --note` records what was changed.
@@ -22,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from .schema import SCHEMA_VERSION
-from .util import now_utc
+from .util import RLError, now_utc
 
 if TYPE_CHECKING:
     from .store import Store, Tx
@@ -157,11 +159,28 @@ def _v8(tx: "Tx") -> list[str]:
     return out
 
 
+def _v9(tx: "Tx") -> list[str]:
+    """Schema 9 (design 2026-12-01, 11): the project gets an identity, a random project_id (the first part of what
+    keeps one project's names apart from another's in a shared repository or workspace). This is giving the project
+    an identity, not filling in history: nothing else is written. A dialog on a session has no instance id, which
+    counts as instance "0" as it always did; an attempt without a namespace keeps its older run directory and
+    request key; a task without deliveries holds its one delivery in its own fields until it is delivered again;
+    a project without a branch prefix keeps sr/."""
+    import secrets
+    if tx.meta().get("project_id"):
+        return ["nothing to change"]
+    project_id = secrets.token_hex(6)
+    tx.set_meta(project_id=project_id)
+    return [f"project id {project_id}"]
+
+
 MIGRATIONS: list[Migration] = [
     Migration(6, "the plugin guides and records: limits removed, review rounds of two reviews, approval choices",
               _v6),
     Migration(7, "acceptance only merges; flags say what they are about; findings closed in later rounds", _v7),
     Migration(8, "attempts keep their expected duration, start and disposal; staged code says its layout", _v8),
+    Migration(9, "records on LatticeDB 0.18; the project has an identity (project_id); new fields for dialogs, "
+                 "attempt names and deliveries", _v9),
 ]
 
 
@@ -194,39 +213,67 @@ def same_source(last: str | None, current: str) -> bool:
     return bool(last) and last.split("-", 1)[0] == current.split("-", 1)[0]
 
 
+def _stored_version(store: "Store") -> int | None:
+    from .store import Tx
+    with store._open(write=False) as db, db.read() as txn:
+        version = Tx(txn, False, "upgrade").meta().get("schema_version")
+    return version if isinstance(version, int) else None
+
+
 def migrate(store: "Store", timeout: float | None = None) -> dict | None:
     """Bring an older store up to SCHEMA_VERSION; None when it already is (or is newer). Holds the write lock
     throughout, so concurrent CLIs wait and then find it upgraded. timeout: the wait for that lock (a hook's
-    budget: when it runs out, the next ordinary command upgrades)."""
+    budget: when it runs out, the next ordinary command upgrades). Records whose files are in an older storage
+    format than this build writes are switched (switch.py: engine check, backup with a switch record, pin, the
+    migration in one transaction, marker); others are backed up and migrated as they are. A store already at
+    SCHEMA_VERSION whose switch stopped after its commit is only finished."""
+    from . import switch
     from .store import Tx
+    project = store.project
     with store._lock(exclusive=True, timeout=timeout):
-        with store._open(write=False) as db, db.read() as txn:
-            version = Tx(txn, False, "upgrade").meta().get("schema_version")
-        if not isinstance(version, int) or version >= SCHEMA_VERSION:
+        version = _stored_version(store)
+        if version is None or version >= SCHEMA_VERSION:
+            if version == SCHEMA_VERSION and switch.unfinished(project):
+                switch.finish(project)
             return None
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        backup = store.project.state_dir / "backups" / f"schema-{version}-{stamp}"
-        backup.mkdir(parents=True, exist_ok=True)
-        for path in store.path.parent.glob(store.path.name + "*"):
-            shutil.copy2(path, backup / path.name)
+        record = switch.begin(store, version) if switch.needs_switch(project) else None
+        backup = project.abs(record["backup"]) if record else switch.make_backup(project, version)
         changes = []
-        with store._open(write=True) as db, db.write() as txn:
-            tx = Tx(txn, True, "upgrade")
-            meta = tx.meta()
-            for m in MIGRATIONS:
-                if version < m.version <= SCHEMA_VERSION:
-                    changes += [f"schema {m.version}: {m.summary}"] + [f"  {c}" for c in m.apply(tx)]
-            tx.set_meta(schema_version=SCHEMA_VERSION, data_version=meta["data_version"] + 1, updated_at=now_utc())
-            rel = store.project.rel(backup)
-            tx.event("project.upgrade", None, f"schema {version} -> {SCHEMA_VERSION} by build {build()}; copy of the "
-                                              f"old database: {rel}; " + "; ".join(c.strip() for c in changes))
-            txn.commit()
+        try:
+            with store._open(write=True) as db, db.write() as txn:
+                tx = Tx(txn, True, "upgrade")
+                meta = tx.meta()
+                for m in MIGRATIONS:
+                    if version < m.version <= SCHEMA_VERSION:
+                        changes += [f"schema {m.version}: {m.summary}"] + [f"  {c}" for c in m.apply(tx)]
+                tx.set_meta(schema_version=SCHEMA_VERSION, data_version=meta["data_version"] + 1,
+                            updated_at=now_utc())
+                where = (switch.describe(project, record, meta.get("last_build")) if record else
+                         f"copy of the old database: {project.rel(backup)}")
+                tx.event("project.upgrade", None, f"schema {version} -> {SCHEMA_VERSION} by build {build()}; {where}; "
+                                                  + "; ".join(c.strip() for c in changes))
+                txn.commit()
+        except BaseException as exc:
+            if record is None:
+                raise
+            switch.abort(project, record)  # before the commit: the records are as they were, so is the pin
+            saved = f" (the copy of the old records: {record['backup']})"
+            if isinstance(exc, RLError):
+                raise RLError(exc.code, f"{exc.message}; the records were not switched to format {SCHEMA_VERSION} and "
+                                        f"stay as they were{saved}", **exc.details) from exc
+            if isinstance(exc, Exception):
+                raise RLError("SWITCH_FAILED", f"switching the records to format {SCHEMA_VERSION} failed "
+                                               f"({type(exc).__name__}: {exc}); they stay as they were{saved}") from exc
+            raise
+        if record is not None:
+            switch.finish(project)
     if version < 6:  # a watcher of the old rules still running would go on scheduling (2026-11-27, 3.4)
         from .watch import retire_older
         stopped = retire_older(store)
         if stopped:
             changes.append(stopped)
-    return {"from": version, "to": SCHEMA_VERSION, "backup": str(backup), "changes": changes}
+    return {"from": version, "to": SCHEMA_VERSION, "backup": str(backup), "changes": changes,
+            "switched": record is not None}
 
 
 # Where earlier versions kept things, and where this one does. Files there keep working (records point to them);

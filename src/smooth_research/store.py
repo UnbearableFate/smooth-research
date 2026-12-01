@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import secrets
 import socket
 import sys
 import time
@@ -17,10 +18,12 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from latticedb import Database
-from latticedb import LatticeDatabaseLockedError
+from latticedb import LatticeDatabaseLockedError, LatticeError
 
+from . import switch
 from .project import Project
-from .schema import ENTITIES, ENUMS, MIN_SCHEMA_VERSION, PREFIX_LABEL, RELATIONS, SCHEMA_VERSION
+from .schema import (ENTITIES, ENUMS, MIN_SCHEMA_VERSION, PREFIX_LABEL, RECORDS_FORMAT, RELATIONS,
+                     SCHEMA_VERSION)
 from .upgrade import build, migrate
 from .util import LABEL_RE, RLError, now_utc
 
@@ -310,7 +313,11 @@ class Store:
         self._checked = False
 
     @staticmethod
-    def create(project: Project, title: str | None = None) -> None:
+    def create(project: Project, title: str | None = None, meta: dict | None = None) -> None:
+        """A new database, on the loaded engine, with its Meta record and the storage-format marker. A new project
+        gets a random project_id and the branch prefix that carries it (design 2026-12-01, D2); meta, when given,
+        is the whole Meta record as it was (a snapshot restore: nothing is added to it)."""
+        switch.engine_check()
         path = project.db_path
         if path.exists() or path.with_name(path.name + "-wal").exists():
             raise RLError("CONFLICT", f"database already exists: {path}")
@@ -322,10 +329,13 @@ class Store:
                 db.create_node_property_index(label, prop)
             with db.write() as txn:
                 stamp = now_utc()
-                txn.create_node(labels=["Meta"], properties={
+                project_id = secrets.token_hex(6)
+                txn.create_node(labels=["Meta"], properties=dict(meta) if meta is not None else {
                     "schema_version": SCHEMA_VERSION, "data_version": 0, "last_build": build(),
-                    "created_at": stamp, "updated_at": stamp, "title": title or project.root.name})
+                    "created_at": stamp, "updated_at": stamp, "title": title or project.root.name,
+                    "project_id": project_id, "branch_prefix": f"sr/{project_id}/"})
                 txn.commit()
+        switch.write_format(project, RECORDS_FORMAT)
 
     def _lock_file(self) -> int | None:
         """The lock file, opened. --read-only creates nothing: an existing one is opened for reading, which a shared
@@ -405,6 +415,8 @@ class Store:
         if not self.path.exists():
             raise RLError("NO_PROJECT", f"no research database at {self.path}: the project has not started; "
                                         "run `rl start --plan <plan.md>` in a terminal")
+        if write:
+            switch.engine_check()  # the library this process loaded is the locked one, before anything is written
         deadline = time.monotonic() + OPEN_RETRY_S
         while True:
             db = Database(self.path, read_only=not write)
@@ -416,6 +428,17 @@ class Store:
                     raise RLError("LOCKED", f"the database stayed open in another process for {OPEN_RETRY_S:.0f}s, "
                                             f"one that does not take the research store's lock: {self.path}") from None
                 time.sleep(0.05)
+            except LatticeError as exc:  # LatticeIOError: also what an older library says to a newer one's file
+                from . import launch
+                pin, _ = launch.read_pin(self.project)
+                raise RLError("OPEN_FAILED", f"the records could not be opened ({type(exc).__name__}: {exc}). They "
+                                             "may have been written by a newer smooth-research whose records "
+                                             f"library this one cannot open (this CLI: LatticeDB "
+                                             f"{switch.ENGINE_VERSION}, record format {SCHEMA_VERSION}); the "
+                                             "project runs on " + (f"{pin}: run that rl" if pin else "the plugin "
+                                             "its pin (research/state/rl) names, or the newest one") + ". Otherwise "
+                                             f"the file {self.path} is damaged: its copy is in "
+                                             "research/state/backups/") from exc
         try:
             yield db
         finally:
@@ -444,6 +467,8 @@ class Store:
             self.upgraded = migrate(self, timeout)
         elif version > SCHEMA_VERSION:
             self.newer = version
+        elif not self.read_only and switch.unfinished(self.project):
+            migrate(self, timeout)  # a switch that stopped after its commit: the marker, the record (step 5)
         self._checked = True
 
     @contextmanager

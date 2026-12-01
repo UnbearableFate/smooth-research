@@ -17,6 +17,7 @@ from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature,
                research, reviews, runs, snapshot, tasks, upgrade, usage, verify, watch)
 from .project import constraint_tiers, find_project
 from .roles import Actor, current, need
+from . import schema
 from .schema import ENUMS, LINKABLE, PAPER_ASSESSMENTS, TASK_DONE
 from .store import Store
 from .util import LABEL_RE, RLError, load_json_arg, load_json_records, now_utc, split_list
@@ -159,9 +160,11 @@ def cmd_start(args):
     made = research.start_project(project, args.plan, args.title)  # its warnings include the configuration's
     store = Store(project, "user")
     done = [made["summary"]]
-    if launch.own_rl() and not launch.unusable(launch.own_rl()):  # the project runs on the rl that started it
-        with store._lock(exclusive=True):  # one pin writer at a time (rl upgrade --use-this, launch.ensure_pin)
-            launch.write_pin(project, launch.own_rl())
+    if launch.own_rl() and not launch.unusable(launch.own_rl()):
+        # the project runs on the rl that started it when it has no usable choice yet: a new project, or one whose
+        # pin is gone or cannot open its records. A started project with a usable pin keeps it (bin/rl sent this
+        # start there already); rl upgrade --use-this is how a project changes its rl (design 2026-12-01, H4)
+        launch.choose(store, launch.own_rl(), "chosen by rl start", only_unusable=True)
     if args.prompt is not None:
         from . import tree
         done.append(tree.ask(store, args.prompt, "user"))
@@ -438,7 +441,8 @@ def cmd_upgrade(args):
 
 def _use_this(store: Store) -> dict:
     """rl upgrade --use-this (design 2026-11-30, 4.2): the project runs on this rl from now on. Never forwarded
-    (bin/rl), so this rl also upgraded the records when it opened them."""
+    (bin/rl), so this rl also upgraded the records when it opened them: records in an older storage format are
+    switched (switch.py), which chooses this rl as one of its steps."""
     me = launch.own_rl()
     if not me:
         raise RLError("INVALID", "rl upgrade --use-this chooses the plugin bin/rl that runs it: run it as "
@@ -446,23 +450,20 @@ def _use_this(store: Store) -> dict:
     why = launch.unusable(me)
     if why:
         raise RLError("INVALID", f"{why}: rl upgrade --use-this chooses a plugin's bin/rl")
+    before, _ = launch.read_pin(store.project)
+    with store.read():  # opening the records is where an older storage format is switched
+        pass
+    if store.upgraded and store.upgraded.get("switched"):
+        report = upgrade.report(store)
+        head = (f"the records were switched to format {schema.SCHEMA_VERSION} and the project runs on {me} (build "
+                f"{upgrade.build()}) from now on: every rl, hook and the observer forward to it; the copy of the "
+                f"old records is {store.project.rel(store.upgraded['backup'])}")
+        return {**report, "summary": head + "\n" + report["summary"]}
     # under the records' write lock, after the store found it can write this project: a switch refused there
-    # (a project upgraded by a newer plugin) leaves the earlier choice; two switches do not interleave
-    path = launch.pin_path(store.project)
-    with store.write() as tx:  # every pin writer holds the records' write lock (launch.ensure_pin too)
-        earlier = path.read_bytes() if path.exists() else None
-        before, _ = launch.read_pin(store.project)
-        was = f", was {before}" if before and before != me else ""
-        launch.write_pin(store.project, me)
-        try:
-            tx.event("project.rl", None, f"the project runs on {me} (build {upgrade.build()}){was}")
-        except BaseException:  # the record of the switch was not written: the earlier choice stands
-            if earlier is None:
-                path.unlink(missing_ok=True)
-            else:
-                from .util import atomic_write
-                atomic_write(path, earlier)
-            raise
+    # (a project upgraded by a newer plugin) leaves the earlier choice; two switches do not interleave. The pin and
+    # its event are one transaction; the earlier choice is put back when it does not commit.
+    was = f", was {before}" if before and before != me else ""
+    launch.choose(store, me, "chosen by rl upgrade --use-this")
     report = upgrade.report(store)
     head = (f"the project runs on {me} (build {upgrade.build()}) from now on: every rl, hook and the observer "
             f"forward to it{was}")
@@ -875,7 +876,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("action", nargs="?", choices=["run", "once", "start"], default="run")
     sp = add("hook", cmd_hook, "host hook handler (reads the hook event JSON on stdin)")
     sp.add_argument("event", choices=["session-start", "stop", "user-prompt"])
-    sp.add_argument("--host", required=True, choices=["claude", "codex"])
+    sp.add_argument("--host", choices=["claude", "codex"], help="older hook manifests pass it; it changes nothing")
     sp = add("usage", cmd_usage, "Claude Code's status line command (keeps the usage windows read when a session opens)")
     sp.add_argument("action", nargs="?", choices=["statusline"])
     sp = add("compute", cmd_compute, "compute resources: show, steps (how to stage, run and fetch), sync")
@@ -1281,10 +1282,10 @@ def _main(args) -> int:
     store = getattr(args, "store", None)
     if store is not None and not store.read_only and _writes(args):
         try:  # the first command that writes records chooses this rl when the project has no usable choice
-            with store._lock(exclusive=True):  # as rl upgrade --use-this writes it: one writer at a time
-                launch.ensure_pin(store.project)
-        except Exception:
-            pass
+            launch.ensure_pin(store)
+        except Exception as exc:  # the command's own writes are committed: it succeeded; this is said, not hidden
+            warnings.append(f"the project's rl (research/state/rl) was not chosen: {getattr(exc, 'message', None) or exc}"
+                            "; the next command that writes tries again")
     if store is not None and isinstance(result, dict) and (result.get("wake") or result.get("close")):
         result["notified"] = handoff(store, args, result)
     if args.command == "hook" or args.json:
