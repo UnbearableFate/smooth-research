@@ -37,6 +37,7 @@ import json
 import os
 import shlex
 import signal
+import socket
 import sys
 import time
 from contextlib import contextmanager
@@ -109,14 +110,30 @@ def _running(pid: int) -> bool:
 
 
 def alive(store: Store) -> bool:
-    """This observer runs: a fresh heartbeat of its generation (an older watcher's does not count)."""
+    """This observer runs: a fresh heartbeat of its generation (an older watcher's does not count). On the host that
+    wrote it the process is looked at too (a heartbeat written just before the observer exited is fresh, and an
+    exited observer is not running); another host's heartbeat is judged by its freshness alone. A heartbeat without a
+    host (0.7.0 and before) is this machine's: observers are opened here, in a herdr pane, by rl start and rl resume."""
     beat = heartbeat(store)
     if not beat or (beat.get("generation") or 0) < GENERATION:
         return False
     # agents.heartbeat_minutes, and never less than two beats and a minute (a long beat_seconds)
     config = store.project.config
     stale = max(60 * agents_value(config, "heartbeat_minutes"), 2 * agents_value(config, "beat_seconds") + 60)
-    return (datetime.now(timezone.utc) - parse_time(beat["at"])).total_seconds() < stale
+    try:
+        if (datetime.now(timezone.utc) - parse_time(beat["at"])).total_seconds() >= stale:
+            return False
+    except (KeyError, RLError):
+        return False
+    if beat.get("host") in (None, socket.gethostname()):
+        try:
+            pid = int(beat["pid"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not _running(pid):
+            return False
+        return not beat.get("proc_start") or proc_start(pid) == beat["proc_start"]  # the pid is not another process's
+    return True
 
 
 def _argv(pid: int) -> list[str] | None:
@@ -371,11 +388,11 @@ def beat(store: Store) -> dict:
 
 
 def write_heartbeat(store: Store) -> None:
-    """The one writer of the heartbeat file, the resident observer (rl watch run): who it is (pid and start time),
-    the code it runs (build, rl), how it was started (argv) and where (pane), and the time of this beat."""
+    """The one writer of the heartbeat file, the resident observer (rl watch run): who it is (host, pid and start
+    time), the code it runs (build, rl), how it was started (argv) and where (pane), and the time of this beat."""
     pid = os.getpid()
-    beat_info = {"pid": pid, "proc_start": proc_start(pid), "build": upgrade.build(), "rl": launch.own_rl(),
-                 "argv": sys.argv[1:], "pane": os.environ.get("HERDR_PANE_ID"), "at": now_utc(),
+    beat_info = {"pid": pid, "host": socket.gethostname(), "proc_start": proc_start(pid), "build": upgrade.build(),
+                 "rl": launch.own_rl(), "argv": sys.argv[1:], "pane": os.environ.get("HERDR_PANE_ID"), "at": now_utc(),
                  "generation": GENERATION}
     atomic_write(heartbeat_path(store), json.dumps(beat_info).encode())
 
@@ -425,31 +442,57 @@ def _follow(store: Store, mine: tuple[str | None, str], behind: int) -> int:
     return 0
 
 
+REPEAT_S = 600  # the same trouble is said again after this long (a beat every minute would fill the pane)
+
+
+def _trouble(said: dict, exc: BaseException) -> None:
+    """Say what went wrong in a beat, as its type and message; the same trouble again within REPEAT_S is not said again
+    (design 2026-12-01, A2)."""
+    text = f"{type(exc).__name__}: {getattr(exc, 'message', None) or exc}"[:600]
+    if said.get("text") == text and time.monotonic() - said.get("at", 0.0) < REPEAT_S:
+        return
+    said.update(text=text, at=time.monotonic())
+    print(f"{now_utc()} the beat failed ({text}); the observer goes on", flush=True)
+
+
 def run(store: Store, once: bool = False) -> dict:
+    """The observer's loop. Each beat first sees which rl the project chose (_follow: the pin, no record opened), then
+    does its work; whatever goes wrong in it is said and the loop goes on: only a stop ends it (design 2026-12-01, A2).
+    After a switch of the records to a newer library, the records may not open for a while here: it still follows the
+    pin to the rl that can."""
     problem = herdr.problem()
     every = agents_value(store.project.config, "beat_seconds")
     print(f"{now_utc()} observing {store.project.root}: a beat every {every:g} s"
           + (f" (only the research page: {problem})" if problem else ""), flush=True)
     out: dict = {"summary": "nothing to do"}
-    mine, behind = (launch.own_rl(), upgrade.build()), 0
+    mine, behind, said = (launch.own_rl(), upgrade.build()), 0, {}
     while True:
-        store = _fresh(store)  # the configuration as it is now: deadlines, quiet time, the beat itself
         if not once:
-            write_heartbeat(store)
-        with beat_lock(store) as mine_lock:
-            if mine_lock:
-                try:
+            try:
+                behind = _follow(store, mine, behind)  # first: whatever the beat finds, the pin is followed
+            except Exception as exc:  # noqa: BLE001
+                _trouble(said, exc)
+        try:
+            store = _fresh(store)  # the configuration as it is now: deadlines, quiet time, the beat itself
+            if not once:
+                write_heartbeat(store)
+            with beat_lock(store) as mine_lock:
+                if mine_lock:
                     out = beat(store)
                     if out["actions"]:
                         print(f"{now_utc()} " + out["summary"].replace("\n", f"\n{now_utc()} "), flush=True)
-                except RLError as exc:
-                    print(f"{now_utc()} beat failed: {exc.message}", flush=True)
-            elif once:
-                return {"summary": "another beat runs now; this one is skipped"}
+                elif once:
+                    return {"summary": "another beat runs now; this one is skipped"}
+            if not once:
+                write_heartbeat(store)
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- a beat that fails (a record that does not open, a full disk) is said
+            if once:
+                raise
+            _trouble(said, exc)
         if once:
             return out
-        write_heartbeat(store)
-        behind = _follow(store, mine, behind)
         try:
             time.sleep(agents_value(store.project.config, "beat_seconds"))
         except KeyboardInterrupt:  # the user stops it in its tab: no traceback
