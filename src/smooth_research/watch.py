@@ -292,9 +292,11 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     told, reminded = s.get("told") or {}, s.get("reminded") or {}
     with store.read() as tx:  # what was typed TYPE_TRIES times and not taken up is typed no more (bugfix design 2)
         items = sessions.still_typed(tx, name, items)
-    new = [i for i in items if i.key() not in told]
-    late = [i for i in items if i.key() in told and i.key() not in reminded and i.type not in inbox.WAIT_ON_USER
-            and sessions._minutes(i.since) >= deadline_minutes(config, i.type)]
+    new = [i for i in items if not i.told_in(told)]
+    # a reminder is for what waits on the session to be handled: not for what was told it to stop (a notice to stop is
+    # told once and is no work, C4), nor for what waits on the user (C7)
+    late = [i for i in items if i.told_in(told) and i.key() not in reminded and i.type not in inbox.WAIT_ON_USER
+            and i.type not in inbox.STOP_TYPES and sessions._minutes(i.since) >= deadline_minutes(config, i.type)]
     with sessions.handoff():  # one deadline for the writes of this session's delivery, not one per write
         return _deliver(store, s, pane, name, new, late)
 

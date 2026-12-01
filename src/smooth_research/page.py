@@ -106,9 +106,10 @@ def collect(store: Store) -> dict:
             for x in targets[t["id"]]:
                 if x in exps and t["kind"] == "execute":
                     exp_task.setdefault(x, []).append(t)
-        running = {eid: any(a["execution_state"] != "ended" for t in exp_task.get(eid, [])
-                            for r in tx.all("Run", task_id=t["id"]) for a in tx.all("Attempt", run_id=r["id"]))
-                   for eid in exps}
+        attempts_of = {eid: [a for t in exp_task.get(eid, []) for r in tx.all("Run", task_id=t["id"])
+                             for a in tx.all("Attempt", run_id=r["id"])] for eid in exps}
+        running = {eid: any(executing(a) for a in atts) for eid, atts in attempts_of.items()}  # with an executor (C2)
+        prepared = {eid: any(a["execution_state"] == "prepared" for a in atts) for eid, atts in attempts_of.items()}
         asks = tx.all("Ask")
     return locals()
 
@@ -226,7 +227,8 @@ def render(store: Store) -> str:
                       "result": "；".join(f"{t.get('conclusion') or ''}" + (f"（限制：{t['limitations']}）"
                                                                              if t.get("limitations") else "")
                                          for t in done) or "还没有验收的结果。",
-                      "stage": "", "run": "running" if c["running"][eid] else "done" if done else "notstarted",
+                      "stage": "", "run": "running" if c["running"][eid] else "prepared" if c["prepared"][eid] else "done" if done
+                      else "notstarted",
                       "tests": c["tests"].get(eid, [])}
     data = {"lines": lines, "nodes": nodes, "meta": {"data_version": c["meta"].get("data_version"),
                                                      "generated": now_utc()}}

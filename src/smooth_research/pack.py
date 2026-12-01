@@ -16,6 +16,7 @@ from .project import constraint_tiers
 from .research import brief, task_design, task_experiment, tree_lines
 from .reviews import blocking, open_issues, open_notes, per_round, round_ended, target_text, task_rounds
 from .roles import Actor, parse, task_of
+from .runs import executing
 from .schema import TASK_DONE
 from .store import Store, Tx
 from .tasks import phase_tasks, schedule_lines, waits_on, work_dir
@@ -356,6 +357,8 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str]
     cardl += _doc_text(store, tx, t.get("mandate_ref"), 2500)
     running = [f"{a['id']} {a['execution_state']} until {(a.get('expected_end') or '?')[11:16]} (run {r['id']} "
                f"{r['category']} arm {r.get('arm')} seed {r.get('seed')})"
+               if executing(a) else f"{a['id']} prepared: registered, not submitted (run {r['id']} {r['category']} arm "
+                                    f"{r.get('arm')} seed {r.get('seed')}): submit it and rl run record, or rl run handled"
                for r in tx.all("Run", task_id=t["id"]) for a in tx.all("Attempt", run_id=r["id"])
                if a["execution_state"] != "ended"]
     ended = [f"{a['id']} ended {a['outcome']} result {a['result_status']}" for r in tx.all("Run", task_id=t["id"])

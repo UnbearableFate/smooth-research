@@ -61,6 +61,22 @@ class Item:
         base += f"+gone:{self.extra['gone']}" if self.extra.get("gone") else ""  # one cancelled: news too
         return base + (f"!{self.extra['msg']}" if self.extra.get("msg") else "")  # each message its own item
 
+    def told_in(self, told: dict) -> bool:
+        """Whether a session's told record (item key -> when) says it was told of this item: of its key; or, for an
+        envelope line, of the key an older build gave the same line (without the instance of the crossing), when that
+        notice was told after the crossing began: it covered it, and an upgrade does not tell it again. A crossing that
+        began after that notice is news (design 2026-12-01, C1)."""
+        if self.key() in told:
+            return True
+        rev = str(self.extra.get("rev") or "")
+        if self.type != "usage-line" or ":" not in rev:
+            return False
+        stamp = told.get(f"{self.type}:{self.subject}:{self.to}@{rev.split(':')[0]}")
+        try:
+            return bool(stamp) and parse_time(self.since) <= parse_time(stamp)
+        except (RLError, TypeError, ValueError):
+            return False
+
 
 TEST_PURPOSES = ("merge-test", "design-test", "review-test")  # runs that are not the task's evidence
 
@@ -114,6 +130,8 @@ class Rules:
         self.items: list[Item] = []
         self._attempt_by_id: dict[str, dict] | None = None
         self._results: list[dict] | None = None
+        self._usage_log: list[tuple[dict, dict, list[tuple[str | None, bool]]]] | None = None
+        self._holders: dict[str, list[dict]] | None = None
 
     # -- shared facts -------------------------------------------------------------------------------------------
 
@@ -248,6 +266,42 @@ class Rules:
             self._results = self.tx.all("Result")
         return self._results
 
+    def holders(self) -> dict[str, list[dict]]:
+        """The tasks by the session that holds them, built once for a pass from the tasks it has read (roles.task_of asks
+        for a session's other tasks: a rule that asks it per task and session scans no label of its own)."""
+        if self._holders is None:
+            self._holders = {}
+            for t in self.tasks:
+                if t.get("holder"):
+                    self._holders.setdefault(t["holder"], []).append(t)
+        return self._holders
+
+    def usage_log(self) -> list[tuple[dict, dict, list[tuple[str | None, bool]]]]:
+        """Every run.usage event in log order with the Usage record it is about and what that record covers: for each
+        attempt, the task its run belongs to and whether it ran on this machine (it counts no usage). Read once for a
+        pass: the replay of each hypothesis task (usage) filters this, it does not read the records again (design
+        2026-12-01, A5, C1)."""
+        if self._usage_log is None:
+            from .usage_view import on_this_machine
+            local: dict[str, bool] = {}
+            log = []
+            for e in self.tx.events("run.usage"):
+                u = self.tx.get(e["entity_id"], "Usage")
+                if u is None:
+                    continue
+                covered = []
+                for c in self.tx.out(u["id"], "covers"):
+                    att = self.attempt_by_id().get(c["id"]) or self.tx.get(c["id"], "Attempt")
+                    if att is None:
+                        covered.append((None, False))
+                        continue
+                    if att["id"] not in local:
+                        local[att["id"]] = on_this_machine(self.tx, att)
+                    covered.append(((self.runs.get(att["run_id"]) or {}).get("task_id"), local[att["id"]]))
+                log.append((e, u, covered))
+            self._usage_log = log
+        return self._usage_log
+
     # -- the rules ----------------------------------------------------------------------------------------------
 
     def run(self) -> list[Item]:
@@ -369,8 +423,14 @@ class Rules:
             to = "coordinator"
         branch = t.get("branch") or gitops.branch_name(self.project, t["id"])
         self.add(type="cleanup-worktree", to=to, subject=t["id"], ask=f"remove {t['id']}'s worktree if nothing in "
-                 "it is needed", cmd=f"git worktree remove {path}", since=t.get("accepted_at") or self.since([t["id"]]),
+                 "it is needed", cmd=f"git worktree remove {path}", since=self.accepted_at(t),
                  frm="cli", note=removal_text(t["id"], path, branch))
+
+    def accepted_at(self, t: dict) -> str:
+        """When a task was accepted, by its task.accepted event (the last one: a task accepted again after an interrupted
+        acceptance); else the latest change of its records."""
+        said = self.tx.events("task.accepted", t["id"])
+        return said[-1]["created_at"] if said else self.since([t["id"]])
 
     def researcher_tasks(self) -> None:
         for t in self.tasks:
@@ -487,8 +547,8 @@ class Rules:
             p = (r.get("passes") or [{}])[-1]
             if r["status"] == "waiting":
                 tests = [a for a in self.attempts if self.runs.get(a["run_id"], {}).get("ticket_id") == r["id"]]
-                running = [a for a in tests if a["execution_state"] != "ended"
-                           and a.get("expected_end") and _ts(a["expected_end"]) > self.now]
+                running = [a for a in tests if executing(a)  # with an executor: a job registered and not submitted holds
+                           and a.get("expected_end") and _ts(a["expected_end"]) > self.now]  # nobody (C2)
                 if running:
                     continue
                 at, n = target_text(p), len(r.get("passes") or [])
@@ -774,7 +834,7 @@ class Rules:
         line already crossed is the same item, a usage record revised back below the line and up again, or an envelope
         changed and reached again, a new one. Order is that of the event log (ids), never of the clock: two events of
         one second keep theirs."""
-        from .usage_view import _task_of, envelope, lines_crossed, on_this_machine, task_ids, unit_key
+        from .usage_view import envelope, lines_crossed, task_ids, unit_key
         shares = limit(self.config, "envelope_lines")
         made: dict[str, int] = {}  # a decision -> where in the log it was made
         for kind in ("decision.draft", "decision"):
@@ -795,8 +855,7 @@ class Rules:
             mine = set(task_ids(self.tx, t))  # charges of this hypothesis's work only: another task's charge
             envelopes = self.tx.events("task.envelope", t["id"])  # does not reopen a handled warning
             reset = envelopes[-1]["seq"] if envelopes else 0
-            began, seen = self._crossing(t, mine, top, units, reset, envelope(t["envelope"]), unit_key,
-                                         _task_of, on_this_machine)
+            began, seen = self._crossing(t, mine, top, units, reset, envelope(t["envelope"]), unit_key)
             last_usage = max((e["seq"] for e in self.tx.events("run.usage") if e["seq"] in seen), default=0)
             instance = began or (envelopes[-1] if envelopes else None)
             line = {"rev": f"{top:g}" + (f":{instance['id']}" if instance else "")}  # a higher line, or the next crossing
@@ -812,23 +871,26 @@ class Rules:
                          cmd=f"rl task set {t['id']} --envelope ..", since=since, frm="cli",
                          note=f"past {top:.0%} of the envelope", extra=line)
 
-    def _crossing(self, t, mine, top, units, reset, caps, unit_key, task_of, on_this_machine):
+    def _crossing(self, t, mine, top, units, reset, caps, unit_key):
         """(the usage event that brought the usage to the line top of the units from below, after the envelope event
         numbered `reset`; every usage event of this task's work, as its set of seqs). The records are replayed in log
-        order: a record revised later replaces the one before it (same accounting reference), as the amount used does."""
+        order (usage_log, read once for the pass): a record revised later replaces the one before it (same accounting
+        reference), as the amount used does; a revision that no longer covers this hypothesis's work takes what the
+        earlier one added off the table, and is an event of its work too, so that the line crossed again after the
+        bill came back is a new crossing (design 2026-12-01, C1)."""
         active: dict[str, tuple[str, float]] = {}  # accounting reference -> (unit, quantity) as of the event
         above: dict[str, bool] = {u: False for u in units}
         began: dict[str, dict | None] = {u: None for u in units}
         seen: set[int] = set()
-        for e in self.tx.events("run.usage"):
-            u = self.tx.get(e["entity_id"], "Usage")
-            if u is None:
-                continue
-            covered = [a for a in (c["id"] for c in self.tx.out(u["id"], "covers")) if task_of(self.tx, a) in mine]
-            if not covered or all(on_this_machine(self.tx, self.tx.require(a, "Attempt")) for a in covered):
-                continue  # not this hypothesis's work, or work on this machine, which counts no usage
+        for e, u, covered in self.usage_log():
+            ours = [local for task, local in covered if task in mine]
+            if ours and not all(ours):  # this hypothesis's work, not all of it on this machine (which counts no usage)
+                active[u["accounting_ref"]] = (unit_key(u["unit"]), u["quantity"])
+            elif u["accounting_ref"] in active:
+                del active[u["accounting_ref"]]  # revised away from this work: what the earlier version added is undone
+            else:
+                continue  # not this hypothesis's work
             seen.add(e["seq"])
-            active[u["accounting_ref"]] = (unit_key(u["unit"]), u["quantity"])
             for unit in units:
                 spent = sum(q for un, q in active.values() if un == unit)
                 now = e["seq"] > reset and caps.get(unit, 0) > 0 and spent >= top * caps[unit]
@@ -923,9 +985,9 @@ class Rules:
                                     "records it once they approve",
                      cmd="rl tree open [--from <document>...] [--note \"<the user's words>\"]", note=note)
             return
-        if not any(t["kind"] == "hypothesis" for t in self.tasks) and not any(
+        if not any(t["kind"] == "hypothesis" and t["state"] not in TASK_DONE for t in self.tasks) and not any(
                 h["disposition"] == "active" and h["evidence_status"] == "untested" for h in hypotheses):
-            self.candidates(hypotheses)  # nothing is active: who has to decide what would start (C3)
+            self.candidates(hypotheses)  # nothing is active nor under test now: who has to decide what would start (C3)
         if not any(t["kind"] == "hypothesis" for t in self.tasks) and any(
                 h["disposition"] == "active" and h["evidence_status"] == "untested" for h in hypotheses):
             self.add(type="tree-recorded", to="coordinator", subject=(req or {}).get("recorded") or "tree",
@@ -937,8 +999,9 @@ class Rules:
                      if req else None)
 
     def candidates(self, hypotheses: list[dict]) -> None:
-        """A tree is recorded, no hypothesis task exists and no hypothesis is active: nothing would start, and the builder
-        was told the coordinator schedules (design 2026-12-01, C3). Each candidate is the item of whoever handles it:
+        """A tree is recorded, no hypothesis task is open (one that ended, accepted or cancelled, is history) and no
+        hypothesis is active: nothing would start, and the builder was told the coordinator schedules (design 2026-12-01,
+        C3). Each candidate is the item of whoever handles it:
         the user for a doubt of novelty or feasibility that is still open (the coordinator records what they say with
         rl hypothesis keep|drop, which only settles a doubt), the coordinator for a candidate nobody doubts (a competing
         explanation): make and release a task for the one to test, or defer the ones not now. A candidate deferred, or
@@ -980,7 +1043,7 @@ class Rules:
             for role, who in [("researcher", r) for r in dict.fromkeys(researchers)] + [("scientist", scientist)]:
                 if not who or who not in open_names:
                     continue
-                now_on = task_of(self.tx, who)
+                now_on = task_of(self.tx, who, self.holders())
                 moved_on = bool(now_on and now_on["id"] != t["id"] and now_on["state"] not in TASK_DONE
                                 and now_on.get("holder") == who)
                 if role == "scientist" and t["kind"] == "hypothesis" and moved_on and (

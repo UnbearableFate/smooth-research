@@ -103,7 +103,7 @@ def untold(tx: Tx, config: dict, name: str, s: dict | None, work_only: bool = Tr
     """The session's items it was not told of yet: its work items (2.5), or all of them."""
     told = (s or {}).get("told") or {}
     mine = inbox.for_recipient(tx, config, name)
-    return [i for i in (inbox.work(mine) if work_only else mine) if i.key() not in told]
+    return [i for i in (inbox.work(mine) if work_only else mine) if not i.told_in(told)]
 
 
 NOTICE_BUDGET_S = 90.0  # how long the writes that note what a notice did may wait for the store, in all (2.3)
@@ -743,7 +743,7 @@ def undelivered(tx: Tx, config: dict, name: str) -> list[inbox.Item]:
     told nothing that counts: a conversation that is not there took none of it up, so everything that waits is
     undelivered (design 2026-12-01, B1)."""
     told = {} if agent_gone_last(tx, name) else (latest_row(tx, name) or {}).get("told") or {}
-    return [i for i in inbox.has_work(inbox.for_recipient(tx, config, name)) if i.key() not in told]
+    return [i for i in inbox.has_work(inbox.for_recipient(tx, config, name)) if not i.told_in(told)]
 
 
 def open_session(store: Store, name: str, items: list[inbox.Item] | None = None,

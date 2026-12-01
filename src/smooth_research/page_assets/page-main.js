@@ -4,7 +4,7 @@ var HT = (function () {
   var EV = {supported: ['■', '支持'], challenged: ['▨', '受挑战'], inconclusive: ['◧', '无定论'], untested: ['□', '未检验']};
   var DISP = {active: ['●', '活跃'], paused: ['‖', '暂停'], retired: ['×', '已关闭'], candidate: ['◌', '候选']};
   var STAGE = {E0: '实现', E1: '机制', E2: '真实模型', E3: '确认'};
-  var RUN = {done: ['✓', '已完成'], running: ['◐', '进行中'], notstarted: ['○', '未开始']};
+  var RUN = {done: ['✓', '已完成'], running: ['◐', '进行中'], prepared: ['◌', '已登记，未提交'], notstarted: ['○', '未开始']};
   var CARET = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" focusable="false"><path d="M4 2.5 8 6 4 9.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   var ESC = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'};
   function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return ESC[c]; }); }

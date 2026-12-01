@@ -333,14 +333,15 @@ def settled(att: dict, recorded: set | frozenset = frozenset(), run: dict | None
 
 
 def hears(att: dict, run: dict, task: dict | None) -> str | None:
-    """Who the end of an attempt is news to (design 2026-12-01, C4): the reviewer of the round a test job belongs to;
-    its submitter; and for a task that was cancelled, whoever took its place, the one who decides it (its scientist, the
-    coordinator for a public preparation task): its researcher was stopped, and its session is closed."""
-    if run.get("ticket_id"):
-        return f"reviewer-{run['ticket_id']}"
+    """Who the end of an attempt is news to (design 2026-12-01, C4): for a task that was cancelled, whoever took its place,
+    the one who decides it (its scientist, the coordinator for a public preparation task): its researcher was stopped,
+    its reviewers' sessions closed with it, and a closed session is not opened for a job of work that ended; else the
+    reviewer of the round a test job belongs to; else its submitter."""
     if task and task.get("state") == "cancelled":
         from .tasks import decider
         return decider(task)
+    if run.get("ticket_id"):
+        return f"reviewer-{run['ticket_id']}"
     return att.get("submitted_by")
 
 
