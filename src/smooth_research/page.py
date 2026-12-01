@@ -419,7 +419,7 @@ def write(store: Store) -> dict:
     text = render(store)
     out = store.project.root / "docs" / PAGE
     out.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(out, text.encode("utf-8"))
+    atomic_write(out, text.encode("utf-8"), shared=True)
     return {"path": str(out), "summary": f"wrote docs/{PAGE} ({len(text) // 1024} KB)"}
 
 

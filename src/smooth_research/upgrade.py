@@ -304,24 +304,7 @@ def migrate(store: "Store", timeout: float | None = None) -> dict | None:
             "switched": record is not None}
 
 
-# Where earlier versions kept things, and where this one does. Files there keep working (records point to them);
-# rl upgrade lists them and rl upgrade --move moves them together with the paths recorded for them. Nested
-# entries come first, so a parent directory is moved after its children went elsewhere.
-# Where earlier versions kept things, and where this one does: (old, new, what). Files there keep working (records
-# point to them); rl upgrade lists them and rl upgrade --move moves them together with the paths recorded for them.
-# Emptied with the 2026-11 redesign; later versions add to it.
-OLDER_LAYOUT: tuple[tuple[str, str, str], ...] = ()
 PROTECTED = ("research/state", "research/documents")  # the database and the sealed objects
-
-
-def older_layout(project) -> list[tuple[str, str, str]]:
-    """(old, new, what) for each earlier location that still holds something."""
-    out = []
-    for old, new, what in OLDER_LAYOUT:
-        path = project.root / old
-        if path.is_file() or (path.is_dir() and any(f.is_file() for f in path.rglob("*"))):
-            out.append((old, new, what))
-    return out
 
 
 def move(store: "Store", old: str, new: str) -> dict:
@@ -358,12 +341,6 @@ def move(store: "Store", old: str, new: str) -> dict:
     if clashes:
         raise RLError("CONFLICT", f"already there: {', '.join(clashes[:5])}; move or merge those first")
     rel_old, rel_new = src.relative_to(root).as_posix(), dst.relative_to(root).as_posix()
-    first = [(o, n) for o, n, _ in older_layout(project)
-             if o.startswith(rel_old + "/") and not n.startswith(rel_new + "/")]
-    if first:
-        raise RLError("CONFLICT", f"{rel_old} still holds {first[0][0]}, which this version keeps in {first[0][1]}: "
-                                  f"move that first (rl upgrade --move {first[0][0]} {first[0][1]})")
-
     def moved(path: str | None) -> str | None:
         if path and (path == rel_old or path.startswith(rel_old + "/")):
             return rel_new + path[len(rel_old):]
@@ -414,8 +391,7 @@ def report(store: "Store", note: str | None = None) -> dict:
     and what the agent may adjust; with note, records the agent's own adjustments."""
     from . import research, snapshot
     project = store.project
-    older = older_layout(project)
-    created = research.ensure_layout(project, skip=[project.root / new for _, new, _ in older])
+    created = research.ensure_layout(project)
     with store.read() as tx:
         meta = tx.meta()
         upgrades = [e for e in tx.all("Event") if e["type"] in ("project.upgrade", "project.adjusted")]
@@ -430,12 +406,6 @@ def report(store: "Store", note: str | None = None) -> dict:
     if note and note.strip():
         lines.append(f"recorded: project.adjusted: {note.strip()}")
     lines += [f"layout: created {', '.join(created)}" for _ in [0] if created]
-    lines += [f"older layout: {old} ({what}) works where it is, since the records point there; this version keeps "
-              f"them in {new}. To move them with their records: rl upgrade --move {old} {new}"
-              for old, new, what in older]
-    with store.read() as tx:
-        lost = [f"{d['id']} {d['path']}" for d in tx.all("Document") if not project.abs(d["path"]).is_file()]
-    lines += [f"records: {item} is missing (moved by hand? move it back, then use rl upgrade --move)" for item in lost]
     warnings = project.warnings  # printed after the summary as warning: lines
     lines.append(f"configuration: {len(warnings)} warning(s) below: fix them in smooth-research.yaml" if warnings
                  else "configuration: read as written")
@@ -443,5 +413,5 @@ def report(store: "Store", note: str | None = None) -> dict:
     problems = check["problems"] + check["record_problems"]
     lines += [f"records: {p}" for p in problems] or [f"records: {check['documents']} sealed object(s) verified"]
     return {"schema_version": meta.get("schema_version"), "build": build(), "last_build": last, "created": created,
-            "older_layout": [old for old, _, _ in older], "missing": lost, "problems": problems,
+            "problems": problems,
             "summary": "\n".join(lines) + "\n\n" + ADJUST}

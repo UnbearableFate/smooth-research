@@ -540,7 +540,7 @@ def _publish(project: Project, data: bytes) -> None:
     (under the write lock, before the commit): whoever sees the recorded tree, a task made after it included, sees
     these constraints, and recordings one after the other publish in that order. A failed write records nothing."""
     try:
-        atomic_write(project.constraints_path, data)
+        atomic_write(project.constraints_path, data, shared=True)
     except OSError as exc:
         raise RLError("CONFLICT", f"docs/constraints.md could not be written ({exc}): nothing was recorded; run rl "
                                   "tree record again") from exc

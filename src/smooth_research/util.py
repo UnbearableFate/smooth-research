@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,8 +71,16 @@ def short(digest: str, n: int = 12) -> str:
     return digest.split(":", 1)[-1][:n]
 
 
-def atomic_write(path: Path, data: bytes) -> None:
-    """Write-then-rename in the same directory, so readers see the old or the new file, never half of one."""
+def _umask() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+def atomic_write(path: Path, data: bytes, shared: bool = False) -> None:
+    """Write-then-rename in the same directory, so readers see the old or the new file, never half of one. A file that
+    is replaced keeps its permissions (design 12-01, F9); a new one is private (0600), unless shared says it is a page
+    or a document others read: then it gets the permissions an ordinary file made now would have (the umask)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -79,6 +88,11 @@ def atomic_write(path: Path, data: bytes) -> None:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except FileNotFoundError:
+            mode = (0o666 & ~_umask()) if shared else 0o600
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):

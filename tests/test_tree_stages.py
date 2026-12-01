@@ -232,7 +232,7 @@ def test_the_constraints_are_written_with_the_record_and_a_failed_write_records_
     cons = project.project.constraints_path
     cons.write_text("# Constraints\n## Resource ceiling\n- mid: 5 node·h\n", encoding="utf-8")
 
-    def fail(*a):
+    def fail(*a, **kw):
         raise OSError("disk full")
     monkeypatch.setattr(tree, "atomic_write", fail)
     code, _, err = rl("tree", "record", "--approval", "approved", who=C)
