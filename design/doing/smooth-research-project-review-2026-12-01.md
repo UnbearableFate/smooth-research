@@ -963,3 +963,39 @@ codex 的结论是"暂不能按第三稿整体进入实施"：第 1 批可以先
 | 12 临时位置验证通过，最终发布仍混用数据（中） | 采纳 | F9：恢复按摘要核对目的地已有的对象，不符的移到旁边；用目的地实际的配置；先对象、后库、再写格式标记。导出写进自己的临时目录再改名，目的地已有内容时说明冲突；默认目录名加进程号 |
 | 13 "不同目标不能互相关闭"与同一 ticket 的修订链冲突（中） | 采纳 | F3：同一 ticket 用 `--recheck-of` 转到修订稿时，照旧可以记下原意见已在修订稿解决，发现仍归原草稿；`test_a_conclusion_round_follows_the_revised_draft` 照样通过 |
 | 第四节：把 H10 的不可变构建路径提前用于第 1 批的验收 | 采纳 | H10 的构建目录移到第 13 节第 1 步 |
+
+## 18. 实施记录（实现时与设计不同的地方，以及评审的处理）
+
+实现在分支 `big-change/1201`。第 13 节的顺序：第 1、2 步已实现并送审；第 3 步起另记。
+
+### 18.1 第 1 步（评审点 1：codex 三轮，报告 `gpt-6.2-astra_5a1519d_261201-0825.md`、`…_e2f678d_recheck_261201-0903.md`，第三轮见 `…_0e56f54_recheck_…`）
+
+与设计不同或设计没写到的：
+
+- **切换记录先于备份。** `switch.json` 是第一个落盘的步骤，里面写明备份目录名（`plan_backup` 只取名），然后才建目录和备份；备份的清单 `backup.json`（含每个文件的 blake2b、项目的 `pyproject.toml`/`uv.lock`、`data_version`）最后写。续做时备份记的 `data_version` 与库现在不同（旧插件在备份之后写过），就在新目录重做，记录里留 `earlier_backups`，`project.upgrade` 事件写明。
+- **切换进行中的启动器行为：** `pinned_rl` 在有 `switch.json` 时返回记录里的 `target`（启动切换的那个 rl），启动器和 PATH 链接都转给它；`env_allowed` 在记录存在时为假，插件环境先收尾。
+- **不撤销已提交的迁移：** `migrate` 只有确认没提交的迁移才补偿（Python 异常且重读 schema 仍低于 9）；Ctrl-C 等 `BaseException`、提交之后的错误一律保留记录和新 pin，等同被杀。
+- **选 pin 与事件在一个事务里：** `launch.choose`；只在 `Exception` 时放回，并且只放回这次调用写的那个文件（inode 与 mtime）。`rl start` 只在没有可用 pin 时选（设计 H4）。
+- **引擎检查每次打开库之前都做**（读也一样），不只是第一次读写打开；原生库加载失败、版本不符都是 `ENGINE` 错误，带 `LATTICE_LIB_PATH` 的提示。
+- **启动器：** `here` 取物理路径；命令词由 `subcommand()` 取（全局选项在前也认）；`init` 只由 `--dir`（缺省当前目录）决定目标，`--project` 与 `SMOOTH_RESEARCH_PROJECT` 对它无效；`~` 与空的 `--project=` 与 CLI 一致；转给旧启动器的 `init`/`hook`/`usage` 把命令词挪到第一个参数；argparse 全层 `allow_abbrev=False`；hook 保护层放在共用代码块之后；hook 在项目环境尚需更新时用插件环境跑（同源另一个构建的就绪环境也可以：`sibling_env`），`--read-only` 的 hook 不起后台更新；`build_plugin` 每步显式失败返回，只在全部成功后写 `.ready`；`need_uv`/`uv add` 失败时回落到插件环境。
+- **hook 说明原因：** ENGINE、OPEN_FAILED、UPGRADE_NEEDED、SWITCH_FAILED、UNSUPPORTED 以 `systemMessage` 给出（退出仍是 0）。
+- **旧 dist 布局：** 先复制进 `.builds/`，用 `renameat2(RENAME_EXCHANGE)` 一步换成链接；只有 ENOSYS/EINVAL/ENOTSUP 才算系统不支持，其他错误抛出、旧目录原样；没有交换调用时把旧目录挪开、换链接、失败则改回。
+- **`Store.create` 在排他锁内判断库是否存在**，`start_project` 遇到 CONFLICT 当作别的 start 先建好了；登记计划时在锁内用这条 start 自己的文件核对已封存的计划，不同则 CONFLICT。
+- **`Attempt.namespace`：** 写入者与 `compute.attempt_names`、`locations(namespace=…)` 已定下（运行目录 `runs/<项目 ID>/<attempt>`）；占用名与执行器请求键在第 4 步接通。
+- **冻结样例：** 两份 0.15 写出的格式 8 物理库（clean、wal）已冻结；schema 9 的样例是临时的（README 已说明，第 5 步前随写入者齐了再生成）；用旧代码生成更丰富的 schema 8 样例留到第 3、4 步（那时才有使用它的代码）。
+
+评审后不采纳的：`init --di`（被 argparse 拒绝的拼写）时 shell 已先建环境——一条无效命令，只建了一个环境；`hook` 经新 PATH 链接转旧 pin 时省略 `--host` 返回 2——发布的清单都带 `--host`。
+
+### 18.2 第 2 步（评审点 2：见 `gpt-6.2-astra_0e56f54_…`）
+
+- **A3：** 保持的是“最近一次完整计算”，键是（项目、`data_version`、epoch）；`gitops.new_epoch()` 在每条命令开头和观察者每一拍开头调用，`warm()` 本身不再清缓存；`UNASKED` 计数让缺 git 事实的计算不被保存。`warm` 的询问合并成一个问题（`holds_known`、`mainline_known`），所以有要在锁外问的 git 时一条命令算两次，没有时一次。
+- **A4：** `gitops.probe` 家族；`top()` 拆成不问 git 的 `_top()`；锁状态由 `util.LOCK_HELD` 记。读路径锁内零个 git 进程由 `tests/test_git_in_lock.py` 守护。
+- **A5：** `Tx.events(type, entity_id)` 在读事务里一次读日志再分组，`Tx.memo` 放一次读事务内的派生表。
+- **B1：** 记录结束用事件“its agent is gone”判断（`agent_gone_last`），没有新字段；`sessions.liveness` 让 `rl status` 只读地显示在不在。
+- **B2：** 对话框的“同一个”由 `launch.dialog_signature`（问题文字与选项标签，去掉计时器、旋转符号、选中标记）判定，认不出选项的屏幕按同一个处理。
+- **B3：** `observer-changes.json`（观察者自己的状态文件）给没有 hook 的宿主一个安静期；`hooks.user_prompt` 先记 `last_user_at` 再算待办。
+- **C1：** `inbox.usage` 按事件日志重放用量记录（同一账单的修订顶替前一条），实例是使越线从下方到达的那条用量事件，额度变更之后重新计；键里 `@<线>:<事件 id>`。
+- **C2：** `rl run handled` 对 prepared 的 attempt 只在输出里提示两步；`runs.executing`、`runs.settled`、`runs.hears` 是共用的定义。
+- **C3：** 事项类型 `candidate-doubt`（给用户）与 `candidate-ready`（给协调者）；建树者收到的话按三种情形如实说。
+- **C4：** `inbox.STOP_TYPES`（`task-cancelled`、`task-taken`）送给活着的会话，但不算“有工作”（不开会话、不进“有工作没会话”、一个只剩它的会话算已结束）。
+- **G5：** 所有“结束回合”的说法改成可选，测试 `tests/test_guidance.py` 渲染各入口检查。
