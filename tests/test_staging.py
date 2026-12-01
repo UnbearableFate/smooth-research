@@ -543,3 +543,19 @@ def test_a_repository_that_cannot_be_read_keeps_the_removal_marked_until_it_can(
     assert kept.returncode != 0 and "cannot read" in kept.stderr and Path(f"{src}.staging").exists()
     assert sh(cleanup).returncode == 0
     _no_trace(store, src)
+
+
+def test_a_worktree_added_after_the_record_was_forgotten_but_before_that_was_noted_keeps_its_own(project, rl,
+                                                                                                  shared):
+    store, _ = shared
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
+    src = Path(placed(project, a)["source"])
+    os.remove(f"{src}.users/{a}")
+    stop = ('forget || return 1\n    echo forgotten', 'forget || return 1; exit 7\n    echo forgotten')
+    assert stop[0] in cleanup and sh(cleanup.replace(*stop)).returncode == 7
+    git(store.project.root, "worktree", "add", "-q", "--detach", str(src), "HEAD")  # someone's, by hand
+    assert sh(cleanup).returncode == 0
+    assert subprocess.run(["git", "-C", str(src), "status", "--porcelain"], capture_output=True).returncode == 0

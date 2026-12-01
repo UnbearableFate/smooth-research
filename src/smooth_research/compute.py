@@ -262,19 +262,6 @@ def git_push_urls(project: Project, res: Resource) -> list[str]:
     return sorted({u for u in (repository_identity(x) for x in _push_urls(project.checkout, res.git_remote)) if u})
 
 
-def _sync_reaches(project: Project, res: Resource, rec: dict | None) -> bool:
-    """Whether rl compute sync, which pushes merge candidates through the configured resource's remote as it is
-    now, pushes where this attempt's commit goes (its recorded push URLs, else its remote's)."""
-    try:
-        now = resource(project, res.name)
-    except RLError:
-        return False
-    if not (now.remote and now.code == "git"):
-        return False
-    want = (rec or {}).get("git_push") or git_push_urls(project, res)
-    return bool(want) and git_push_urls(project, now) == want
-
-
 def _recorded_resource(rec: dict) -> Resource | None:
     """The resource as an attempt recorded it, when the configuration no longer has it."""
     import dataclasses
@@ -315,8 +302,6 @@ def steps(store: Store, name: str | None = None, commit: str | None = None, atte
             facts["push_to"] = targets
         if why:
             notes.append(f"note: {why}")
-    if res.remote and res.code == "git" and (facts.get("branch") or "").startswith("sr-accept/"):
-        facts["sync_reaches"] = _sync_reaches(project, res, kept if placed else None)
     if commit and facts.get("commit"):
         commit = facts["commit"]
     if facts.get("problem"):
@@ -468,7 +453,9 @@ forget() {  # git's record of the worktree at $src (by the path it noted, as giv
   for d in "$common"/worktrees/*; do
     [ -f "$d/gitdir" ] || continue
     g=$(cat "$d/gitdir")
-    if [ "$g" = "$src/.git" ] || [ "$g" = "$base/.git" ]; then rm -rf "$d" || return 1; fi
+    [ "$g" = "$src/.git" ] || [ "$g" = "$base/.git" ] || continue
+    [ ! -e "$g" ] || continue  # a worktree is there now (the stage was emptied first): its record is its own
+    rm -rf "$d" || return 1
   done
   return 0
 }
@@ -684,17 +671,14 @@ def _sync_steps(project: Project, res: Resource, commit: str | None, facts: dict
 def _push_step(facts: dict, res: Resource) -> str:
     """Step a. of a code: git stage, the one decision for every layout: where the commit goes is push_targets'
     (facts["push_to"], else the remote); the remote's tracking refs skip it only when they describe the repository
-    the host clones; a merge candidate is left to rl compute sync only when sync pushes where this attempt does,
-    else it is replaced there under a lease on what is listed there now (rl replaces candidates each round)."""
+    the host clones; a merge candidate is published alone (rl compute sync would publish every pending one there),
+    replaced under a lease on what is listed there now (rl replaces candidates each round)."""
     branch, pushed, to = facts.get("branch"), facts.get("pushed") or [], facts.get("push_to")
     targets = to or [res.git_remote]
     url = facts.get("url")
     if pushed and not to and url and facts.get("fetch_url") == url and facts.get("push_urls") == [url]:
         return f"   a. Already on {', '.join(pushed)} (as of the last push or fetch)."
-    if branch and branch.startswith("sr-accept/"):
-        if not to and facts.get("sync_reaches"):
-            return (f"   a. Push it: rl compute sync {_sh(res.name)} (it pushes the merge candidate {branch} to "
-                    f"{res.git_remote})")
+    if branch and branch.startswith("sr-accept/"):  # only this attempt's candidate (sync would publish them all)
         ref, commit = f"refs/heads/{branch}", facts.get("commit") or "<commit>"
         if not to and facts.get("push_urls") and facts.get("push_urls") != [facts.get("fetch_url")]:
             targets = facts["push_urls"]  # (the remote lists where it fetches: lease on where it pushes)

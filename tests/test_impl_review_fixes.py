@@ -642,24 +642,12 @@ def test_a_late_refutation_marks_what_rests_on_the_result_for_rechecking(project
         assert tx.require(dec["id"]).get("needs_recheck") is True
 
 
-def test_a_candidate_goes_through_sync_only_when_sync_pushes_where_the_attempt_does(project, rl, tmp_path):
-    from conftest import git
-    flow.dispatched(project, rl)
-    root = project.project.root
-    git(root, "remote", "add", "one", str(tmp_path / "A.git"))
-    git(root, "remote", "add", "two", str(tmp_path / "B.git"))
-    _box(project, connect="ssh", code="git", git_remote="one")
-    a = _attempt(rl, "a")
-    with project.read() as tx:
-        rec = tx.require(a, "Attempt")["resource"]
-    from smooth_research.project import find_project
-    res = compute.resource(find_project(), "box")
-    assert compute._sync_reaches(find_project(), res, rec)
-    _box(project, connect="ssh", code="git", git_remote="two")  # the resource's remote is another one now
-    assert not compute._sync_reaches(find_project(), res, rec)
-    facts = {"branch": "sr-accept/T-0002", "commit": "c" * 40, "checkout": "/p", "sync_reaches": False}
-    step = compute._push_step(facts, res)
-    assert "rl compute sync" not in step and "--force-with-lease=refs/heads/sr-accept/T-0002:$old one" in step
+def test_a_candidate_is_published_alone_under_a_lease():
+    res = compute.Resource(name="box", kind="remote", host="h", jobs="shell", workspace="/ws", connect="ssh",
+                           code="git", git_remote="one")
+    step = compute._push_step({"branch": "sr-accept/T-0002", "commit": "c" * 40, "checkout": "/p"}, res)
+    assert "rl compute sync" not in step
+    assert f"--force-with-lease=refs/heads/sr-accept/T-0002:$old one {'c' * 40}:refs/heads/sr-accept/T-0002" in step
 
 
 def test_tracking_refs_of_another_repository_than_the_host_clones_do_not_skip_the_push():
@@ -704,12 +692,11 @@ def test_a_local_path_keeps_every_character_of_its_name():
 
 # -- series 3 round 2 (11fd37e) ------------------------------------------------------------------------------------
 
-def test_a_candidate_left_to_sync_is_synced_to_its_own_resource_and_leased_where_it_is_pushed():
+def test_a_candidate_is_leased_where_it_is_pushed():
     res = compute.Resource(name="box", kind="remote", host="h", jobs="shell", workspace="/ws", connect="ssh",
                            code="git", git_remote="jobsrepo")
-    facts = {"branch": "sr-accept/T-0002", "commit": "c" * 40, "checkout": "/p", "sync_reaches": True}
-    assert "rl compute sync box " in compute._push_step(facts, res)
-    split = {**facts, "sync_reaches": False, "fetch_url": "/A.git", "push_urls": ["/B.git"]}
+    facts = {"branch": "sr-accept/T-0002", "commit": "c" * 40, "checkout": "/p"}
+    split = {**facts, "fetch_url": "/A.git", "push_urls": ["/B.git"]}
     step = compute._push_step(split, res)
     assert "git ls-remote /B.git" in step and "jobsrepo" not in step
 
