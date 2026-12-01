@@ -44,7 +44,9 @@ rl run import-result --attempt ATT-0001-1 --request-id i-base-0 --manifest @rese
 rl evidence add --task T-0003 --summary "..." --level screening --results RES-0001,RES-0002
 ```
 
-Trial runs (smoke, timing) are `--trial --minutes N` and are never evidence.
+Trial runs (smoke, timing) are `--trial --minutes N` and are never evidence. `--minutes` is the run's expected
+duration, used only for the overdue reminder; it is no cost estimate. Runs that share one job each give the job's
+time, so adding them up gives nothing: cost is the usage record (below), once per job.
 A retry of a run is `--run RUN-x` with a new request id; the same request id with the same content returns the
 attempt it made.
 
@@ -318,7 +320,7 @@ Runs on this machine count no usage: record none for them. For a job on a remote
 scheduler accounted (an executor export records it for you): `{{rl}} run usage --accounting-ref "<scheduler>:<job
 id>" --quantity 0.17 --unit node_hours --resource-type compute --hardware "<node type>" --basis measured --attempts
 ATT-0001-1`. A shared job: one accounting ref, several `--attempts`, counted once; never split it into invented
-per-run numbers. Different units are never added, and unreported usage is not zero. When the recorded use of a
+per-run numbers, and never read the runs' `--minutes` as its cost. Different units are never added, and unreported usage is not zero. When the recorded use of a
 hypothesis task crosses a line of its envelope (`limits.envelope_lines`), its holder is told; at the last line the
 coordinator too. Nothing is stopped for it. A hypothesis task's envelope is, unless given, its hypothesis's tier
 ceiling (low, mid, high), read from the lines `- low: up to 10 node·h` of the Resource ceiling section of

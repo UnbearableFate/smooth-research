@@ -1176,3 +1176,14 @@ codex 的结论是"暂不能按第三稿整体进入实施"：第 1 批可以先
 
 评审点 5 上轮没有别的发布前必修项：新旧宿主与 pin 双向、旧二进制整轮、回退的数据边界、无 pin 项目的回退、安装版的手册路径、`--title`、断管、dist 收养都已核对。这最后一处修复没有再送审（三轮已用完）：改动只在一个文件的一个分支里，有会在旧代码上失败的回归用例。
 
+
+### 18.16 发布后的演示（两个宿主重装 0.8.0；全部角色 `codex:gpt-6-luna@high`；计算资源链接到 Miyabi；用户由我扮演）
+
+做法：重装 Claude 与 Codex 的 0.8.0（Codex 的 MCP 里登记 `miyabi-g`）；为演示建临时私有 GitHub 仓库；在 herdr 新 tab 里 `rl init`、`rl start`，资源 `miyabi`（`kind: remote`、`connect: pi-env-mcp:miyabi-g`、`jobs: mcp:miyabi-pbs`、`code: git`）；用户一方的批准、回答由我用 `rl` 的用户命令与 pane 完成。结果：协调者、科研者、研究者、两个审查者、树构建者都按流程走完，真实的 PBS 作业跑出六个结果，H-0001 得到 supported 的最终裁决；共 115 条事件，`rl doctor` 干净，没有角色提交 bug 报告。
+
+演示里看到的两处损失，都已修：
+
+- **`--minutes` 被当成成本。** 研究者给同一个作业里的六个 run 各写 `--minutes 2`（逾期提醒用的预计时长），把它们加起来得到 0.2 node·h，高于派发说明里的 0.1，于是自己 block，科研者也认同这个算术；作业第一次因 `PYTHONPATH` 失败后重试，这个加总又进了第二次 block/answer（连失败的第一轮一起算成 0.4）。两次都是读错了一个只给逾期提醒用的数。卡、`workflow.md` 的“本机运行”与“Usage”两处、CLI 的 `--minutes` 帮助各加一句：`--minutes` 只是逾期提醒用的预计时长，不是成本；共用一个作业的 run 各写作业的时间，加起来没有意义；成本就是 `rl run usage` 的记录，一个作业记一次。
+- **结束早于最后一次观察的旗标不会消。** 失败得很快的作业，包装报告的结束时间比研究者迟记的 `queued` 早几秒，`rl run record` 把它标成 `conflict` + `needs_check`（属性仍是 `queued`），这个规则是对的（跨来源只能按时间排序，矛盾是真的，不改）。研究者看过作业、再记一次结束后，属性变成 `ended`，旗标却还留着，`rl run show --active` 一直把六个已结束的 attempt 列为“unfinished”。现在：较新的一次观察若是 `ended`，就清掉 `needs_check`（较新的 `running` 不清，矛盾还在）；冲突提示里写明下一步：看作业，记下现在看到的，较新的记录即可定论。回归用例 `tests/test_observation_order.py`（两个，旧代码上都失败）。
+
+不改的：observer、会话、审查、`rl compute steps`、经 git 的取码与暂存、共享作业的用量只记一次，都按设计工作。演示留下的东西（临时仓库、Miyabi 工作目录、演示项目、Codex 的 `miyabi-g` 登记）由用户决定是否清理。

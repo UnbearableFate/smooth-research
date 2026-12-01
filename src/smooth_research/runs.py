@@ -460,15 +460,15 @@ def _project(att: dict, obs: dict, received: str) -> tuple[str, dict, list[str]]
     if not newer:
         if state == "ended":
             return "conflict", {"needs_check": True}, [
-                f"{obs['record_id']} reports ended at {obs['observed_at']}, earlier than the last observation; "
-                "order unclear — verify"]
+                f"{obs['record_id']} reports ended at {obs['observed_at']}, earlier than the last observation; order "
+                "unclear — look at the job and record what you see now (a newer record settles it)"]
         return "stale", {}, []
     if state == "unknown":
         return "applied", {**applied, "execution_state": "unknown"}, []
     changes = {**applied, "execution_state": state, "outcome": outcome,
                "last_trusted_state": state, "last_trusted_at": obs["observed_at"]}
     if state == "ended":
-        changes["closed_at"] = received
+        changes.update(closed_at=received, needs_check=False)  # a newer look that finds it ended settles "order unclear"
     return "applied", changes, []
 
 

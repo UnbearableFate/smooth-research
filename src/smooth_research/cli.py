@@ -1225,7 +1225,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--config", help="the run's configuration as JSON")
     s.add_argument("--split")
     s.add_argument("--commit")
-    s.add_argument("--minutes", type=float, help="expected duration (the attempt's expected end)")
+    s.add_argument("--minutes", type=float, help="expected duration, for the overdue reminder (no cost estimate; runs sharing a "
+                                          "job each give the job's)")
     s.add_argument("--trial", action="store_true", help="a trial run (tests, smoke, timing): never evidence, needs no review")
     s.add_argument("--deviation", help="register a run that differs from the manifest (not evidence)")
     s.add_argument("--purpose", choices=list(runs.PURPOSES))

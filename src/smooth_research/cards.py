@@ -180,7 +180,9 @@ Execute task:
    run: one on a worktree with uncommitted changes is refused (trials are not checked).
 2. Per run: `rl run register --task T-x --request-id <unique> --arm <arm> --seed <n> --minutes <expected>` (the
    arm's config and split are recorded; give --config with the whole configuration to change a parameter the
-   manifest lists under allowed, and --config/--split with --deviation for a run that deviates).
+   manifest lists under allowed, and --config/--split with --deviation for a run that deviates). `--minutes` is how
+   long the run should take, for the overdue reminder only; runs that share one job each give the job's time, and
+   their sum is no cost (cost is what `rl run usage` records, once per job).
    On a remote resource add `--resource <name>` and follow `rl compute steps --attempt ATT-x`. Start it yourself
    (locally: run the command; a cluster: the job tools), record what you see: `rl run record --attempt ATT-x
    --state running|ended [--outcome success|failed] --source <tool> [--exec-kind hpc_job --exec-namespace <ns>
