@@ -96,5 +96,5 @@ Fable → Opus or below, Opus → Sonnet or Haiku, Sonnet → Haiku; OpenAI: a s
 Subagents do not claim tasks, write records or talk to other sessions. The coordinator answers the user's
 questions about code, logs and outputs through a read-only subagent, so the material stays out of its context.
 The hypothesis tree is drafted by a session, not a subagent: the tree builder (`tree-builder`, role `tree`, on
-`models.tree`: the best model of each family at effort xhigh), which the coordinator opens with `{{rl}} tree open`
+`models.tree`: claude opus at effort high by default, then codex at xhigh), which the coordinator opens with `{{rl}} tree open`
 and the user talks to in its tab until they approve the draft (`{{rl}} tree prompt` tells it how).

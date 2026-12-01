@@ -150,11 +150,12 @@ def test_releasing_one_hypothesis_task_opens_one_scientist_named_after_it(projec
     s = opened(project)[S]
     assert s["herdr_tab"] in fake.tabs and S in fake.prompts[-1][1]
     pack = ok(rl("pack", who=S))
-    assert "Hypothesis task card" in pack and "step by step" in pack and "cheapest test" in pack
-    assert "dispatch it to a" in pack and "many at once" not in pack
+    assert "Hypothesis task card" in pack and "step by step" in pack and "cheapest test" in pack  # (the role card's)
+    assert "Dispatch it to a" in pack and "many at once" not in pack
+    assert pack.count("a reference, not a script") == 1  # said once: in the card, not again in the pack (design 12-01, G4)
     # the plan is read whole and the constraints are pointed to (11-29), not only the hypothesis's section
     root = project.project.root  # in full, from the project's main checkout: a worktree does not have them (design 12-01, G1)
-    assert f"source: {root}/docs/plan.md" in pack and "Read the source document whole and the constraints" in pack
+    assert f"source: {root}/docs/plan.md" in pack and "Read both documents" in pack
     assert f"constraints: {root}/docs/constraints.md —" in pack and "(not found)" not in pack
     with project.read() as tx:
         assert sessions.folder(project, tx, S) == str(gitops.checkout_in(project.project, "T-0001"))

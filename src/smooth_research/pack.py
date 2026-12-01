@@ -296,15 +296,6 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
     cardl += [f"constraints: {cons}" + ("" if cons.is_file() else " (not found)")
               + " — what only the user may change: claims in scope, data and compute use, the resource ceiling, "
               "actions that need their decision first"]
-    cardl += ["Read the source document whole and the constraints once, at the start; then work from the section "
-              "the source names (the data, baselines, evaluation and risks a plan describes elsewhere are usually "
-              "part of this test too). "
-              "How you test it is yours to decide: step by step, from the cheapest test that could settle it "
-              "(a small run, a feasibility check) to larger ones, at the least time and compute that proves or "
-              "refutes it. A detailed plan is a reference, not a script. Make a task when its work is at hand and "
-              "dispatch it to a researcher (a cheaper model; do one yourself only when handing it over costs more "
-              "than doing it); engineering that builds on itself is one task, or ordered with --depends-on. A "
-              "result that raises a new question may become a candidate hypothesis."]
     mine = {h["id"] for h in hyps}
     mark = {}
     for h in hyps:
@@ -319,10 +310,12 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
         while cur:
             chain.append(cur)
             cur = next((e["id"] for e in tx.out(cur, "derived_from") if e.get("primary")), None)
-    decs = []
+    decs, listed = [], set()
     for hid in dict.fromkeys(chain):
         for e in tx.inc(hid, "decides"):
-            decs.append(brief(tx.require(e["id"])))
+            if e["id"] not in listed:  # one decision, one line, however many hypotheses of the chain it decides
+                listed.add(e["id"])
+                decs.append(brief(tx.require(e["id"])))
     for h in hyps:
         if h.get("composite"):
             for e in tx.inc(h["id"], "derived_from"):

@@ -126,7 +126,7 @@ def draft_panel(store: Store) -> str:
     d = tree.read(store.project)
     rel = f"{tree.DRAFT_DIR}/{tree.DRAFT_FILE}"
     head = (f"<section class=\"panel draft\" aria-label=\"建树草稿\"><h2>建树草稿 <span class=\"badge\">草稿，还没有记录"
-            f"</span></h2><p class=\"muted\"><span class=\"mono\">{esc(rel)}</span> · 你批准以后，协调者用 "
+            f"</span></h2><p class=\"muted\"><span class=\"mono\">{esc(rel)}</span> · 你批准以后，建树者用 "
             "<span class=\"mono\">rl tree record</span> 一次记下；这之前要改哪里，在 herdr 里建树者（tree-builder）的标签页里告诉它，改多少次都行。</p>")
     problems = ("<div class=\"problems\"><b>格式问题（记录之前要改好）：</b><ul>"
                 + "".join(f"<li>{esc(p)}</li>" for p in d.problems) + "</ul></div>") if d.problems else ""

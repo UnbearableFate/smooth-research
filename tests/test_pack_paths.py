@@ -49,3 +49,16 @@ def test_an_output_of_a_task_the_work_depends_on_is_read_in_that_tasks_checkout(
     pack = ok(rl("pack", who="researcher-T-0003"))
     mine = gitops.checkout_in(project.project, "T-0002") / "research/work/T-0002/mean3-0.json"
     assert f"(in T-0002's checkout: {mine})" in pack and mine.is_file()
+
+
+def test_a_decision_that_decides_several_hypotheses_of_the_chain_is_one_line_of_the_scientists_pack(project, rl):
+    flow.approved(project, rl)
+    with project.write() as tx:  # the route decision of the tree decides the hypothesis and, here, a second one under it
+        h2 = tx.next_id("Hypothesis")
+        tx.create("Hypothesis", {"id": h2, "label": "H1.1", "title": "tails", "statement": "s", "purpose": "p",
+                                 "evidence_status": "untested", "disposition": "active", "revision": 1})
+        tx.link("derived_from", h2, "H-0001", primary=True)
+        tx.link("decides", "D-0001", h2, revision=1)
+        tx.link("targets", "T-0001", h2)
+    pack = ok(rl("pack", who=S))
+    assert pack.count("D-0001 [route/final") == 1

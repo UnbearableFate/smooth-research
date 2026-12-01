@@ -41,6 +41,16 @@ def _writes(args) -> bool:
     return actions is not None and getattr(args, "action", None) not in actions
 
 
+def read_only_text() -> str:
+    """The commands --read-only runs, as the table above has them: what the refusal lists is what is allowed."""
+    out: list[str] = []
+    for command, actions in READ_ONLY.items():
+        if actions is None or None in actions:
+            out.append(command)
+        out += [f"{command} {a}" for a in actions or () if a]
+    return ", ".join(out)
+
+
 def _check_read_only(args) -> None:
     """rl --read-only refuses up front a command that would write records, files or caches; the ones it runs open
     the records without upgrading them or creating anything (Store.read_only)."""
@@ -48,8 +58,7 @@ def _check_read_only(args) -> None:
     if _writes(args):
         what = " ".join(x for x in (args.command, action) if x)
         raise RLError("READ_ONLY", f"rl {what} writes (records, files or caches), and --read-only writes nothing. "
-                                   "It reads with status, show, history, tree, doctor, inbox, pack, refs, "
-                                   "compute (show, steps) and the list and show subcommands")
+                                   f"It runs: {read_only_text()}")
 
 
 def _store(args) -> Store:

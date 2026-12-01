@@ -3,8 +3,9 @@
 A plugin for Claude Code and Codex, and the `rl` command-line tool behind it, for evidence-driven ML research. The
 user's research plan sets the direction. A team of agent sessions turns it into a tree of testable hypotheses,
 designs experiments, runs them, and records runs, results, evidence and decisions in one database per project,
-until a hypothesis has a reviewed verdict or the research stops. The current design is
-`design/smooth-research-redesign-2026-11-27.md` (in Chinese); earlier ones are under `design/old/`.
+until a hypothesis has a reviewed verdict or the research stops. The designs are in `design/` (in Chinese): the one
+being carried out is under `design/doing/`; earlier ones, the 2026-11-27 redesign this version grew from included, are
+under `design/old/`.
 
 The plugin only guides and records. It never refuses an agent's work for the process's sake and never schedules
 anyone: the CLI refuses only what it cannot record, or what would be recorded falsely; any other step outside the

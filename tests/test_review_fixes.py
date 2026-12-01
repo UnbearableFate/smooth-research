@@ -9,6 +9,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -63,7 +64,16 @@ def _old_watcher_beat(store, pid, **more) -> None:
 
 
 def _sleeper(*argv, cwd=None):
-    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *argv], cwd=cwd)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *argv], cwd=cwd)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:  # the command line is the process's own once it has started (not its parent's)
+        try:
+            if argv and argv[0] in Path(f"/proc/{proc.pid}/cmdline").read_text():
+                break
+        except OSError:
+            pass
+        time.sleep(0.02)
+    return proc
 
 
 def test_a_watcher_from_before_schema_6_is_not_this_observer_and_rl_resume_stops_it(project, rl):

@@ -102,9 +102,11 @@ repository: the branch or worktree it came from does not matter, and a branch th
 queued job. The attempts of one commit share it; each notes its use in `<src>.users/<ATT>`, its job releases it at
 the end, and a printed script removes it once no attempt in the records needs it (`{{rl}} compute steps --cleanup`
 lists them). Workspace layout: `repo.git` (a bare clone the host fetches into; every stage depends on it, never
-move or delete it), `src/<commit>` with its `.ready`/`.staging` markers and `.users/`, `runs/<ATT>/` (one
-directory per attempt); `snapshots/<commit>/` only for an explicit `code: archive` over ssh or pi-env-mcp. The executor owns its own ledger and scheduler logs; do not
-edit them. One workspace per research project, never shared: request keys are unique only inside it.
+move or delete it), `src/<commit>` with its `.ready`/`.staging` markers and `.users/`, `runs/<project id>/<ATT>/`
+(one directory per attempt; `runs/<ATT>/` for an attempt of an older version); `snapshots/<commit>/` only for an explicit
+`code: archive` over ssh or pi-env-mcp. The executor owns its own ledger and scheduler logs; do not edit them. Projects
+may share a workspace: what an attempt has there (its run directory, its use of a stage, its request key) carries its
+project's id, and a source stage is shared by commit.
 
 Code by git, at the start: the coordinator runs `{{rl}} compute sync`. For the resources
 with `code: git` it pushes the current branch to their git remote. When that remote is missing and

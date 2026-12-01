@@ -260,9 +260,9 @@ experiments.
 1. `rl tree prompt` prints how: the documents to read whole, the user's request, the tree as recorded, what a
    hypothesis is, the draft's format. Write research/tree-draft/tree.yaml and research/tree-draft/constraints.md;
    `rl tree check` until it reports no problems.
-2. `rl view` draws both drafts on docs/research.html. Tell the user briefly what the tree claims and why, the
-   doubts, what the constraints leave open, and ask the questions only they can settle. Change the drafts as they
-   say, as often as they like (`rl tree check` after each change). You end your turn while you wait for them.
+2. When `rl tree check` reports no problems, go through the drafts with the user in your pane as the last section
+   of `rl tree prompt` says (`rl view` draws both drafts), and change them as they say, as often as they like. You
+   end your turn while you wait for them.
 3. When they approve (one approval covers the tree and the constraints): `rl tree record --approval "<their
    words>"`. It tells the coordinator, who schedules the hypotheses; tell the user so. Your work is done then.
 A question about what comes after the tree (scheduling, tasks, budgets in use) is the coordinator's: say so.
