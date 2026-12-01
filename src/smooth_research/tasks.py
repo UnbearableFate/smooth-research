@@ -1094,16 +1094,33 @@ def answer(store: Store, actor: Actor, tid: str, text: str) -> dict:
     return _result(tid, f"{tid} back with {task.get('holder')}", fl, wake=[task.get("holder")])
 
 
-def set_prep(store: Store, actor: Actor, tid: str, requirement: str | None, done_check: str | None) -> dict:
-    """A prep task's requirement or done check is changed, usually by its maker."""
-    fl = _check(actor, "scientist", "coordinator", what="changing a preparation task")
+def set_task(store: Store, actor: Actor, tid: str, envelope: str | None = None, estimate: str | None = None,
+             requirement: str | None = None, done_check: str | None = None) -> dict:
+    """rl task set: everything the command changes is changed in one transaction (design 12-01, H8), or none of it. The
+    envelope (the coordinator's) and the estimate (the scientist's) are the card's; the requirement and the done check
+    are a preparation task's, usually changed by its maker. A change of the envelope keeps its own event type
+    (task.envelope): the rules read the line it moves."""
+    if not any((envelope, estimate, requirement, done_check)):
+        raise RLError("INVALID", "rl task set changes --envelope, --estimate, --requirement or --done-check: give one")
+    fl = Flags(actor.name if actor else "?")
+    if envelope or estimate:
+        need(actor, "coordinator" if envelope else "scientist", what="changing a task card", flags=fl)
+    if requirement or done_check:
+        fl.items.extend(f for f in _check(actor, "scientist", "coordinator", what="changing a preparation task").items
+                        if f not in fl.items)
     with store.write() as tx:
         task = tx.require(tid, "Task")
-        if task["kind"] != "prep":
+        if (requirement or done_check) and task["kind"] != "prep":
             raise RLError("INVALID", f"{tid} is a {task['kind']} task, not a preparation task")
-        tx.update(tid, {k: v for k, v in (("requirement", requirement), ("done_check", done_check)) if v})
+        tx.update(tid, {k: v for k, v in (("envelope", envelope), ("estimate", estimate), ("requirement", requirement),
+                                         ("done_check", done_check)) if v})
         fl.write(tx, tid)
-        tx.event("task.prep_changed", tid, f"requirement/done check changed by {actor.name}")
+        if envelope:
+            tx.event("task.envelope", tid, envelope)
+        if estimate:
+            tx.event("task.estimate", tid, estimate)
+        if requirement or done_check:
+            tx.event("task.prep_changed", tid, f"requirement/done check changed by {actor.name if actor else '?'}")
     return _result(tid, f"{tid} changed", fl)
 
 

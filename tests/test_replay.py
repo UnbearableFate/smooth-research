@@ -153,8 +153,9 @@ def test_releasing_one_hypothesis_task_opens_one_scientist_named_after_it(projec
     assert "Hypothesis task card" in pack and "step by step" in pack and "cheapest test" in pack
     assert "dispatch it to a" in pack and "many at once" not in pack
     # the plan is read whole and the constraints are pointed to (11-29), not only the hypothesis's section
-    assert "source: docs/plan.md" in pack and "Read the source document whole and the constraints" in pack
-    assert "constraints: docs/constraints.md —" in pack and "constraints: docs/constraints.md (not found)" not in pack
+    root = project.project.root  # in full, from the project's main checkout: a worktree does not have them (design 12-01, G1)
+    assert f"source: {root}/docs/plan.md" in pack and "Read the source document whole and the constraints" in pack
+    assert f"constraints: {root}/docs/constraints.md —" in pack and "(not found)" not in pack
     with project.read() as tx:
         assert sessions.folder(project, tx, S) == str(gitops.checkout_in(project.project, "T-0001"))
 

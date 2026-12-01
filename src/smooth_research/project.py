@@ -51,6 +51,7 @@ UNREAD = "_unread"  # in a loaded configuration: why the file could not be read
 # agents.clear_context_tokens) are reported as unknown and have no effect.
 DEFAULT_CONFIG: dict = {
     "version": 1,
+    "title": None,  # the project's name on the research page (rl start --title writes it); the directory's name when empty
     "models": {
         "coordinator": ["claude:claude-opus-5-5@medium", "codex:gpt-6-astra@high"],
         "scientist": ["claude:claude-opus-5-5@xhigh", "codex:gpt-6.2-astra@high"],

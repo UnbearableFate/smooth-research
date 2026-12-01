@@ -94,6 +94,15 @@ def L(value) -> list[str]:
 # -- project --------------------------------------------------------------------------------------------------
 
 
+def _param(text: str) -> tuple[str, str]:
+    """--param NAME=VALUE, read when the arguments are (design 12-01, H6): a malformed one is a usage error, not a
+    traceback after the command has begun."""
+    name, sep, value = text.partition("=")
+    if not sep or not name.strip():
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=VALUE")
+    return name.strip(), value
+
+
 def cmd_init(args):
     return research.init_config(Path(args.dir or ".").expanduser())  # as bin/rl reads it: ~ is the home directory
 
@@ -127,11 +136,24 @@ def _commit_all(root: Path) -> str:
     return f"committed the working tree ({git('rev-parse', '--short', 'HEAD').stdout.strip()})"
 
 
-def _run_on(store: Store, focus: bool = False) -> list[str]:
+def _run_on(store: Store, focus: bool = False) -> tuple[list[str], list[str]]:
     """What rl resume and rl start share (3.3): bring the candidate branches of older merge-test jobs back to the
     records, open the coordinator, tell every session with work what it was not told (opening the ones not open),
-    start the observer. An interrupted acceptance is its acceptor's to-do (rl task accept finishes it)."""
-    done = [x for x in [watch.retire_older(store), watch.replace_stale(store)] if x]
+    start the observer. An interrupted acceptance is its acceptor's to-do (rl task accept finishes it). One step that
+    fails is said and the others go on (design 12-01, H7): what was already handed over is not lost with the summary.
+    Returns the lines and the errors (each also in the lines)."""
+    done: list[str] = []
+    errors: list[str] = []
+
+    def attempt(what: str, step):
+        try:
+            return step()
+        except Exception as exc:  # noqa: BLE001 -- one step does not take the others, or the summary, away
+            errors.append(f"{what}: {getattr(exc, 'message', None) or exc}")
+            done.append(errors[-1])
+            return None
+    done += [x for x in [attempt("the older observer was not stopped", lambda: watch.retire_older(store)),
+                         attempt("the stale observer was not replaced", lambda: watch.replace_stale(store))] if x]
     try:
         if tasks.repair_candidates(store):
             done.append("candidate branches of older merge-test jobs brought back to the records")
@@ -144,16 +166,22 @@ def _run_on(store: Store, focus: bool = False) -> list[str]:
         done.append(f"no session was opened: {problem}. rl session open NAME --print prints the command that "
                     "opens one by hand")
     else:
-        done.append(sessions.ensure_coordinator(store))
+        done += [x for x in [attempt("the coordinator was not opened", lambda: sessions.ensure_coordinator(store))] if x]
         if focus and not terminal:
-            done += [x for x in [sessions.focus(store, "coordinator")] if x]
+            done += [x for x in [attempt("the coordinator was not focused", lambda: sessions.focus(store, "coordinator"))]
+                     if x]
         if not problem:
-            with store.read() as tx:
-                items = inbox.all_items(tx, store.project.config)
-            done += [w for w in sessions.wake_all(store, sorted({i.to for i in inbox.has_work(items) if i.to != "user"}))
-                     if not w.endswith(": told already")]
-    done.append(watch.start(store))
-    return done
+            def wake() -> list[str]:
+                with store.read() as tx:
+                    items = inbox.all_items(tx, store.project.config)
+                return [w for w in sessions.wake_all(store, sorted({i.to for i in inbox.has_work(items)
+                                                                   if i.to != "user"}))
+                        if not w.endswith(": told already")]
+            done += attempt("the sessions with work were not told", wake) or []
+    started = attempt("the observer was not started", lambda: watch.start(store))
+    if started:
+        done.append(started)
+    return done, errors
 
 
 def cmd_start(args):
@@ -186,8 +214,9 @@ def cmd_start(args):
         done.append("herdr is not here and this is not a terminal: start the coordinator in a terminal with\n  "
                     + sessions.print_command(store, "coordinator"))
         return {"summary": "\n".join(done + [""] + status_lines(store)), "warnings": made["warnings"]}
-    done += _run_on(store, focus=True)
-    return {"summary": "\n".join(done + [""] + status_lines(store)), "warnings": made["warnings"]}
+    lines, errors = _run_on(store, focus=True)
+    return {"summary": "\n".join(done + lines + [""] + status_lines(store)), "warnings": made["warnings"],
+            **({"errors": errors} if errors else {})}
 
 
 def cmd_pack(args):
@@ -352,7 +381,8 @@ def cmd_resume(args):
     """Run the project on, once (3.3): finish interrupted acceptances, open the coordinator, tell every session with
     work what it was not told (opening the ones not open), start the observer; then the status. Safe to run again."""
     store = _store(args)
-    return {"summary": "\n".join(_run_on(store) + [""] + status_lines(store))}
+    lines, errors = _run_on(store)
+    return {"summary": "\n".join(lines + [""] + status_lines(store)), **({"errors": errors} if errors else {})}
 
 
 def cmd_session(args):
@@ -605,19 +635,7 @@ def cmd_task(args):
     if a == "answer":
         return tasks.answer(store, actor, args.id, args.text)
     if a == "set":
-        if args.envelope or args.estimate:
-            from .flags import Flags
-            fl = Flags(actor.name if actor else "?")
-            need(actor, "coordinator" if args.envelope else "scientist", what="changing a task card", flags=fl)
-            with store.write() as tx:
-                t = tx.require(args.id, "Task")
-                tx.update(args.id, {k: v for k, v in (("envelope", args.envelope), ("estimate", args.estimate)) if v})
-                fl.write(tx, args.id)
-                tx.event("task.envelope" if args.envelope else "task.estimate", args.id,
-                         args.envelope or args.estimate)
-            if not (args.requirement or args.done_check):
-                return {"summary": f"{t['id']} changed", "flags": fl.items}
-        return tasks.set_prep(store, actor, args.id, args.requirement, args.done_check)
+        return tasks.set_task(store, actor, args.id, args.envelope, args.estimate, args.requirement, args.done_check)
     if a == "deliver":
         return tasks.deliver(store, actor, args.id, args.conclusion, args.limitations, L(args.outputs),
                              args.reusable, args.note)
@@ -706,7 +724,7 @@ def cmd_run(args):
     store, actor, a = _store(args), _actor(args), args.action
     if a == "register":
         config = load_json_arg(args.config)
-        params = dict(p.split("=", 1) for p in args.param or [])
+        params = dict(args.param or [])
         return runs.register(store, actor, args.task, args.request_id, args.arm, args.seed, config, args.split,
                              args.commit, args.minutes, args.trial, args.deviation, args.purpose, args.ticket,
                              args.run, args.resource, params or None)
@@ -874,7 +892,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--plan", help="the research plan, one Markdown file (copied to docs/plan.md and sealed)")
     sp.add_argument("--prompt", help="your request for the tree builder, in your words; you talk to it in its tab "
                                      "afterwards until you approve the draft")
-    sp.add_argument("--title")
+    sp.add_argument("--title", help="the project's name on the research page (written to smooth-research.yaml as title)")
     sp.add_argument("--no-exec", action="store_true",
                     help="outside herdr: print the command that starts the coordinator instead of running it here")
     sp = add("pack", cmd_pack, "the pack of the calling session: role card, its card, inbox, material")
@@ -1201,7 +1219,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--ticket")
     s.add_argument("--run", help="a new attempt of this run")
     s.add_argument("--resource")
-    s.add_argument("--param", action="append")
+    s.add_argument("--param", action="append", type=_param, metavar="NAME=VALUE")
     s = ss.add_parser("ended", help="the executor's command delivery: the notification JSON on stdin")
     s.add_argument("--attempt")
     s.add_argument("--outcome", choices=ENUMS["outcome"])
@@ -1308,6 +1326,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return _main(args)
+    except BrokenPipeError:  # whoever reads our output went away (rl status | head): what was written stays written
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # (the flush at exit would meet it again)
+        except (OSError, ValueError):
+            pass
+        return 0
     except Exception:  # not a refusal rl reports: the traceback, and where a plugin problem is recorded
         traceback.print_exc()
         store = getattr(args, "store", None)

@@ -321,7 +321,7 @@ def render(store: Store) -> str:
     if glossary.is_file():
         gloss = ("<details class=\"glossary\"><summary>术语表</summary><pre class=\"gl\">"
                  + esc(glossary.read_text(encoding="utf-8", errors="replace")) + "</pre></details>")
-    title = store.project.config.get("title") or store.project.root.name
+    title = store.project.config.get("title") or c["meta"].get("title") or store.project.root.name  # (older projects: Meta)
     hs = list(hyps.values())
     cnt = {k: sum(1 for h in hs if h["evidence_status"] == k) for k in ("supported", "challenged", "inconclusive",
                                                                           "untested")}

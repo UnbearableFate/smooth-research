@@ -216,8 +216,19 @@ def source_lines(store: Store, h: dict) -> list[str]:
     from .tree import source_parts
     doc, section = source_parts(store.project, h.get("source"))
     doc = doc or store.project.rel(store.project.plan_path)
-    missing = "" if store.project.abs(doc).is_file() else " (not found)"
-    return [f"  source: {doc}{missing}" + (f" § {section}" if section else "")]
+    where = store.project.abs(doc)  # the project's own file, in its main checkout: a task worktree may not have it (G1)
+    missing = "" if where.is_file() else " (not found)"
+    return [f"  source: {where}{missing}" + (f" § {section}" if section else "")]
+
+
+def _output_where(store: Store, tid: str, path: str) -> str:
+    """An output of another task, as it can be read from here (design 12-01, G1): its path, and where the file is in that
+    task's own checkout when it is there now (what the task made is in its worktree, not in yours until it is merged)."""
+    try:
+        there = gitops.checkout_in(store.project, tid) / path
+    except RLError:
+        return path
+    return f"{path} (in {tid}'s checkout: {there})" if there.exists() else path
 
 
 def _worktree(store: Store, t: dict) -> str:
@@ -281,8 +292,8 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
                   + f" · cost estimate: {h.get('cost') or '-'}"]
         cardl += source_lines(store, h)
         cardl += [f"  flag: {flagline(f)}" for f in open_flags(tx, store.project, h)]
-    cons = store.project.constraints_path
-    cardl += [f"constraints: {store.project.rel(cons)}" + ("" if cons.is_file() else " (not found)")
+    cons = store.project.constraints_path  # in the project's main checkout, where rl tree record writes it: not in your worktree
+    cardl += [f"constraints: {cons}" + ("" if cons.is_file() else " (not found)")
               + " — what only the user may change: claims in scope, data and compute use, the resource ceiling, "
               "actions that need their decision first"]
     cardl += ["Read the source document whole and the constraints once, at the start; then work from the section "
@@ -374,7 +385,8 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str]
                    + ("" if f["severity"] in ("medium", "high") else " (a low note: you may skip it)")
                    for f in r.get("findings") or [] if f["status"] in ("open", "draft", "rejected", "disputed")]
     deps = [f"{d['id']} {tx.require(d['id'])['title']}: " + ", ".join(
-        o["path"] if isinstance(o, dict) else o for o in tx.require(d["id"]).get("outputs") or [])
+        _output_where(store, d["id"], o["path"] if isinstance(o, dict) else o)
+        for o in tx.require(d["id"]).get("outputs") or [])
         for d in tx.out(t["id"], "depends_on")]
     compute = _compute(store)
     return [("Task card", cardl, False),

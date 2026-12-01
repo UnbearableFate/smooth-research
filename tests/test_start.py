@@ -157,3 +157,33 @@ def test_two_different_plans_started_at_once_leave_the_plan_of_the_one_that_regi
     assert (root / rev["object_path"]).read_text() == "# plan A\n"
     # the same plan started again by another process is the same project, as before
     research.start_project(project, str(tmp_path / "A.md"))
+
+
+def test_start_title_is_kept_in_the_configuration_as_a_valid_key_and_an_older_project_keeps_its_meta_title(tmp_path, rl,
+                                                                                                          monkeypatch):
+    from smooth_research import research
+    from smooth_research.project import Project, load_config, config_warnings
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "plan.md").write_text("# plan\n")
+    research.init_config(root)
+    project = Project(root.resolve(), load_config(root.resolve()))
+    research.start_project(project, str(root / "plan.md"), '  The "toy" study  ')
+    text = (root / "smooth-research.yaml").read_text()
+    assert text.count("\ntitle: ") == 1 and "# Smooth Research configuration" in text  # a line added, the comments stay
+    config = load_config(root.resolve())
+    assert config["title"] == 'The "toy" study' and not [w for w in config_warnings(config) if "title" in w]
+    monkeypatch.chdir(root)
+    ok(rl("view"))
+    assert "The &quot;toy&quot; study" in (root / "docs" / "research.html").read_text(encoding="utf-8") or \
+        'The "toy" study' in (root / "docs" / "research.html").read_text(encoding="utf-8")
+    research.start_project(Project(root.resolve(), load_config(root.resolve())), str(root / "plan.md"), "Renamed")
+    assert (root / "smooth-research.yaml").read_text().count("\ntitle: ") == 1  # replaced, not added again
+    assert load_config(root.resolve())["title"] == "Renamed"
+    # a project made by an older version: its title is in Meta only
+    (root / "smooth-research.yaml").write_text("version: 1\n")
+    from smooth_research.store import Store
+    with Store(Project(root.resolve(), load_config(root.resolve())), "t").write() as tx:
+        tx.set_meta(title="Older title")
+    ok(rl("view"))
+    assert "Older title" in (root / "docs" / "research.html").read_text(encoding="utf-8")

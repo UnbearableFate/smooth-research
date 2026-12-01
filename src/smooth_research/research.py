@@ -82,11 +82,27 @@ def init_config(root: Path) -> dict:
             "warnings": project.warnings, "summary": "\n".join(lines), "next": nxt}
 
 
+def set_title(root: Path, title: str) -> None:
+    """rl start --title: the project's name on the research page, kept in the configuration as its `title` key (design
+    12-01, H9). A title line of the file is replaced, else one is added; the rest of the file (its comments too) stays."""
+    import json
+    import re
+    path = root / CONFIG_NAME
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    line = f"title: {json.dumps(title, ensure_ascii=False)}"
+    found = re.subn(r"(?m)^title:.*$", lambda _: line, text, count=1)
+    atomic_write(path, (found[0] if found[1] else text.rstrip("\n") + ("\n" if text else "") + line + "\n").encode("utf-8"),
+                 shared=True)
+
+
 def start_project(project: Project, plan: str | None = None, title: str | None = None) -> dict:
     """rl start (design 2026-11-28, 3.2): the fixed directories, the records, and the plan sealed as docs/plan.md.
     A new project starts from its plan; a started one keeps the plan it holds (a different one is refused)."""
     root = project.root
     ensure_layout(project)
+    if title and title.strip() and project.config.get("title") != title.strip():  # asked for: kept in the configuration
+        set_title(root, title.strip())
+        project.config["title"] = title.strip()
     created = not project.db_path.exists()
     if created and not plan:
         raise RLError("INVALID", "a new project starts from its plan: rl start --plan <plan.md>")
