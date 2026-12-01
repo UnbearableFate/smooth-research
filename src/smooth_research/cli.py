@@ -14,7 +14,7 @@ import traceback
 from pathlib import Path
 
 from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, observe, pack, page, refs,
-               research, reviews, runs, snapshot, tasks, upgrade, usage, verify, watch)
+               research, reviews, runs, sessions, snapshot, tasks, upgrade, usage, verify, watch)
 from .project import constraint_tiers, find_project
 from .roles import Actor, current, need
 from . import schema
@@ -124,7 +124,6 @@ def _run_on(store: Store, focus: bool = False) -> list[str]:
     """What rl resume and rl start share (3.3): bring the candidate branches of older merge-test jobs back to the
     records, open the coordinator, tell every session with work what it was not told (opening the ones not open),
     start the observer. An interrupted acceptance is its acceptor's to-do (rl task accept finishes it)."""
-    from . import sessions
     done = [x for x in [watch.retire_older(store), watch.replace_stale(store)] if x]
     try:
         if tasks.repair_candidates(store):
@@ -154,7 +153,6 @@ def cmd_start(args):
     """rl start (design 2026-11-28, 3.2): the records and the sealed plan, the user's request for the tree builder
     (--prompt, design 2026-11-29), a commit of the working tree, then the coordinator and the observer. Outside herdr,
     at a terminal, the coordinator runs in this terminal (exec)."""
-    from . import sessions
     project = find_project(args.project)
     if args.prompt is not None and not args.prompt.strip():
         raise RLError("INVALID", "--prompt takes your request for the tree builder: --prompt \"<your words>\"")
@@ -353,7 +351,6 @@ def cmd_resume(args):
 
 def cmd_session(args):
     """Open, close or list sessions by hand (3.3)."""
-    from . import sessions
     store = _store(args)
     if args.action == "list":
         return {"summary": "\n".join(sessions.rows(store))}
@@ -765,7 +762,10 @@ def cmd_paper(args):
 
 
 def cmd_agent(args):
-    """The coordinator answers a session's dialog (11.3); anyone may look at it."""
+    """The coordinator answers a session's dialog (11.3); anyone may look at it. An answer is for the dialog the
+    coordinator was told about: before each key and before the confirming Enter the screen is checked to still show
+    that one (design 2026-12-01, B5): a dialog replaced by another, with an option of the same name already selected, is not
+    confirmed."""
     store = _store(args)
     with store.read() as tx:
         opened = [x for x in tx.all("Session", name=args.name) if x["status"] == "open"]
@@ -780,14 +780,38 @@ def cmd_agent(args):
     if actor is not None and actor.role != "coordinator":  # the coordinator's step, or the user's (3.3)
         warnings.append(f"a session's dialog is answered by the coordinator or the user; {actor.name} answered it")
     screen = herdr.read(pane)
-    why = launch.select(pane, args.option, screen, lambda now: True)
+    shown = launch.excerpt(screen, 300)
+    recorded = s.get("needs_decision")
+    if recorded and not launch.same_dialog(recorded, shown):
+        raise RLError("CONFLICT", f"{args.name} stands at another dialog than the one you were told of (it was "
+                                  f"replaced): nothing was pressed. rl agent dialog {args.name} shows the one there now")
+    if not recorded:  # noticed by this command before the observer's beat: the dialog on the screen is the one
+        with store.write() as tx:
+            changes, new_dialog = sessions.dialog_changes(s, shown)
+            tx.update(s["id"], {**changes, "needs_decision_id": sessions.note_dialog(tx, s, shown)})
+        s = {**s, "needs_decision": shown}
+    instance = None
+    with store.read() as tx:
+        instance = tx.require(s["id"], "Session").get("needs_decision_id")
+
+    def still(now: str) -> bool:
+        return launch.same_dialog(s.get("needs_decision"), launch.excerpt(now, 300))
+    why = launch.select(pane, args.option, screen, still)
     if why:
         raise RLError("INVALID", why)
+    last = herdr.read(pane)  # the screen the Enter would confirm
+    if not still(last) or not (launch.option_line(last, args.option) or "").lstrip().startswith(launch.SELECTED):
+        raise RLError("CONFLICT", f"the dialog of {args.name} changed before it was confirmed: nothing was confirmed. "
+                                  f"rl agent dialog {args.name} shows what is there now")
     herdr.keys(pane, "enter")
     with store.write() as tx:
-        tx.update(s["id"], {"needs_decision": None})
+        now = tx.require(s["id"], "Session")
+        if now.get("needs_decision_id") == instance:  # this dialog is answered; a newer one the observer noted is not
+            tx.update(s["id"], {"needs_decision": None, "needs_decision_id": None})
         tx.event("session.answered", args.name, f"{args.option}: {args.reason}")
-    return {"summary": f"{args.name}: answered {args.option!r}", "warnings": warnings}
+    first = sessions.deliver_first(store, args.name)  # a session opened at this dialog is told what it is, once
+    return {"summary": f"{args.name}: answered {args.option!r}" + (f"; its first prompt: {first}" if first else ""),
+            "warnings": warnings}
 
 
 # -- parser ---------------------------------------------------------------------------------------------------

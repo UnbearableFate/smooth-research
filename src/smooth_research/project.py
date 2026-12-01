@@ -408,8 +408,7 @@ def _minutes(value) -> bool:
 
 
 def usage_percent(config: dict, key: str) -> float:
-    """Percent left in a subscription window at which a host's sessions hand over: usage.switch_left_percent, or
-    usage.coordinator_host_left_percent on the coordinator's own host."""
+    """Percent left in a subscription window at which a host's sessions hand over: usage.switch_left_percent."""
     usage = config.get("usage")
     value = usage.get(key) if isinstance(usage, dict) else None
     return float(value) if _percent(value) else float(DEFAULT_CONFIG["usage"][key])

@@ -164,15 +164,16 @@ def choose_entry(store: Store, role: str, prefer: str | None = None) -> adapters
     in the list and usable. Read when a session opens; an open session keeps its model (3.3)."""
     entries = [e for e in usable_entries(store.project.config, role)
                if e.entry != "manual" and adapters.available(e) is None]
-    if prefer:
-        same = [e for e in entries if str(e) == prefer]
-        if same:
-            return same[0]
     try:
         low = usage.low_hosts(store)
     except Exception:  # a reading that cannot be parsed changes no choice
         low = {}
-    entries.sort(key=lambda e: e.entry in low)
+    entries.sort(key=lambda e: e.entry in low)  # hosts at their limit last, none left out: one entry is always kept
+    if prefer:
+        same = [e for e in entries if str(e) == prefer]
+        # the entry of its earlier conversation, unless its host is at its limit and another host is not (design 2026-12-01, B6)
+        if same and (same[0].entry not in low or entries[0].entry in low):
+            return same[0]
     return entries[0] if entries else None
 
 
@@ -768,8 +769,11 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
             tx.update(sid, {"status": "ended", "ended_at": now_utc()})
             tx.event("session.failed", name, exc.message[:300])
         return f"could not open {name}: {exc.message[:300]}; remedy: rl session open {name}"
-    bind = {"herdr_tab": started["tab"], "herdr_pane": started["pane"], "host_session_id": started["host_session"],
-            "last_active_at": now_utc()}
+    # a new fresh budget for what is written now: the agent's start (up to 90 s) is not part of the time the writes after it
+    # may wait for the store (design 2026-12-01, B6)
+    _HANDOFF.set(time.monotonic() + NOTICE_BUDGET_S)
+    bind = {"herdr_tab": started["tab"], "herdr_pane": started["pane"], "last_active_at": now_utc(),
+            **({"host_session_id": started["host_session"]} if started["host_session"] else {})}
     shown, new_dialog = dialog_changes(s, started["waiting"])
 
     def bound_it(tx: Tx) -> None:
@@ -778,22 +782,49 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
     unbound = not settle(store, bound_it)  # the pane is started: noting it never starts another (2.3)
     s = {**s, **bind, **shown}
     if started["waiting"]:
-        return f"{name}: opened, waits at a dialog ({started['waiting'][:200]})" + (
-            "; the record of its pane could not be written" if unbound else "")
+        said = f"{name}: opened, waits at a dialog ({started['waiting'][:200]})"
+        if unbound:
+            return said + "; the record of its pane could not be written"
+        if name == "coordinator":  # the dialog of the coordinator's own session is the user's to answer
+            return said + ": yours to answer in its pane (rl status shows it)"
+        # the coordinator decides it (the item of B2 is on its list now): told by this command, not left to the observer's
+        # next beat (design 2026-12-01, B4); its first prompt is typed once the dialog is answered (rl agent answer)
+        told = wake(store, "coordinator")
+        return f"{said}; the coordinator decides it (rl agent dialog {name}): {told}"
     if unbound:  # herdr reuses pane ids: type only into the agent that is still this session's own
         pane, info = launch.bound(store, s)
         if info is None or info.get("agent_status") == "blocked":
             return (f"{name}: its pane was started ({started['pane']}) but the record of it could not be written; "
                     "its first prompt was not typed (the pane no longer shows its agent ready); rl session open "
                     f"{name} finds it again")
-    rl = launch.rl_command(store.project)
-    first = (f"{NOTICE} You are {name}. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
-             "waits on you. ") + (f"({moved}.) " if moved else "") + " | ".join(notice_line(i) for i in items[:3])
+    first = first_prompt(store, name, items, moved)
     why = type_items(store, s, started["pane"], items, first)
     if unbound:
         return (f"{name}: its pane was started ({started['pane']}) but the record of it could not be written; its "
                 "first prompt " + ("was typed" if why is None else why if delivered(why) else f"was not typed: {why}"))
     return f"{name}: opened ({entry})" + ("" if why is None else f"; its first prompt: {why}")
+
+
+def first_prompt(store: Store, name: str, items: list[inbox.Item], moved: str | None = None) -> str:
+    """What a session is told when it starts: who it is, to read its pack, and its first items."""
+    rl = launch.rl_command(store.project)
+    return (f"{NOTICE} You are {name}. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
+            "waits on you. ") + (f"({moved}.) " if moved else "") + " | ".join(notice_line(i) for i in items[:3])
+
+
+def deliver_first(store: Store, name: str) -> str | None:
+    """A session that was opened at a dialog, so that its first prompt was not typed, gets it once the dialog is
+    answered (rl agent answer), even if nothing waits on it yet; a session that was typed anything is not told it again
+    (design 2026-12-01, B4). None when it is typed or nothing was due, else why not."""
+    with store.read() as tx:
+        s = open_record(tx, name)
+        if s is None or s.get("last_prompt_at") or s.get("terminal"):
+            return None
+        items = inbox.work(inbox.for_recipient(tx, store.project.config, name))
+    pane, info = launch.bound(store, s)
+    if info is None or info.get("agent_status") not in ("idle", "done"):
+        return None  # not at rest: the observer types what waits for it when it is
+    return type_items(store, s, pane, items, first_prompt(store, name, items))
 
 
 def close(store: Store, name: str, why: str, force: bool = False) -> str:

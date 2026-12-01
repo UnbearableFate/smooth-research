@@ -440,35 +440,6 @@ def _until_started(name: str, host: str, timeout: int) -> str:
     return screen
 
 
-def answer_new(name: str, host: str, timeout: int = 30, asked: float = 5.0) -> str | None:
-    """After /new: answer the host's question where the new conversation runs with the session's own folder, and
-    wait until the new conversation takes prompts. None once it does, else why it still waits (the coordinator's to
-    decide). A host that does not ask within `asked` seconds (another version, a folder outside git) has started it."""
-    question, keep = NEW_CONVERSATION.get(host, (None, None))
-    if not question:
-        return None
-    ask = decide(name)
-    deadline, until = time.monotonic() + timeout, time.monotonic() + asked
-    try:
-        while question not in (screen := herdr.read(name)):
-            if time.monotonic() >= until:
-                break
-            time.sleep(0.25)
-        else:
-            problem = select(name, keep, screen, lambda now: question in now)
-            if problem:
-                return f"{name} asks where its new conversation runs; {problem}: {ask}"
-            herdr.keys(name, "enter")
-            while question in herdr.read(name):
-                if time.monotonic() >= deadline:
-                    return f"{name} still asks where its new conversation runs: {ask}"
-                time.sleep(0.25)
-    except RLError as exc:
-        return f"{name} may still ask where its new conversation runs ({exc.message}): {ask}"
-    _until_started(name, host, max(1, int(deadline - time.monotonic())))
-    return None
-
-
 def answer_trust(name: str, host: str, folder: Path, timeout: int, label: str | None = None) -> str | None:
     """Answer the host's question whether to trust the folder rl opened the session in, as the coordinator's
     choice. None once the agent is ready; otherwise why it still waits (any other dialog is the coordinator's

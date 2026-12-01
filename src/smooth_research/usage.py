@@ -194,7 +194,6 @@ def hosts(store) -> dict[str, dict]:
     now, out = time.time(), {}
     for host in HOSTS:
         found = reading(host)
-        mine = False
         limit = usage_percent(store.project.config, "switch_left_percent")
         stale = bool(found) and _minutes_since(found["at"]) > STALE_MINUTES
         short = [] if stale else [w for w in (found or {}).get("windows", []) if left(w, now) <= limit]
@@ -205,8 +204,8 @@ def hosts(store) -> dict[str, dict]:
             low = {"host": host, "window": w["name"], "left": rest, "resets_at": w.get("resets_at"),
                    "key": f"{host} {w['name']} {w.get('resets_at')}",
                    "reason": f"the {host} subscription has {rest:.0f}% of its {w['name']} window left (its sessions "
-                             f"hand over at {limit:g}%" + (", the coordinator's host" if mine else "") + ")"}
-        out[host] = {"reading": found, "limit": limit, "coordinator": mine, "low": low, "stale": stale}
+                             f"hand over at {limit:g}%)"}
+        out[host] = {"reading": found, "limit": limit, "low": low, "stale": stale}
     return out
 
 
@@ -215,87 +214,8 @@ def low_hosts(store) -> dict[str, dict]:
     return {host: info["low"] for host, info in hosts(store).items() if info["low"]}
 
 
-def _when(epoch: float) -> str:
-    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%m-%d %H:%M UTC")
-
-
 def _minutes_since(at: str | None) -> float:
     try:
         return (datetime.now(timezone.utc) - parse_time(at)).total_seconds() / 60
     except RLError:
         return float("inf")
-
-
-def _age(at: str | None) -> str:
-    minutes = _minutes_since(at)
-    if minutes == float("inf"):
-        return "at an unknown time"
-    return f"{minutes:.0f} min ago" if minutes < 120 else f"{minutes / 60:.1f} h ago"
-
-
-def rows(store, found: dict | None = None) -> list[str]:
-    """One line per host for rl agent list: its windows, when they were read, whether the reading is stale, and
-    whether the host is low (shown whether or not a session is open)."""
-    found = found or hosts(store)
-    lines = []
-    for host, info in found.items():
-        r, low = info["reading"], info["low"]
-        if not r:
-            where = ("Claude sessions that rl starts report it through their status line"
-                     if host == "claude" else f"Codex has logged none in {codex_sessions()}")
-            lines.append(f"{host}: no reading yet ({where})")
-            continue
-        now = time.time()
-        windows = " · ".join(
-            (f"{w['name']} reset {_when(w['resets_at'])}, no reading since" if reset_passed(w, now)
-             else f"{w['name']} {left(w, now):.0f}% left" + (f" (resets {_when(w['resets_at'])})"
-                                                              if w.get("resets_at") else ""))
-            for w in r["windows"])
-        state = ("stale: not counted as low until a new reading" if info["stale"]
-                 else "LOW: its researchers and reviewers hand over; advisors keep the rest" if low else "not low")
-        lines.append(f"{host}: {windows}; read {_age(r['at'])}; sessions hand over at {info['limit']:g}% left"
-                     + (" (the coordinator's host)" if info["coordinator"] else "") + f"; {state}")
-    lines.append("pi: reports no windows")
-    return lines
-
-
-# -- the coordinator's own Claude session ---------------------------------------------------------------------
-
-
-def _settings(path: Path) -> dict | None:
-    """A Claude Code settings file ({} when there is none), or None when it does not parse."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def install_statusline(root: Path, rl: str) -> str | None:
-    """Let the coordinator's Claude Code session in the project report its usage: the project's
-    .claude/settings.local.json runs rl's status line, unless a status line of the user's own is set (it is
-    left as it is). A note on what was done, or None when it was already in place."""
-    user = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser() / "settings.json"
-    local = root / ".claude" / "settings.local.json"
-    for path in (user, root / ".claude" / "settings.json", local):
-        data = _settings(path)
-        if data is None:
-            return f"{path} does not parse, so no status line was added there"
-        line = data.get("statusLine")
-        command = line.get("command") if isinstance(line, dict) else None
-        if line and not (isinstance(command, str) and OURS in command):
-            return (f"the status line set in {path} is the user's own, so this session does not report Claude's usage "
-                    f"(it may run `{rl} {OURS}` with its input); the sessions rl starts report it")
-    data = _settings(local)
-    if data.get("statusLine") == statusline_setting(rl):
-        return None
-    try:
-        local.parent.mkdir(parents=True, exist_ok=True)
-        if not local.exists() and not (local.parent / ".gitignore").exists():
-            (local.parent / ".gitignore").write_text("settings.local.json\n", encoding="utf-8")
-        atomic_write(local, (json.dumps({**data, "statusLine": statusline_setting(rl)}, indent=2) + "\n").encode())
-    except OSError as exc:
-        return f"no status line was added to {local}: {exc}"
-    return f"{local} runs rl's status line, which reports Claude's usage (rl agent list)"
