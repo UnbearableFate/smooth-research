@@ -548,24 +548,40 @@ def _plain(line: str) -> str:
     return " ".join(_FRAME.sub(" ", line).split())
 
 
-_TIMER = re.compile(r"\(\s*\d+(?:\.\d+)?\s*[smh](?:\s*\d+(?:\.\d+)?\s*[smh])*\b[^)]*\)")  # (12s) (1m 3s) (12s · esc to interrupt)
+# What the host draws as a status line, whose timer and spinner change while a dialog stays up: its own words, or a spinner
+_SPINNERS = "⠀-⣿✻✶✳✢·⏺◐◓◑◒"
+_STATUS = re.compile(rf"esc to interrupt|ctrl\+\w|\btokens?\b|[{_SPINNERS}]", re.I)
+_TIMER = re.compile(r"\(\s*\d+(?:\.\d+)?\s*[smh]\b[^)]*\)")  # (12s) (1m 3s) (12s · esc to interrupt)
+_FOOTER = re.compile(r"\b(?:esc|enter|tab|ctrl|shift|press|navigate|cancel|confirm)\b|[↑↓⏎]", re.I)
 
 
 def _steady(text: str) -> str:
-    """The text without what changes while the same dialog stays up: a timer the host draws in parentheses, (12s), (1m 3s),
-    (12s · esc to interrupt), and a spinner. Nothing else is left out or changed (review point 2): what the dialog asks
-    about is a command, a path, an argument (--time 01:00:00), the case of a name, and another one of them is another
-    dialog."""
-    text = _TIMER.sub("", text)
-    text = re.sub("[\u2800-\u28ff\u273b\u2736\u2733\u2722\u00b7\u23fa\u25d0\u25d3\u25d1\u25d2]", "", text)  # spinners
+    """The text of a line without what changes while the same dialog stays up: on a line the host draws as status (its own
+    words, a spinner) a timer in parentheses and the spinner. Any other line is kept as it is (review point 2): a duration
+    in a command, a path or a name, the case of a name, an argument is what the dialog asks about, and another one of them
+    is another dialog."""
+    if _STATUS.search(text):
+        text = _TIMER.sub("", text)
+        text = re.sub(f"[{_SPINNERS}]", "", text)
     return " ".join(text.split())
+
+
+def _label(lines: list[str], i: int, stop: int, last: bool) -> str:
+    """An option's label as the screen shows it: its line, and the lines that continue it (a narrow pane wraps a label)
+    up to the next option; after the last one, up to the first line that is the host's footer (the keys to press)."""
+    out = [_OPTION.match(lines[i]).group(2)]
+    for x in lines[i + 1:stop]:
+        if last and _FOOTER.search(x):
+            break
+        out.append(x)
+    return " ".join(y for y in (_steady(x) for x in out) if y)
 
 
 def dialog_signature(screen: str) -> str | None:
     """What identifies the dialog a screen shows (design 2026-12-01, B2), taken from the screen itself: every line above
     the dialog's numbered options (the question and what it is about, a command, a path) and the options' labels, which
-    option is selected, the frame, a parenthesised timer and a spinner left out, and what the host prints under the
-    options (its keys to press) too. The same dialog redrawn has the same signature; another question over the same options has
+    option is selected, the frame, the timer and the spinner of a status line left out, and what the host prints under
+    the options (its keys to press) too. A label that a narrow pane wrapped is the whole of it. The same dialog redrawn has the same signature; another question over the same options has
     another. One short digest of that text; None when no options can be told (a dialog this does not recognize: it is
     judged the same as the one before, never a new one for every redraw)."""
     lines = [x for x in (_plain(x) for x in redact(screen).splitlines()) if x][-DIALOG_LINES:]
@@ -577,8 +593,9 @@ def dialog_signature(screen: str) -> str | None:
         if int(_OPTION.match(lines[i]).group(1)) == number - 1:
             first, number = i, number - 1
     group = [i for i in options if i >= first]
-    text = "\n".join([*(y for y in (_steady(x) for x in lines[:first]) if y),
-                      "--", *(_steady(_OPTION.match(lines[i]).group(2)) for i in group)])
+    labels = [_label(lines, i, group[k + 1] if k + 1 < len(group) else min(len(lines), i + 5), k + 1 == len(group))
+              for k, i in enumerate(group)]
+    text = "\n".join([*(y for y in (_steady(x) for x in lines[:first]) if y), "--", *labels])
     return short(digest_bytes(text.encode("utf-8")), 20)
 
 

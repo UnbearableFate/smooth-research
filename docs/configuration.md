@@ -129,7 +129,7 @@ compute:
    不加任何绕过沙箱、审批或权限的参数。沙箱、权限方式和 MCP 设置由用户写在 `agents.args` 或宿主自己的配置里。交接命令在 agent 自己的进程里调用 herdr，沙箱要允许它；不允许时命令照样记录，并报告没送到的通知。
 3. 宿主问是否信任文件夹时，如果问的正是 CLI 开会话的目录（任务的 worktree，或者用户启动协调者时已经信任的项目根目录），CLI 替协调者选“信任”（Claude Code：“Yes, I trust this folder”；Codex：“Trust and continue”），并记一条 `session.trusted` 事件。问的是别的目录，或者是别的对话框时，CLI 不回答，把会话记为需要决定（见下面的“对话框”）。
 4. Codex 还显示 “Waiting for startup”（还在启动 MCP 服务）时，CLI 等它消失再发第一条提示。herdr 认不出的 Codex 对话框（“Hooks need review”，以及 `/new` 之后问新对话在哪里运行的问题）也按对话框处理。
-5. 会话 id：Claude 和 pi 用 rl 给的 UUID；Codex 的 id 取自 herdr，herdr 还没报时 CLI 输入 `/status`（不调用模型），从 `Session:` 一行读出。引用屏幕时，CLI 去掉显示账号和 ChatGPT workspace 的两行。
+5. 会话 id：Claude 和 pi 用 rl 给的 UUID；Codex 的 id 取自 herdr，herdr 还没报时 CLI 输入 `/status`（不调用模型），从 `Session:` 一行读出。开会话时就是这样；之后如果记录里仍没有 id（启动时的对话框是人手处理的），观察者在会话第一次空闲、不在对话框时补问一次，用同样的办法。用户与之交谈的会话（协调者、建树者）的输入是用户的：观察者对它们不键入 `/status`，只问 herdr 报告的 id，直到知道为止；开会话时的那一次启动回退不在此列。引用屏幕时，CLI 去掉显示账号和 ChatGPT workspace 的两行。
 6. 第一条提示是一行，以 `[smooth-research]` 开头：告诉会话它是谁、先运行 `rl pack` 并按它打印的内容工作、`rl inbox` 列出等它处理的事，后面附最多 3 条待办事项。
 
 启动失败时，CLI 关掉刚建的 tab，会话记录结束，记一条 `session.failed` 事件；交接命令照样成功，并报告没能打开。

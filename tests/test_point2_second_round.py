@@ -29,11 +29,25 @@ def test_a_dialog_that_differs_in_case_or_in_an_argument_is_another_dialog(one, 
     assert launch.dialog_signature(one) != launch.dialog_signature(other)
 
 
-def test_a_timer_the_host_draws_in_parentheses_is_not_part_of_the_dialog():
+def test_a_timer_on_a_status_line_is_not_part_of_the_dialog_and_a_duration_anywhere_else_is():
     base = "Do you want to proceed? {}\n❯ 1. Yes\n  2. No"
-    sigs = {launch.dialog_signature(base.format(t)) for t in ("", "(12s)", "(1m 3s)", "(12s · esc to interrupt)",
-                                                                "(2.5m)")}
-    assert len(sigs) == 1
+    sigs = {launch.dialog_signature(base.format(t)) for t in ("", "(12s · esc to interrupt)", "(47s · esc to interrupt)",
+                                                                "(1m 3s · esc to interrupt)")}
+    assert len(sigs) == 1  # the host's timer is no part of the dialog, nor is its absence
+    spun = "✻ Do you want to proceed? {}\n❯ 1. Yes\n  2. No"
+    assert len({launch.dialog_signature(spun.format(t)) for t in ("(12s)", "(1m 3s)", "(2.5m)")}) == 1
+    # the words of a command or a file name: another duration, another name, another dialog
+    ask = "Run: cp 'latency {}.csv' export.csv\n❯ 1. Yes\n  2. No"
+    assert launch.dialog_signature(ask.format("(30s baseline)")) != launch.dialog_signature(ask.format("(30s treatment)"))
+    assert launch.dialog_signature(ask.format("(10s)")) != launch.dialog_signature(ask.format("(60s)"))
+
+
+def test_a_label_a_narrow_pane_wrapped_is_the_whole_of_it():
+    screen = ("Which dataset?\n❯ 1. Use the cleaned measurements from\n     {}\n  2. Use the raw measurements\n"
+              "Esc to cancel · Tab to amend")
+    assert launch.dialog_signature(screen.format("pilot cohort")) != launch.dialog_signature(screen.format("validation cohort"))
+    footer = "Which dataset?\n❯ 1. Yes\n  2. No\nPress enter to confirm or esc to cancel{}"
+    assert launch.dialog_signature(footer.format("")) == launch.dialog_signature(footer.format(" (1m 3s)"))  # the keys are no part
 
 
 # -- the answer is for the dialog the screen shows --------------------------------------------------------------------
@@ -131,11 +145,18 @@ def test_an_active_untested_hypothesis_with_every_task_ended_is_the_coordinators
     with project.read() as tx:
         mine = [i for i in inbox.for_recipient(tx, project.project.config, "coordinator") if i.type == "tree-recorded"]
     assert [i.subject for i in mine] == ["H-0001"] and "no hypothesis task is open" in mine[0].ask
+    first_key = mine[0].key()
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "again",
           who="coordinator"))
     ok(rl("task", "release", "T-0002", who="coordinator"))
     with project.read() as tx:  # a task is open again: nothing to say
         assert not [i for i in inbox.for_recipient(tx, project.project.config, "coordinator") if i.type == "tree-recorded"]
+    ok(rl("task", "cancel", "T-0002", "--reason", "no resource", who="coordinator"))  # nothing tests it a second time
+    with project.read() as tx:
+        [again] = [i for i in inbox.for_recipient(tx, project.project.config, "coordinator") if i.type == "tree-recorded"]
+    assert again.subject == "H-0001" and again.key() != first_key  # the second need is news, whatever was told of the first
+    assert not again.told_in({first_key: "2099-01-01T00:00:00+00:00"})
+    assert again.key().endswith("@T-0002") and first_key.endswith("@T-0001")
 
 
 # -- a notice told in the second the crossing began is not taken for a notice of it -----------------------------------------
@@ -148,3 +169,25 @@ def test_an_old_crossing_notice_claims_a_crossing_that_began_before_it_and_not_o
     assert item.told_in({old: "2026-12-01T10:00:06+00:00"})  # told after it began: covered
     assert not item.told_in({old: "2026-12-01T10:00:05+00:00"})  # the same second: news, however it was ordered
     assert not item.told_in({old: "2026-12-01T10:00:04+00:00"})  # told before it began: news
+
+
+def test_two_dialogs_that_differ_only_in_a_file_name_or_a_wrapped_label_are_two_instances_and_the_old_answer_presses_nothing(
+        project, rl, fake, at):
+    flow.approved(project, rl)
+    live(project, fake)
+    for a, b in ((Dialog("Run: cp 'latency (30s baseline).csv' export.csv", ["Yes", "No"]),
+                  Dialog("Run: cp 'latency (30s treatment).csv' export.csv", ["Yes", "No"])),
+                 (Dialog("Which dataset?", ["Use the cleaned measurements from\n     pilot cohort", "Skip"]),
+                  Dialog("Which dataset?", ["Use the cleaned measurements from\n     validation cohort", "Skip"]))):
+        blocked(project, fake, at, a)
+        before = dialog_events(project)
+        first = before[-1]
+        at["set"](b)
+        watch.beat(project)
+        now = dialog_events(project)
+        assert len(now) == len(before) + 1 and now[-1] != first  # another dialog: an instance of its own
+        code, _, err = rl("agent", "answer", S, "1", "--dialog", first, "--reason", "the first one", who="coordinator")
+        assert code == 3 and not b.pressed and b.confirmed is None  # nothing was pressed in the one on the screen
+        ok(rl("agent", "answer", S, "Skip" if len(b.options) == 2 and b.options[1] == "Skip" else "No", "--dialog",
+              now[-1], "--reason", "this one", who="coordinator"))
+        assert b.confirmed

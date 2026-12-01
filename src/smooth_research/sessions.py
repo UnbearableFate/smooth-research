@@ -703,12 +703,14 @@ def _wake(store: Store, name: str, open_it: bool) -> str:
         if not typed:
             return (f"{name}: did not take up notices typed {TYPE_TRIES} times; not typed again (its hooks hand them "
                     f"over; look at its pane)")
+        sent = typed[:SHOWN]
         if not s.get("last_prompt_at") and not s.get("terminal"):  # nothing was ever typed to it (it was opened at a dialog
-            why = type_items(store, s, pane, typed[:FIRST_ITEMS], first_prompt(store, name, typed))  # that is answered
-        else:  # now): what this wake brings comes with who it is and its pack, once (design 12-01, B4)
+            sent = typed[:FIRST_ITEMS]  # that is answered now): what this wake brings comes with who it is and its pack,
+            why = type_items(store, s, pane, sent, first_prompt(store, name, typed))  # once (design 12-01, B4)
+        else:
             why = type_items(store, s, pane, typed)
         if why is None:
-            return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in typed[:SHOWN])
+            return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in sent)
         return f"{name}: {why}" if delivered(why) else f"could not notify {name}: {why}; it sees the items in rl inbox"
     except RLError as exc:
         return f"could not notify {name}: {exc.message[:300]}; remedy: rl session open {name} or rl resume"

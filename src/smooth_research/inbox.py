@@ -1024,12 +1024,14 @@ class Rules:
             # tasks there were, and none is open (a cancelled one; a candidate kept after its doubt, C3): a hypothesis that
             # is active and untested with nothing testing it is the coordinator's, or the research waits for nobody
             for h in untasked:
-                self.add(type="tree-recorded", to="coordinator", subject=h["id"], frm="cli",
+                ended = [t["id"] for t in self.hyp_tasks(h["id"]) if t["state"] in TASK_DONE]
+                gone = max(ended, default=None)  # what made a task necessary again: the newest one of it that ended; a
+                self.add(type="tree-recorded", to="coordinator", subject=h["id"], frm="cli",  # second time is news
                          ask=f"{h['id']} ({h.get('title')}) is active and untested and no hypothesis task is open: make "
                              "and release a hypothesis task for it",
-                         since=self.since([h["id"]], h.get("updated_at") or h.get("created_at")),
+                         since=self.since([h["id"], *ended], h.get("updated_at") or h.get("created_at")),
                          cmd=f"rl task create --kind hypothesis --targets {h['id']} --priority 1 --reason .. ; "
-                             "rl task release T-x")
+                             "rl task release T-x", extra={"rev": gone} if gone else {})
 
     def candidates(self, hypotheses: list[dict]) -> None:
         """A tree is recorded, no hypothesis task is open (one that ended, accepted or cancelled, is history) and no

@@ -439,12 +439,13 @@ def test_a_dialog_replaced_by_another_while_the_session_stays_blocked_is_a_new_i
 def test_the_same_dialog_redrawn_is_the_same_instance(project, rl, fake, monkeypatch):
     flow.approved(project, rl)
     pane = opened(project)[S]["herdr_pane"]
-    _screen(monkeypatch, "Do you want to proceed? (12s)\n❯ 1. Yes\n  2. No")
+    _screen(monkeypatch, "Do you want to proceed? (12s · esc to interrupt)\n❯ 1. Yes\n  2. No")
     fake.set(pane, "blocked")
     watch.beat(project)
     [first] = _dialog_items(project)
-    for redrawn in ("Do you want to proceed? (47s)\n  1. Yes\n❯ 2. No", "✻ Do you want to proceed? (2m)\n❯ 1. Yes\n  2. No"):
-        _screen(monkeypatch, redrawn)  # a timer, the selection, a spinner
+    for redrawn in ("Do you want to proceed? (47s · esc to interrupt)\n  1. Yes\n❯ 2. No",
+                    "✻ Do you want to proceed? (2m)\n❯ 1. Yes\n  2. No"):
+        _screen(monkeypatch, redrawn)  # a timer on a status line, the selection, a spinner
         watch.beat(project)
     [again] = _dialog_items(project)
     assert again.key() == first.key()  # the instance stays ...
