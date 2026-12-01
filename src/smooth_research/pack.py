@@ -420,9 +420,9 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], 
         material += ["tests at this commit: " + (", ".join(x["outcome"] + _source_label(x) for x in tests)
                                                  or "none recorded")]
         # findings ended rounds of this task left open: this round's verdict may close them (llm-opt bugfix design 6)
-        from .reviews import earlier_round, holds_finding, open_findings, task_rounds
+        from .reviews import earlier_round, holds_finding, open_findings, round_ended, task_rounds
         left = [(o, f) for o in task_rounds(tx, t["id"]) if o.get("review_kind") == "design" and earlier_round(o, r)
-                and o["status"] in ("passed", "closed") for f in open_findings(o)
+                and round_ended(tx, o) for f in open_findings(o)
                 if holds_finding(store.project, o, f, lp)]
         if left:
             material += ["open findings of earlier rounds of this task (close one you checked with --close "
@@ -449,9 +449,9 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], 
                     material.append(f"sealed design {exp['id']}@{exp['revision']} at "
                                     f"{(exp.get('design_commit') or '-')[:12]}: {exp['question']}")
         # findings that ended rounds of this same draft left open: this round's verdict may take them back (F3)
-        from .reviews import earlier_round, finding_target, open_findings
+        from .reviews import earlier_round, finding_target, open_findings, round_ended
         left = [(o, f) for o in tx.all("Ticket") if o["kind"] == "review" and o.get("review_kind") == "conclusion"
-                and o["id"] != r["id"] and earlier_round(o, r) and o["status"] in ("passed", "closed")
+                and o["id"] != r["id"] and earlier_round(o, r) and round_ended(tx, o)
                 for f in open_findings(o) if finding_target(o, f) == d["id"]]
         if left:
             material += ["open findings of earlier rounds of this draft (close one you checked with --close "

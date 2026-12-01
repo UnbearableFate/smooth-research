@@ -173,13 +173,18 @@ class SourceState:
 
 def source_state(path: Path, sha: str | None = None) -> SourceState:
     """The state of the checkout in path (the directory of the project in a task worktree, or in the main checkout)
-    against sha: tracked changes anywhere in the checkout, and the untracked files under path that git does not
-    ignore (the code a test or a run could have used without any commit holding it)."""
+    against sha: tracked changes anywhere in the checkout, and the untracked files git does not ignore anywhere in it
+    (a test run in the project's directory may use ../check.sh: the code it could have used without any commit holding
+    it is the checkout's, not the directory's). A listing that fails says so as an untracked name: what could not be
+    seen proves nothing."""
     head = git(path, "rev-parse", "HEAD", check=False) or None
     dirty = _changed(path)
-    listed = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z", "--", "."], cwd=path,
-                            capture_output=True, text=True, errors="replace", timeout=120)
-    untracked = [x for x in listed.stdout.split("\0") if x] if listed.returncode == 0 else []
+    listed = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z", "--", ":/"], cwd=path,
+                            capture_output=True, text=True, errors="replace", timeout=120)  # (names as seen from path)
+    if listed.returncode == 0:
+        untracked = [x for x in listed.stdout.split("\0") if x]
+    else:
+        untracked = ["(git could not list the files it does not track)"]
     return SourceState(head, sha is None or head == sha, dirty, untracked)
 
 
@@ -366,6 +371,16 @@ def fork_point(project: Project, task_id: str) -> str | None:
     return git(top(project), "merge-base", mainline(project), branch_name(project, task_id), check=False) or None
 
 
+def output_path(path: str) -> str | None:
+    """The project-relative path an output is saved and checked by (design 12-01, D1b): written plainly (./a//b/ is a/b,
+    a/x/../b is a/b), so the name the delivery keeps is the name that opens; None when it is none (empty, absolute,
+    outside the project)."""
+    norm = posixpath.normpath(path) if path.strip() else ""
+    if not norm or norm in (".", "..") or norm.startswith(("/", "../")):
+        return None
+    return norm
+
+
 def missing_in_commit(project: Project, commit: str, paths: list[str]) -> list[str]:
     """Of the project-relative paths, those the tree of the commit does not hold (design 12-01, D1b). What a delivery
     records is a commit: the worktree a moment later may hold another one. git ls-tree exits 0 for a path that is
@@ -374,8 +389,8 @@ def missing_in_commit(project: Project, commit: str, paths: list[str]) -> list[s
     root, base = top(project), prefix(project)
     bad = []
     for path in paths:
-        norm = posixpath.normpath(path) if path.strip() else ""
-        if not norm or norm == "." or norm.startswith(("/", "../")) or norm == "..":
+        norm = output_path(path)
+        if norm is None:
             bad.append(path)
             continue
         full = base + norm

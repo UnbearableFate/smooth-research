@@ -497,6 +497,7 @@ def test_an_unfinished_or_other_task_round_is_not_closed_by_ref(project, rl):
     close = ("--close", json.dumps([{"ref": "RV-0001#F1"}]))
     with project.write() as tx:  # as if RV-0001 had not ended
         tx.update("RV-0001", {"status": "answered"})
+    reviews_per_round(project, 2)  # (and the limit does not end it by the review it was given either)
     err = refused(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", c2, *close, who="reviewer-RV-0002"))
     assert "not ended" in err
     with project.write() as tx:  # as if RV-0001 were a round of another task

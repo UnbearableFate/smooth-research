@@ -60,3 +60,20 @@ def test_a_reply_to_ones_own_entry_goes_to_the_other_side_and_is_not_an_answer(p
     # and a reply to an entry addressed to oneself still goes back to whoever wrote it
     out = json.loads(ok(rl("--json", "reply", "MSG-0002", "--text", "noted", who=S)))
     assert out["wake"] == [REVIEWER] and thread_of(project)["MSG-0003"]["to_role"] == REVIEWER
+
+
+def test_what_an_answerer_adds_to_its_own_answer_is_closed_with_the_question(project, rl):
+    setup(project)
+    ok(rl("question", "--to", "scientist-T-0001", "--on", "T-0001", "--text", "how far is it?", who="coordinator"))
+    ok(rl("reply", "MSG-0001", "--text", "half way", who="scientist-T-0001"))  # MSG-0002: the answer
+    ok(rl("reply", "MSG-0002", "--text", "and the plots are made", who="scientist-T-0001"))  # MSG-0003: added to it
+    [item] = [i for i in items(project, "coordinator") if i.type == "answer"]
+    assert item.extra["msg"] == "MSG-0003" and "rl question --close MSG-0001" in item.cmd  # the question, not an answer
+    assert "MSG-0001 closed with 2 reply entries" in ok(rl("question", "--close", "MSG-0001", who="coordinator"))
+    assert not [i for i in items(project, "coordinator") if i.type == "answer"]
+    # a follow-up question to an answer is not closed with the first one
+    ok(rl("question", "--to", "scientist-T-0001", "--on", "T-0001", "--text", "next?", who="coordinator"))  # MSG-0004
+    ok(rl("reply", "MSG-0004", "--text", "the tails", who="scientist-T-0001"))  # MSG-0005
+    ok(rl("reply", "MSG-0005", "--text", "which seeds?", who="coordinator"))  # MSG-0006: a question again
+    ok(rl("question", "--close", "MSG-0004", who="coordinator"))
+    assert not thread_of(project)["MSG-0006"].get("closed_at")

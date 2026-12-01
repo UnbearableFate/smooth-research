@@ -197,3 +197,106 @@ def test_the_page_and_the_constraints_are_readable_by_others_and_the_state_files
     for shared in (root / "docs" / "research.html", root / "docs" / "constraints.md"):
         assert stat.S_IMODE(shared.stat().st_mode) & 0o044 == 0o044, shared
     assert stat.S_IMODE((root / "research/state/rl-format").stat().st_mode) == 0o600
+
+
+# -- review point 3 (first round): restores that meet, copies that stop, an export that meets an upgrade -------------
+
+
+def test_a_restore_that_meets_another_one_stops_and_leaves_the_library_already_in_use(project, rl, tmp_path, monkeypatch):
+    from smooth_research.project import Project, load_config
+    snap = exported(project, rl, tmp_path)
+    dest = tmp_path / "dest"
+    real, fired = os.link, []
+
+    def other_restore_first(src, dst, **kw):  # A is about to put its library in place; B restored and has been working
+        if "research/state" in str(dst) and not fired:  # the first thing A puts there: B's restore has finished by then
+            fired.append(1)
+            monkeypatch.setattr(snapshot.os, "link", real)
+            snapshot.restore(str(snap), str(dest))
+            with Store(Project(dest.resolve(), load_config(dest.resolve())), "b").write() as tx:
+                tx.event("fixture.b", None, "written by the restore that finished first")
+        return real(src, dst, **kw)
+    monkeypatch.setattr(snapshot.os, "link", other_restore_first)
+    with pytest.raises(RLError) as exc:
+        snapshot.restore(str(snap), str(dest))
+    assert exc.value.code == "CONFLICT" and "nothing was replaced" in exc.value.message
+    with Store(Project(dest.resolve(), load_config(dest.resolve())), "b").read() as tx:  # what B wrote is still there
+        assert [e for e in tx.all("Event") if e["type"] == "fixture.b"]
+    assert not list(dest.glob(".restore-*"))
+
+
+def test_a_copy_that_stops_leaves_no_half_object_and_the_original_put_aside_stays_when_it_is_run_again(
+        project, rl, tmp_path, monkeypatch):
+    snap = exported(project, rl, tmp_path)
+    dest = tmp_path / "dest"
+    objects = dest / "research" / "documents" / "objects"
+    objects.mkdir(parents=True)
+    victim = sorted((snap / "objects").glob("*"))[0]
+    (objects / victim.name).write_text("ORIGINAL\n")
+    real, calls = snapshot.shutil.copyfile, []
+
+    def stops_halfway(src, dst, **kw):
+        if victim.name in str(dst) and not calls:  # the copy of the object that has another one in its place
+            calls.append(1)
+            Path(dst).write_text("PART")  # what an interrupted copy leaves where it writes
+            raise OSError(28, "No space left on device")
+        return real(src, dst, **kw)
+    monkeypatch.setattr(snapshot.shutil, "copyfile", stops_halfway)
+    with pytest.raises(OSError):
+        snapshot.restore(str(snap), str(dest))
+    assert not (objects / victim.name).exists()  # the half copy was beside its place and is gone
+    [aside] = list(objects.glob(f"{victim.name}.not-*"))
+    assert aside.read_text() == "ORIGINAL\n"
+    monkeypatch.setattr(snapshot.shutil, "copyfile", real)
+    out = snapshot.restore(str(snap), str(dest))
+    assert out["problems"] == [] and digest_file(objects / victim.name) == digest_file(victim)
+    assert aside.read_text() == "ORIGINAL\n" and len(list(objects.glob(f"{victim.name}.not-*"))) == 1
+
+
+def test_a_configuration_copy_that_stops_leaves_none_and_the_retry_has_the_whole_of_it(project, rl, tmp_path, monkeypatch):
+    snap = exported(project, rl, tmp_path)
+    dest = tmp_path / "dest"
+    real, calls = snapshot.atomic_write, []
+
+    def stops(path, data, **kw):
+        if Path(path).name == "smooth-research.yaml" and not calls:
+            calls.append(1)
+            raise OSError(28, "No space left on device")
+        return real(path, data, **kw)
+    monkeypatch.setattr(snapshot, "atomic_write", stops)
+    with pytest.raises(OSError):
+        snapshot.restore(str(snap), str(dest))
+    assert not (dest / "smooth-research.yaml").exists()
+    monkeypatch.setattr(snapshot, "atomic_write", real)
+    out = snapshot.restore(str(snap), str(dest))
+    assert out["problems"] == [] and (dest / "smooth-research.yaml").read_bytes() == (snap / "smooth-research.yaml").read_bytes()
+
+
+def test_an_export_that_meets_an_upgrade_between_the_format_check_and_the_read_is_refused(project, rl, tmp_path,
+                                                                                         monkeypatch):
+    from contextlib import contextmanager
+    flow.designed(project, rl)
+    real_read = Store.read
+
+    @contextmanager
+    def upgraded_meanwhile(self, *a, **k):  # the format was fine when it was checked; the Meta read after it is newer
+        with real_read(self, *a, **k) as tx:
+            real_meta = tx.meta
+            tx.meta = lambda: {**real_meta(), "schema_version": schema.SCHEMA_VERSION + 1}
+            yield tx
+    monkeypatch.setattr(Store, "read", upgraded_meanwhile)
+    out = tmp_path / "snap"
+    code, _, err = rl("export", "--out", str(out))
+    assert code != 0 and "newer smooth-research" in err and not out.exists()
+
+
+def test_a_snapshot_whose_meta_is_newer_than_its_own_format_is_not_restored(project, rl, tmp_path):
+    import json
+    snap = exported(project, rl, tmp_path)
+    data = json.loads((snap / "snapshot.json").read_text())
+    data["meta"]["schema_version"] = schema.SCHEMA_VERSION + 1
+    (snap / "snapshot.json").write_text(json.dumps(data))
+    dest = tmp_path / "dest"
+    with pytest.raises(RLError) as exc:
+        snapshot.restore(str(snap), str(dest))
+    assert exc.value.code == "CORRUPT" and "export it again" in exc.value.message and not (dest / "research").exists()

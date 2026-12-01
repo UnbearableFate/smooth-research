@@ -213,3 +213,49 @@ def test_a_later_pass_of_the_same_ticket_records_which_review_closed_the_finding
     with project.read() as tx:
         assert reviews.conclusion_flags(tx, d2) == []
         assert codes(reviews.conclusion_flags(tx, d1)) == ["unreviewed"]  # the first draft did not become a pass
+
+
+# -- review point 3 (first round): answers in the same second, a lowered limit ------------------------------------------
+
+
+def test_two_answers_in_the_same_second_stand_in_the_order_they_were_recorded(project, rl, monkeypatch):
+    c1 = setup(project)
+    reviews_per_round(project, 1)
+    d1 = draft_of(project)
+    ok(rl("review", "request", d1, who=S))  # RV-0001
+    ok(rl("review", "request", d1, who=S))  # RV-0002: a second round on the same draft while the first waits
+    ok(rl("review", "request", "T-0002", who=S))  # RV-0003, RV-0004: two rounds of the same commit
+    ok(rl("review", "request", "T-0002", who=S))
+    monkeypatch.setattr(reviews, "now_utc", lambda: "2026-12-01T10:18:24+00:00")  # one second for all the answers
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", d1, who="reviewer-RV-0002"))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", d1, "--findings", FAIL_METHOD,
+          who="reviewer-RV-0001"))  # the lower number answered last
+    ok(rl("review", "answer", "RV-0004", "--verdict", "pass", "--at", c1, who="reviewer-RV-0004"))
+    ok(rl("review", "answer", "RV-0003", "--verdict", "fail", "--at", c1, "--findings", FAIL_METHOD,
+          who="reviewer-RV-0003"))
+    assert ticket(project, "RV-0001")["passes"][0]["answered_at"] == ticket(project, "RV-0002")["passes"][0]["answered_at"]
+    with project.read() as tx:
+        j = reviews.conclusion_judgement(tx, d1)
+        assert j["round"]["id"] == "RV-0001" and not j["passed"] and reviews.conclusion_passed(tx, d1) is None
+        assert "unreviewed" in codes(reviews.conclusion_flags(tx, d1))
+        assert "unreviewed" in codes(reviews.review_flags(tx, "T-0002", c1, for_evidence=False))  # the commit too
+    ok(rl("decide", "--final", d1, who=S))
+    with project.read() as tx:
+        assert "RV-0001" in [e["id"] for e in tx.out(d1, "based_on")]  # the edge is the review that was answered last
+
+
+def test_a_round_that_ended_when_the_limit_was_lowered_has_its_findings_closed_by_the_next_round(project, rl):
+    setup(project)
+    d1 = draft_of(project)
+    ok(rl("review", "request", d1, who=S))  # RV-0001: two reviews would have been held
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", d1, "--findings", FAIL_METHOD,
+          who="reviewer-RV-0001"))
+    assert ticket(project, "RV-0001")["status"] == "answered"
+    reviews_per_round(project, 1)  # now the one review it held has ended it
+    ok(rl("review", "request", d1, "--recheck-of", "RV-0001", who=S))  # a recheck of an ended round: a new round, RV-0002
+    assert "RV-0001#F1" in ok(rl("pack", who="reviewer-RV-0002"))  # its reviewer is shown what it may take back
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", d1, "--close",
+          json.dumps([{"ref": "RV-0001#F1", "status": "withdrawn"}]), who="reviewer-RV-0002"))
+    assert ticket(project, "RV-0001")["findings"][0]["status"] == "withdrawn"
+    with project.read() as tx:
+        assert reviews.conclusion_flags(tx, d1) == []

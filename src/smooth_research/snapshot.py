@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,8 +43,10 @@ def export(store: Store, out: str | None = None, records_only: bool = False) -> 
                  for r in tx.q(f"MATCH (a:{label})-[e]->(b) RETURN a.id AS s, labels(a) AS sl, type(e) AS t, "
                                "b.id AS d, labels(b) AS dl, properties(e) AS p")]
         revisions = tx.all("DocRevision")
-    if store.newer:
-        raise RLError("UNSUPPORTED", f"this project was written by a newer smooth-research (record format {store.newer}; "
+    found = meta.get("schema_version")  # the Meta of this very read: an upgrade that came between the format check and it
+    newer = found if isinstance(found, int) and found > SCHEMA_VERSION else store.newer  # is seen too
+    if newer:
+        raise RLError("UNSUPPORTED", f"this project was written by a newer smooth-research (record format {newer}; "
                                      f"this CLI writes {SCHEMA_VERSION}): it can read the records, but a snapshot of them "
                                      "would lack what only the newer one knows. Export with the newer plugin; nothing "
                                      "was written")
@@ -63,7 +66,7 @@ def export(store: Store, out: str | None = None, records_only: bool = False) -> 
                                  f"made: {'; '.join(bad[:8])}{' …' if len(bad) > 8 else ''}. Nothing was written "
                                  "(rl export --records-only prints the records alone)")
     target.parent.mkdir(parents=True, exist_ok=True)
-    work = target.parent / f".{target.name}.part-{os.getpid()}"
+    work = target.parent / f".{target.name}.part-{os.getpid()}-{time.time_ns()}"
     try:
         shutil.rmtree(work, ignore_errors=True)
         objects = work / "objects"
@@ -104,10 +107,14 @@ def restore(snapshot: str, into: str) -> dict:
     if version > SCHEMA_VERSION:
         raise RLError("UNSUPPORTED", f"{snapshot} was written by a newer smooth-research (record format {version}; "
                                      f"this CLI writes {SCHEMA_VERSION}): restore it with the newer plugin")
+    kept = data.get("meta", {}).get("schema_version")
+    if isinstance(kept, int) and kept > version:  # exported while the records were upgraded: it lacks what the newer knew
+        raise RLError("CORRUPT", f"{snapshot} says record format {version} but its Meta is in format {kept}: it was "
+                                 "exported while the project was upgraded and is not whole; export it again")
     root = Path(into).resolve()
     root.mkdir(parents=True, exist_ok=True)
     if not (root / CONFIG_NAME).exists():
-        shutil.copyfile(source / CONFIG_NAME, root / CONFIG_NAME)
+        atomic_write(root / CONFIG_NAME, (source / CONFIG_NAME).read_bytes(), shared=True)  # whole or not there
     project = Project(root, load_config(root))
     if project.db_path.exists():
         raise RLError("CONFLICT", f"{root} already has a research database; restore into a new directory")
@@ -117,7 +124,7 @@ def restore(snapshot: str, into: str) -> dict:
         if not obj.is_file() or digest_file(obj) != rev["digest"]:
             raise RLError("CORRUPT", f"{snapshot} is not whole: the object of {rev['id']} ({name}) is "
                                      f"{'missing' if not obj.is_file() else 'not what was sealed'}; nothing was restored")
-    work = root / f".restore-{os.getpid()}"  # beside the place it goes to: the same file system
+    work = root / f".restore-{os.getpid()}-{time.time_ns()}"  # beside the place it goes to: the same file system
     shutil.rmtree(work, ignore_errors=True)
     stray: list[str] = []
     try:
@@ -153,17 +160,32 @@ def restore(snapshot: str, into: str) -> dict:
         for name, rev in sealed.items():
             dst = project.objects_dir / name
             if dst.exists() and digest_file(dst) != rev["digest"]:
-                aside = dst.with_name(f"{dst.name}.not-{rev['digest'][:12]}")
+                aside, n = dst.with_name(f"{dst.name}.not-{rev['digest'][:12]}"), 0
+                while aside.exists():  # what an earlier restore put aside is never replaced by another
+                    n += 1
+                    aside = dst.with_name(f"{dst.name}.not-{rev['digest'][:12]}.{n}")
                 os.replace(dst, aside)
                 stray.append(f"{project.rel(dst)} held other content than {rev['id']} sealed: kept as {project.rel(aside)}")
-            if not dst.exists():
-                shutil.copyfile(source / "objects" / name, dst)
-                dst.chmod(0o444)
+            if not dst.exists():  # copied whole beside its place and renamed in: a copy that stops leaves no half object
+                part = dst.with_name(f".{dst.name}.part-{os.getpid()}")
+                try:
+                    shutil.copyfile(source / "objects" / name, part)
+                    part.chmod(0o444)
+                    os.replace(part, dst)
+                finally:
+                    part.unlink(missing_ok=True)
         project.state_dir.mkdir(parents=True, exist_ok=True)
-        wal = shadow.db_path.with_name(shadow.db_path.name + "-wal")
-        if wal.exists():
-            os.replace(wal, project.db_path.with_name(project.db_path.name + "-wal"))
-        os.replace(shadow.db_path, project.db_path)
+        # the library goes in last, and onto nothing: a link is made only where there is no file, so a restore that
+        # meets another one that got there first stops and does not replace a library already in use
+        try:
+            wal = shadow.db_path.with_name(shadow.db_path.name + "-wal")
+            if wal.exists():
+                os.link(wal, project.db_path.with_name(project.db_path.name + "-wal"))
+            os.link(shadow.db_path, project.db_path)
+        except FileExistsError as exc:
+            raise RLError("CONFLICT", f"{root} got a research database meanwhile (another restore?), or an earlier "
+                                      "restore left a file in research/state/: nothing was replaced; look at what is "
+                                      "there, then run this again") from exc
         switch.write_format(project)
     finally:
         shutil.rmtree(work, ignore_errors=True)

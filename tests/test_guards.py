@@ -24,7 +24,7 @@ def test_acceptance_merges_the_delivery_not_a_later_commit(project, rl):
     git(wt, "commit", "-qm", "after delivery")
     top = gitops.top(project.project)
     out = ok(rl("task", "accept", "T-0002", who="scientist-H1"))
-    assert "accepted" in out and "1 commit(s) after the delivery" in out and "does not include" in out
+    assert "accepted" in out and "1 commit(s) the accepted commit" in out and "does not include" in out
     assert not (top / "elsewhere.txt").exists()
     assert gitops.is_ancestor(project.project, delivered, git(top, "rev-parse", "HEAD"))
     with project.read() as tx:

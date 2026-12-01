@@ -455,3 +455,40 @@ def test_a_constraints_file_that_is_not_utf8_does_not_break_the_pack_or_the_page
     assert "cut here: 16 more lines" in out and str(docs / "constraints.md") in out
     ok(rl("view"))
     assert "caf" in (docs / "research.html").read_text(encoding="utf-8")
+
+
+def test_a_draft_written_while_the_cleanup_compares_the_recorded_one_is_not_deleted(project, rl, monkeypatch):
+    write_draft(project)
+    path = tree.draft_path(project.project)
+    real, fired = tree.digest_bytes, []
+
+    def editor_saves_meanwhile(data):  # the builder's editor replaces tree.yaml while the recorded copy is compared
+        if not fired and not path.exists():
+            fired.append(1)
+            path.write_text(DRAFT.replace("Averaging helps", "Averaging may help"), encoding="utf-8")
+        return real(data)
+    monkeypatch.setattr(tree, "digest_bytes", editor_saves_meanwhile)
+    ok(rl("tree", "record", "--approval", "ok", who=C))
+    assert fired and "Averaging may help" in path.read_text(encoding="utf-8")  # the new draft is still there
+    assert not [p for p in tree.draft_dir(project.project).iterdir() if p.name.startswith(".")]  # nothing left beside it
+
+
+def test_a_draft_that_was_not_the_recorded_one_comes_back_and_one_written_at_its_name_meanwhile_wins(project, rl,
+                                                                                                    monkeypatch):
+    write_draft(project)
+    path = tree.draft_path(project.project)
+    real_read = type(path).read_bytes
+    fired = []
+
+    def other_draft_then_new(self):  # while the moved-aside file is read: it turns out not to be the recorded one,
+        data = real_read(self)  # and the builder has saved yet another at the name
+        if self.name.startswith(".tree.yaml.recorded") and not fired:
+            fired.append(1)
+            (self.parent / "tree.yaml").write_text("newest\n", encoding="utf-8")
+            return data + b"# another edit\n"  # (not the recorded bytes)
+        return data
+    monkeypatch.setattr(type(path), "read_bytes", other_draft_then_new)
+    out = ok(rl("tree", "record", "--approval", "ok", who=C))
+    assert path.read_text(encoding="utf-8") == "newest\n"  # the newer one stands
+    assert "was written again while it was cleaned up" in out and ".tree.yaml.recorded-" in out
+    assert [p for p in tree.draft_dir(project.project).iterdir() if p.name.startswith(".tree.yaml.recorded")]

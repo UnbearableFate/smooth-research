@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -513,17 +514,30 @@ def check(store: Store) -> dict:
 def _cleanup(project: Project, digest: str, cons: bytes | None, warnings: list[str]) -> None:
     """Delete the draft files that were recorded, and only those (design 12-01, G2): a tree or constraints draft
     written again meanwhile stays, a constraints draft that appeared stays, and so does every other file in
-    research/tree-draft/ (the builder's notes, anything not recorded). The directory goes when nothing is left."""
+    research/tree-draft/ (the builder's notes, anything not recorded). The directory goes when nothing is left.
+    A file is first moved out of the way, then compared, then deleted: what the builder writes after the move is a new
+    file at the old name, which nothing here deletes; and one that was not the recorded one goes back, or stays where it
+    was put when something was written at its name meanwhile."""
     recorded = ((draft_path(project), lambda data: digest_bytes(data) == digest),
                 (constraints_draft(project), lambda data: cons is not None and data == cons))
     try:
         for path, same in recorded:
-            if not path.is_file():
+            aside = path.with_name(f".{path.name}.recorded-{os.getpid()}")
+            try:
+                os.rename(path, aside)
+            except (FileNotFoundError, IsADirectoryError):
                 continue
-            if same(path.read_bytes()):
-                path.unlink()
-            else:
-                warnings.append(f"{DRAFT_DIR}/{path.name} is not the one recorded: it is left for you")
+            if same(aside.read_bytes()):
+                aside.unlink()
+                continue
+            try:
+                os.link(aside, path)  # back where it was, onto nothing
+            except FileExistsError:  # something was written there meanwhile: that is the newer, and this stays beside it
+                warnings.append(f"{DRAFT_DIR}/{path.name} was written again while it was cleaned up: the older one that "
+                                f"was not recorded is kept as {DRAFT_DIR}/{aside.name}")
+                continue
+            aside.unlink()
+            warnings.append(f"{DRAFT_DIR}/{path.name} is not the one recorded: it is left for you")
         try:
             draft_dir(project).rmdir()
         except FileNotFoundError:

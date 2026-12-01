@@ -60,3 +60,41 @@ def test_a_finding_that_is_not_there_is_refused_and_what_is_saved_expands(projec
         lines = refs.expand(tx, project.project, saved)
     assert len(lines) == 3 and "ATT-0001-1" in lines[0] and "H-0001" in lines[1]
     assert "revision 1" in lines[2] and "gone" not in " ".join(lines)
+
+
+def test_an_output_registered_anywhere_in_the_project_is_a_reference_and_the_outputs_are_read_once(project, rl):
+    from conftest import git
+    flow.dispatched(project, rl)
+    flow.run_arm(project, rl, "single")
+    wt = flow.worktree(project, "T-0002")
+    git(wt, "add", "research/work/T-0002")
+    git(wt, "commit", "-qm", "results")
+    ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "l", "--outputs",
+          "src/avg/sim.py,research/work/T-0002/single-0.json", who="researcher-T-0002"))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "l", "--outputs",
+          "research/work/T-0002/single-0.json", who="researcher-T-0002"))  # the second does not list the code any more
+    with project.read() as tx:
+        assert refs.check(tx, project.project, ["src/avg/sim.py"]) == ["src/avg/sim.py"]  # the first delivery's
+        assert "registered output" in refs.expand(tx, project.project, ["src/avg/sim.py"])[0]
+    assert "registered output" in ok(rl("refs", "src/avg/sim.py"))
+    with pytest.raises(RLError):
+        with project.read() as tx:
+            refs.check(tx, project.project, ["src/avg/never_registered.py"])
+    # many references, one reading of the tasks' outputs
+    from smooth_research import store as store_module
+    counted, real = [], store_module.Tx.all
+
+    def counting(self, label, **equals):
+        if label == "Task":
+            counted.append(1)
+        return real(self, label, **equals)
+    store_module.Tx.all = counting
+    try:
+        with project.read() as tx:
+            many = ["src/avg/sim.py", "research/work/T-0002/single-0.json"] * 20
+            refs.check(tx, project.project, many)
+            refs.expand(tx, project.project, many)
+    finally:
+        store_module.Tx.all = real
+    assert len(counted) == 1

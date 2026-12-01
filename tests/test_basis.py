@@ -70,3 +70,32 @@ def test_a_record_that_rests_on_nothing_broken_says_nothing(project, rl):
     with project.read() as tx:
         assert all(research.broken_basis(tx, tx.require(r)) == [] for r in ("D-0003", "H-0001", "EV-0001"))
     assert "no longer holds" not in ok(rl("show", "EV-0001"))
+
+
+def test_a_result_cited_directly_that_its_runs_source_check_took_back_is_found_like_a_rejected_one(project, rl):
+    import json
+    flow.dispatched(project, rl)
+    a1, m1 = __import__("test_impl_review_fixes")._evidence_attempt(project, rl, "r1")
+    a2, m2 = __import__("test_impl_review_fixes")._evidence_attempt(project, rl, "r2")
+    ok(rl("run", "import-result", "--attempt", a1, "--request-id", "i1", "--manifest", m1.read_text(), who=R))
+    ok(rl("run", "import-result", "--attempt", a2, "--request-id", "i2", "--manifest", m2.read_text(), who=R))
+    with project.read() as tx:
+        results = [r["id"] for r in tx.all("Result")]
+    ok(rl("evidence", "add", "--task", "T-0002", "--summary", "s", "--level", "diagnostic", "--results", results[0],
+          who=R))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "on both",
+          "--supports", "EV-0001", "--based-on", results[1], "--did", "ran", "--means", "helps", who=S))
+    with project.read() as tx:
+        assert research.broken_basis(tx, tx.require("D-0003")) == []
+    run_dir = project.project.root / "research" / "artifacts" / a2  # learnt late: the run was not the registered code
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "source_check.end").write_text("mismatch: wrong checkout\n")
+    out = ok(rl("run", "import-result", "--attempt", a2, "--request-id", "i2", "--manifest", m2.read_text(), who=R))
+    assert "not usable as evidence" in out
+    with project.read() as tx:
+        found = research.broken_basis(tx, tx.require("D-0003"))
+    assert found == [f"{results[1]}: its run's source check says mismatch: wrong checkout"]
+    assert "rests on what no longer holds" in ok(rl("show", "D-0003"))
+    ok(rl("review", "request", "D-0003", who=S))
+    assert "the draft rests on what no longer holds" in ok(rl("pack", who="reviewer-RV-0002"))
+    assert "basis-broken" in ok(rl("decide", "--final", "D-0003", who=S))  # recorded, not refused

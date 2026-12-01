@@ -639,7 +639,7 @@ def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | N
                   + 'check || { echo "$src fails its check: not run" >&2; exit 1; }\n' + into)
         return end_wrapper(att, where["run_dir"], source, deliver, before, '  rm -f "$users/${claim:-$att}"\n')
     if where.get("layout") == "task-worktree":
-        before = (f"src={_sh(where['source'])}; sha={sha}; untracked=\n" + SOURCE_CHECK + "\n"
+        before = (f"src={_sh(where['source'])}; sha={sha}; untracked=--untracked-files=all\n" + SOURCE_CHECK + "\n"
                   + 'sc > "$run_dir/source_check.start.part" && mv "$run_dir/source_check.start.part" '
                     '"$run_dir/source_check.start"\n' + into)
         return end_wrapper(att, where["run_dir"], source, deliver, before,
@@ -650,7 +650,7 @@ def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | N
         # no commit, as in a task worktree). Untracked files are the checkout's own business for an experiment's
         # run, and not for a test's: the command may have used them
         before = (f"src={_sh(where.get('checkout') or workdir)}; sha={sha}; "
-                  + ("untracked=\n" if tests else "untracked=--untracked-files=no\n")
+                  + ("untracked=--untracked-files=all\n" if tests else "untracked=--untracked-files=no\n")
                   + SOURCE_CHECK + "\n"
                   'h=$(git -C "$src" rev-parse HEAD) && [ "$h" = "$sha" ] || '
                   '{ echo "$src is not at $sha (HEAD ${h:-unknown}): not run" >&2; exit 1; }\n'

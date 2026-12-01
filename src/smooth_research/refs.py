@@ -29,12 +29,16 @@ WHERE = "write it into a record instead: a finding, evidence, a decision, or a d
 
 def _outputs(tx: Tx) -> set[str]:
     """The registered outputs: the current delivery's and those of every earlier one (Task.deliveries), so a
-    reference to an output of a delivery that was replaced still counts as registered."""
-    out = set()
-    for t in tx.all("Task"):
-        for o in [*(t.get("outputs") or []), *(o for d in t.get("deliveries") or [] for o in d.get("outputs") or [])]:
-            out.add(o["path"] if isinstance(o, dict) else o)
-    return out
+    reference to an output of a delivery that was replaced still counts as registered. Read once for a read
+    transaction, however many references are asked in it."""
+    def gather() -> set[str]:
+        out = set()
+        for t in tx.all("Task"):
+            for o in [*(t.get("outputs") or []),
+                      *(o for d in t.get("deliveries") or [] for o in d.get("outputs") or [])]:
+                out.add(o["path"] if isinstance(o, dict) else o)
+        return out
+    return tx.memo("registered-outputs", gather)
 
 
 def canonical(tx: Tx, ref: str) -> tuple[str | None, str | None]:
@@ -86,9 +90,12 @@ def check(tx: Tx, project: Project, refs: list[str], note: str | None = None, no
         if found:
             out.append(found)
             continue
+        outputs = outputs if outputs is not None else _outputs(tx)
+        if ref in outputs:  # an output a delivery registered, wherever in the project it is (src/…, research/work/…)
+            out.append(ref)
+            continue
         if ref.startswith("research/") or ref.startswith("docs/"):
-            outputs = outputs if outputs is not None else _outputs(tx)
-            if ref in outputs or tx.all("Document", path=ref):
+            if tx.all("Document", path=ref):
                 out.append(ref)
             else:
                 bad.append(f"{ref}: not a registered task output or document")

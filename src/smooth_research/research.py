@@ -468,6 +468,20 @@ def dependents(tx: Tx, source: str) -> list[str]:
     return found
 
 
+def _result_trouble(res: dict | None) -> str | None:
+    """Why a result no longer holds: it was rejected, or its run's source check refuted the code it ran (the result is
+    kept and is not usable)."""
+    if not res:
+        return None
+    if res.get("status") == "rejected":
+        return f"{res['id']} was rejected: {res.get('rejected_reason') or 'no reason given'}"
+    if not res.get("usable"):
+        source = next((m.get("actual") for m in res.get("mismatches") or [] if m.get("field") == "source"), None)
+        if source:
+            return f"{res['id']}: its run's source check says {source}"
+    return None
+
+
 def _evidence_trouble(tx: Tx, ev: dict, itself: bool = True) -> list[str]:
     """Why an evidence record no longer holds: it was retracted, a result it is drawn from was rejected or refuted by its
     run's source check, or an attempt it cites ran other code than its commit."""
@@ -475,13 +489,9 @@ def _evidence_trouble(tx: Tx, ev: dict, itself: bool = True) -> list[str]:
     if itself and ev.get("validity") == "invalid":
         out.append(f"{ev['id']} is invalid: {ev.get('validity_reason') or 'no reason given'}")
     for e in tx.out(ev["id"], "from_result"):
-        res = tx.get(e["id"], "Result")
-        if res and res.get("status") == "rejected":
-            out.append(f"{res['id']} was rejected: {res.get('rejected_reason') or 'no reason given'}")
-        elif res and not res.get("usable"):
-            source = next((m.get("actual") for m in res.get("mismatches") or [] if m.get("field") == "source"), None)
-            if source:
-                out.append(f"{res['id']}: its run's source check says {source}")
+        trouble = _result_trouble(tx.get(e["id"], "Result"))
+        if trouble:
+            out.append(trouble)
     for e in tx.out(ev["id"], "from_attempt"):
         ran = recorded_source(tx, e["id"])
         if ran:
@@ -510,8 +520,8 @@ def broken_basis(tx: Tx, rec: dict) -> list[str]:
             continue
         if found["_label"] == "Evidence":
             out += _evidence_trouble(tx, found)
-        elif found["_label"] == "Result" and found.get("status") == "rejected":
-            out.append(f"{found['id']} was rejected: {found.get('rejected_reason') or 'no reason given'}")
+        elif found["_label"] == "Result":
+            out += [t for t in [_result_trouble(found)] if t]
         elif found["_label"] == "Attempt" and recorded_source(tx, found["id"]):
             out.append(f"{found['id']}: its run's source check says {recorded_source(tx, found['id'])}")
     return list(dict.fromkeys(out))

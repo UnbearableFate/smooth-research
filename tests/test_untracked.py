@@ -102,7 +102,7 @@ def test_a_test_job_in_a_checkout_checks_for_untracked_files_and_an_experiment_r
     sha = "a" * 40
     test_job = compute.job_wrapper(res, "ATT-1", where, sha, None, "local-shell", tests=True)
     experiment = compute.job_wrapper(res, "ATT-1", where, sha, None, "local-shell")
-    assert "untracked=\n" in test_job and "or files git does not track" in test_job
+    assert "untracked=--untracked-files=all" in test_job and "or files git does not track" in test_job
     assert "untracked=--untracked-files=no" in experiment and "to tracked files" in experiment
 
 
@@ -147,3 +147,94 @@ def test_a_run_on_a_resource_of_this_machine_with_a_commit_is_checked_for_change
     git(wt, "checkout", "--", "src/avg/sim.py")
     out = ok(rl(*args, "--request-id", "r-2", who="researcher-T-0002"))
     assert "files git does not track" in out and "scratch.txt" in out
+
+
+# -- review point 3 (first round): the whole checkout, a listing that fails, git's own display preference ---------------
+
+
+def test_an_untracked_file_outside_the_project_directory_counts_for_a_test_run_in_it(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "a").mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "a" / "p.py").write_text("x\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "c")
+    (repo / "check.sh").write_text("exit 0\n")  # the project's test is `sh ../check.sh`
+    (repo / "a" / "new.py").write_text("y\n")
+    state = gitops.source_state(repo / "a")
+    assert sorted(state.untracked) == ["../check.sh", "new.py"]  # the checkout's, named as the test sees them
+
+
+def test_a_listing_that_fails_is_a_mismatch_not_an_empty_list(project, rl, monkeypatch):
+    ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", "true", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    wt = flow.worktree(project, "T-0001")
+    (wt / "f.txt").write_text("x")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "work")
+    real = gitops.subprocess.run
+
+    def listing_fails(args, *a, **k):
+        if args[:2] == ["git", "ls-files"]:
+            return gitops.subprocess.CompletedProcess(args, 128, "", "fatal: simulated")
+        return real(args, *a, **k)
+    monkeypatch.setattr(gitops.subprocess, "run", listing_fails)
+    out = ok(rl("task", "test", "T-0001", who=R))
+    assert "could not list the files it does not track" in out and "counts for no commit" in out
+    out = ok(rl("task", "deliver", "T-0001", "--conclusion", "made", "--limitations", "none", who=R))
+    assert "not accepted on delivery" in out  # what could not be seen proves nothing
+
+
+def test_the_wrapper_of_a_test_job_sees_untracked_files_whatever_git_is_set_to_show(tmp_path):
+    import subprocess
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "p.py").write_text("x\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "c")
+    git(repo, "config", "status.showUntrackedFiles", "no")  # a display preference of the repository's user
+    (repo / "check.sh").write_text("exit 0\n")
+    head = git(repo, "rev-parse", "HEAD")
+    from smooth_research import compute
+    from smooth_research.project import Resource
+    res = Resource(name="here", kind="local")
+    for tests, expected in ((True, "mismatch: uncommitted changes"), (False, "ok")):
+        run_dir = repo / ("run-test" if tests else "run-experiment")
+        where = {"layout": "checkout", "checkout": str(repo), "project": str(repo), "run_dir": str(run_dir)}
+        script = compute.job_wrapper(res, "ATT-1", where, head, None, "local-shell", tests=tests)
+        subprocess.run(["sh", "-c", script.replace("<your program>", "true")], cwd=repo, check=True,
+                       capture_output=True)
+        assert (run_dir / "source_check.start").read_text().strip() == expected, tests
+        if tests:
+            assert (run_dir / "source_check.end").read_text().strip() == expected
+
+
+def test_a_test_command_is_ended_with_the_cli_that_a_ctrl_c_interrupts(project, tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    pidfile = tmp_path / "pid"
+    code = ("import sys\n"
+            "from smooth_research import tasks\n"
+            "from smooth_research.project import find_project\n"
+            "from smooth_research.store import Store\n"
+            "root, pidfile = sys.argv[1:]\n"
+            "tasks.run_check(Store(find_project(root), 'x'), 'T-0001', f'echo $$ > {pidfile}; sleep 300', cwd=root)\n")
+    child = subprocess.Popen([sys.executable, "-c", code, str(project.project.root), str(pidfile)])
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not (pidfile.exists() and pidfile.read_text().strip()):
+        time.sleep(0.05)
+    shell = int(pidfile.read_text())
+    os.kill(shell, 0)  # the command is running
+    child.send_signal(signal.SIGINT)  # Ctrl-C in the terminal: the CLI's process
+    child.wait(timeout=30)
+    time.sleep(0.3)
+    try:
+        os.kill(shell, 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+    assert child.returncode != 0 and not alive  # the CLI is gone, and the command it started with it

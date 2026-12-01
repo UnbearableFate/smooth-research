@@ -925,16 +925,19 @@ class Rules:
         """Questions, review discussion and consultations: an entry waits for its addressee's reply (8.7); an answer
         waits for whoever asked to read it and close the question. Discussion in a round that has ended, or whose
         task ended, is on nobody's list: the same condition under which rl reply and rl discuss tell nobody (4)."""
+        from .messages import question_of
         rounds = {t["id"]: t for t in self.tickets}
+        by_id = {m["id"]: m for m in self.messages}
         replied = {m["in_reply_to"] for m in self.messages if m.get("in_reply_to")}
         for m in self.messages:
             if m["id"] in replied:
                 continue
             if m["kind"] == "answer":
                 if not m.get("closed_at"):
+                    asked = question_of(by_id, m)  # the question, whatever the answerer added to its answer since
                     self.add(type="answer", to=m["to_role"], subject=m["subject"], ask="read the answer, then close "
-                             "the question", cmd=f"rl question --close {m['in_reply_to']}", since=m["created_at"],
-                             frm=m["from_role"], note=m["text"][:300], extra={"msg": m["id"]})
+                             "the question", cmd=f"rl question --close {(asked or {}).get('id') or m['in_reply_to']}",
+                             since=m["created_at"], frm=m["from_role"], note=m["text"][:300], extra={"msg": m["id"]})
                 continue
             if m.get("closed_at"):
                 continue

@@ -101,8 +101,11 @@ def close(store: Store, actor: Actor, mid: str) -> dict:
         while chain and m["kind"] == "discussion":  # the replies after it, and theirs
             chain = [a["id"] for a in same if a.get("in_reply_to") in chain]
             closing += chain
-        if m["kind"] == "question":
-            closing += [a["id"] for a in same if a.get("in_reply_to") == mid]
+        if m["kind"] == "question":  # its answers, and what the answerer added to them: a follow-up question stays
+            frontier = [mid]
+            while frontier:
+                frontier = [a["id"] for a in same if a.get("in_reply_to") in frontier and a["kind"] == "answer"]
+                closing += frontier
         for cid in dict.fromkeys(closing):
             tx.update(cid, {"closed_at": stamp})
         written = fl.write(tx, m["subject"].split("#")[0]) if fl else []
@@ -110,6 +113,15 @@ def close(store: Store, actor: Actor, mid: str) -> dict:
     return {"id": mid, "summary": f"{mid} closed" + (f" with {len(set(closing)) - 1} reply entr"
                                                      + ("y" if len(set(closing)) == 2 else "ies")
                                                      if len(set(closing)) > 1 else ""), "flags": written}
+
+
+def question_of(by_id: dict[str, dict], m: dict) -> dict | None:
+    """The question an answer entry answers: the entry it replies to, or the one that entry replies to (what an
+    answerer adds to its own answer is still an answer to that question)."""
+    cur = m
+    while cur and cur["kind"] == "answer":
+        cur = by_id.get(cur.get("in_reply_to") or "")
+    return cur if cur and cur["kind"] == "question" else None
 
 
 def _round_over(tx: Tx, subject: str) -> bool:

@@ -151,15 +151,19 @@ def test_an_acceptance_that_moved_the_mainline_before_it_was_interrupted_is_fini
     t = task(project)
     delivered = t["delivered_commit"]
     root = project.project.root
+    ok(rl("task", "create", "--kind", "execute", "--title", "after", "--experiment", "E-0001", "--depends-on", "T-0002",
+          "--estimate", "0.02 cpu·h", who=S))  # T-0003 waits on T-0002
+    t = task(project)
     git(root, "merge", "-q", "--no-ff", delivered, "-m", "the acceptance's merge")  # the mainline moved ...
     merged = git(root, "rev-parse", "HEAD")
     with project.write() as tx:  # ... and the record never said so: merging, with the merge commit
         tx.update("T-0002", {"merge_state": "merging", "merge_commit": merged, "merge_contained": False,
                              "revision": t["revision"] + 1})
-    code, _, err = rl("task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "x", who=R)
-    assert code == 3 and "new work" in err and "nothing was delivered" in err
+    out = json.loads(ok(rl("--json", "task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "x", who=R)))
+    assert out["not_delivered"] is True and "Your delivery was NOT made" in out["summary"] and "new work" in out["summary"]
     t = task(project)
     assert t["state"] == "accepted" and t["merge_commit"] == merged and len(t["deliveries"]) == 1
+    assert "T-0003 waits on nothing now" in out["summary"] and "scientist-H1" in out["wake"]  # what an acceptance hands on
 
 
 def test_an_acceptance_that_never_moved_the_mainline_is_replaced_by_the_new_delivery(project, rl):
@@ -284,3 +288,80 @@ def test_a_failing_test_after_an_acceptance_that_moved_nothing_does_not_suggest_
     [item] = [i for i in flow.items(project, S) if i.type == "merge-failed"]
     assert "did not move the mainline" in item.ask and "take the change back" not in item.ask
     assert "no merge of it to revert" in item.cmd and "revert -m" not in item.cmd
+
+
+class Killed(BaseException):
+    """A process that dies (not an error the commands catch)."""
+
+
+def test_a_candidate_made_again_is_recorded_before_the_mainline_moves_to_it(project, rl, monkeypatch):
+    delivered_once(project, rl)
+    root = project.project.root
+    real, calls = gitops.move_mainline, []
+
+    def moved_then_killed(project_, commit):
+        calls.append(commit)
+        if len(calls) == 1:  # the user commits on the mainline just before the first fast-forward
+            (root / "meanwhile.txt").write_text("the mainline went on\n")
+            git(root, "add", "meanwhile.txt")
+            git(root, "commit", "-qm", "meanwhile")
+            return real(project_, commit)  # it fails: the mainline moved
+        real(project_, commit)  # the second fast-forward succeeds ...
+        raise Killed()  # ... and the process dies before it records anything more
+    monkeypatch.setattr(gitops, "move_mainline", moved_then_killed)
+    with pytest.raises(Killed):
+        rl("task", "accept", "T-0002", who=S)
+    monkeypatch.setattr(gitops, "move_mainline", real)
+    second = calls[1]
+    assert git(root, "rev-parse", "HEAD") == second  # the mainline is at the candidate made again
+    t = task(project)
+    assert t["merge_state"] == "merging" and t["merge_commit"] == second and t["merge_contained"] is False
+    out = ok(rl("task", "accept", "T-0002", who=S))  # the next command finishes what the record names
+    assert "accepted and merged" in out and "[untested]" in out  # the merge commit holds a file no test covered
+    t = task(project)
+    assert t["state"] == "accepted" and t["merge_commit"] == second
+    assert [f["about"]["commit"] for f in t["flags"] if f["code"] == "untested"][-1] == second
+    assert (root / "meanwhile.txt").exists() and (root / "research" / "work" / "T-0002" / "mean3-0.json").exists()
+
+
+def test_the_commit_an_acceptance_makes_is_not_counted_as_one_it_left_out(project, rl):
+    delivered_once(project, rl)
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "accepted and merged" in out and "commit(s)" not in out  # the branch follows the merge commit: nothing is left out
+    wt = flow.worktree(project, "T-0002")
+    assert git(wt, "rev-parse", "HEAD") == git(project.project.root, "rev-parse", "HEAD")
+
+
+# -- review point 3 (first round): a scientist's delivery keeps what it is given, an output is kept by its plain name -----
+
+
+def test_a_hypothesis_task_delivered_with_limits_and_outputs_keeps_them(project, rl):
+    flow.approved(project, rl)  # T-0001, the hypothesis task, is S's
+    wt = flow.worktree(project, "T-0001")
+    (wt / "research" / "work" / "T-0001").mkdir(parents=True, exist_ok=True)
+    (wt / "research" / "work" / "T-0001" / "model.md").write_text("the model\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "model notes")
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "averaging helps", "--limitations", "small cohort",
+          "--outputs", "research/work/T-0001/model.md", "--reusable", "model notes", "--note", "start", who=S))
+    t = task(project, "T-0001")
+    assert t["limitations"] == "small cohort" and t["outputs"] == [{"path": "research/work/T-0001/model.md",
+                                                                       "reusable": "model notes"}]
+    [d] = t["deliveries"]
+    assert d["limitations"] == "small cohort" and d["outputs"] == t["outputs"] and d["state_note"] == "start"
+    code, _, err = rl("task", "deliver", "T-0001", "--conclusion", "c", "--outputs", "research/work/T-0001/none.md", who=S)
+    assert code == 1 and "not in the delivered commit" in err  # an output is checked at the commit here too
+
+
+def test_an_output_is_kept_by_its_plain_name(project, rl):
+    delivered_once(project, rl)
+    wt = flow.worktree(project, "T-0002")
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "x", "--outputs",
+                "research/work/T-0002/mistyped/../mean3-0.json,./research//work/T-0002/single-0.json/", who=R))
+    t = task(project)
+    assert [o["path"] for o in t["outputs"]] == ["research/work/T-0002/mean3-0.json",
+                                                 "research/work/T-0002/single-0.json"]  # the names that open
+    assert (wt / t["outputs"][0]["path"]).is_file()
+    assert git(wt, "cat-file", "-e", f"{t['delivered_commit']}:{t['outputs'][0]['path']}") == ""
+    assert gitops.output_path("a/x/../b") == "a/b" and gitops.output_path("../x") is None and gitops.output_path("/x") is None
+    del out

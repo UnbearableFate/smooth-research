@@ -156,15 +156,38 @@ def _names(t: dict, findings: list[dict]) -> str:
                         if f["status"] in ("rejected", "disputed") else "") + ")" for f in findings)
 
 
-def _covering(rounds: list[dict], commit: str, design: str | None) -> dict | None:
+def answer_order(tx: Tx, t: dict) -> dict[int, int]:
+    """pass number -> the sequence of the event that recorded its answer: the order the answers were given in, which
+    the clock of the records (it counts seconds) cannot say when two come in the same second (design 12-01, F2).
+    A pass of an older record without such an event is not in it."""
+    answered = [p for p in t.get("passes") or [] if p.get("verdict")]
+    return {(p.get("n") or i + 1): e["seq"]
+            for i, (p, e) in enumerate(zip(answered, tx.events("review.answered", t["id"])))}
+
+
+def _latest(tx: Tx, passes: list[tuple[int, dict, dict]]) -> tuple[dict, dict] | None:
+    """The review that was answered last among (round index, round, pass): by the sequence of its answer's event, and
+    for what has none by the time it says and the order the rounds and reviews were made in."""
+    if not passes:
+        return None
+    orders: dict[str, dict[int, int]] = {}
+    ranked = []
+    for i, t, p in passes:
+        seq = orders.setdefault(t["id"], answer_order(tx, t)).get(p.get("n") or 0, 0)
+        ranked.append(((seq, p.get("answered_at") or "", i, p.get("n") or 0), t, p))
+    _, t, p = max(ranked, key=lambda x: x[0])
+    return t, p
+
+
+def _covering(tx: Tx, rounds: list[dict], commit: str, design: str | None) -> dict | None:
     """The round whose latest review of exactly this commit (and this experiment revision) passed it; None when no
     review of it passed, or when a later one failed it (F2: a later fail stands over an earlier pass)."""
-    found = [(p.get("answered_at") or "", i, p.get("n") or 0, t, p) for i, t in enumerate(rounds)
-             for p in t.get("passes") or []
-             if p.get("verdict") and p.get("commit") == commit and (not design or p.get("design") == design)]
-    if not found:
+    found = _latest(tx, [(i, t, p) for i, t in enumerate(rounds) for p in t.get("passes") or []
+                         if p.get("verdict") and p.get("commit") == commit
+                         and (not design or p.get("design") == design)])
+    if found is None:
         return None
-    _, _, _, t, p = max(found, key=lambda x: x[:3])
+    t, p = found
     return t if p["verdict"] == "pass" else None
 
 
@@ -216,7 +239,7 @@ def review_flags(tx: Tx, task_id: str, commit: str, for_evidence: bool, project=
     rounds = [t for t in task_rounds(tx, task_id) if t.get("review_kind") == "design"]
     now = design_id(tx, task_id)
     out = []
-    if _covering(rounds, commit, now) is None:
+    if _covering(tx, rounds, commit, now) is None:
         why = _unreviewed_why(rounds, task_id, commit, now)
         note = protected_note(tx, project, task_id, commit) if project is not None else None
         out.append(("unreviewed", why + (f"; {note}" if note else "")))
@@ -236,7 +259,7 @@ def covers(tx: Tx, task_id: str, commit: str, for_evidence: bool, project=None) 
         return False, "; ".join(text for _, text in found)
     from .research import design_id
     rounds = [t for t in task_rounds(tx, task_id) if t.get("review_kind") == "design"]
-    t = _covering(rounds, commit, design_id(tx, task_id))
+    t = _covering(tx, rounds, commit, design_id(tx, task_id))
     return True, f"{t['id']} covers {commit[:12]}"
 
 
@@ -278,13 +301,13 @@ def conclusion_judgement(tx: Tx, decision_id: str) -> dict:
     at). {round, passed, answered, earlier_pass, issues: [(round, finding)], notes}."""
     rounds = [t for t in tx.all("Ticket") if t["kind"] == "review" and t.get("review_kind") == "conclusion"
               and any(p.get("target") == decision_id for p in t.get("passes") or [])]
-    answered = sorted(((p.get("answered_at") or "", i, p.get("n") or 0, t, p) for i, t in enumerate(rounds)
-                       for p in t.get("passes") or [] if p.get("target") == decision_id and p.get("verdict")),
-                      key=lambda x: x[:3])
-    latest = answered[-1] if answered else None
-    return {"round": latest[3] if latest else (rounds[-1] if rounds else None),
-            "passed": bool(latest and latest[4]["verdict"] == "pass"), "answered": latest is not None,
-            "earlier_pass": any(a[4]["verdict"] == "pass" for a in answered[:-1]),
+    answered = [(i, t, p) for i, t in enumerate(rounds) for p in t.get("passes") or []
+                if p.get("target") == decision_id and p.get("verdict")]
+    latest = _latest(tx, answered)
+    return {"round": latest[0] if latest else (rounds[-1] if rounds else None),
+            "passed": bool(latest and latest[1]["verdict"] == "pass"), "answered": latest is not None,
+            "earlier_pass": any(p["verdict"] == "pass" and p is not (latest or (None, None))[1]
+                                for _, _, p in answered),
             "issues": [(t, f) for t in rounds for f in open_issues(t) if finding_target(t, f) == decision_id],
             "notes": [(t, f) for t in rounds for f in open_notes(t) if finding_target(t, f) == decision_id]}
 
@@ -680,7 +703,7 @@ def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]],
             (kind == "design" and o.get("task_id") != t.get("task_id")):
         what = f"design round of {t.get('task_id')}" if kind == "design" else "conclusion round"
         raise RLError("INVALID", f"{ref} is not a finding of an earlier {what}")
-    if o["status"] not in ("passed", "closed"):
+    if not round_ended(tx, o):  # ended by the rule in force now: a limit that was lowered ends a round left answered
         raise RLError("INVALID", f"{other} is {o['status']}, not ended: its own reviewer closes its findings")
     if not earlier_round(o, t):
         raise RLError("INVALID", f"{other} was opened after {t['id']}: its findings are about a later target")
