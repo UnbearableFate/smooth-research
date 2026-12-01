@@ -518,9 +518,14 @@ def source_check(att: dict, root=None) -> str | None:
     """What the start and end checks of a test job run in the task worktree say (design 2026-11-30 bugfix 010-012,
     4.4): ok, mismatch: <why>, or unverified when either file is missing or unreadable. None for other layouts."""
     res = att.get("resource") or {}
-    if res.get("layout") not in ("task-worktree", "checkout") or not res.get("run_dir"):
+    if res.get("layout") in ("task-worktree", "checkout") and res.get("run_dir"):
+        run_dir = Path(res["run_dir"])
+    elif not res.get("layout") and root is not None:  # placed on no resource (this machine by default): the files
+        run_dir = Path("research/artifacts") / att["id"]  # are the evidence, if the wrapper wrote them
+        if not any((Path(root) / run_dir / f"source_check.{e}").exists() for e in ("start", "end")):
+            return None
+    else:
         return None
-    run_dir = Path(res["run_dir"])
     if not run_dir.is_absolute():  # this machine's checkout layout: under the project
         if root is None:
             return None

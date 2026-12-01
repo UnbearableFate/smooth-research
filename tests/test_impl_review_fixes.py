@@ -394,3 +394,76 @@ def test_an_episode_seen_before_any_reading_learns_its_windows_later(project, mo
         {"name": "5h", "used": 100.0, "resets_at": 5.0}]})
     observe._limit_one(project, s, state, {}, [])
     assert state["scientist-H1"]["zero"] == ["5h"] and state["scientist-H1"]["resets_at"] == 5.0
+
+
+# -- new series, round 2 (1eb8370) ---------------------------------------------------------------------------------
+
+def test_a_result_whose_run_ran_other_code_is_kept_but_not_usable(project, rl):
+    import subprocess
+    flow.dispatched(project, rl)
+    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "r", "--arm", "mean3",
+                           "--seed", "0", "--config", json.dumps({"k": 3}), "--minutes", "1", who=R)))["attempt"]
+    run_dir = project.project.root / "research" / "artifacts" / att  # placed on no resource: the wrapper's files
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "source_check.start").write_text("mismatch: uncommitted changes\n")
+    wt = flow.worktree(project, "T-0002")
+    out_file = wt / "research" / "work" / "T-0002" / "mean3-0.json"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["python3", "sim.py", "--arm", "mean3", "--seed", "0", "--out", str(out_file)],
+                   cwd=wt / "src" / "avg", check=True)
+    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who=R))
+    out = ok(rl("run", "import-result", "--attempt", att, "--request-id", "i", "--manifest", out_file.read_text(),
+                who=R))
+    assert "not usable as evidence" in out
+    with project.read() as tx:
+        [res] = tx.all("Result", attempt_id=att)
+        assert res["usable"] is False and [m["field"] for m in res["mismatches"]] == ["source"]
+
+
+def test_a_remote_that_pushes_elsewhere_now_gets_the_recorded_push(project, rl, tmp_path):
+    from conftest import git
+    flow.dispatched(project, rl)
+    root = project.project.root
+    git(root, "remote", "add", "jobsrepo", str(tmp_path / "A.git"))
+    _box(project, connect="ssh", code="git", git_remote="jobsrepo")
+    a = _attempt(rl, "a")
+    git(root, "remote", "set-url", "--push", "jobsrepo", str(tmp_path / "B.git"))
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    assert "pushes elsewhere now" in text and f"git push {tmp_path / 'A.git'}" in text
+    assert "B.git" not in text.split("pushes elsewhere now", 1)[1]
+
+
+def test_credentials_in_ssh_and_odd_query_urls_never_print(project, rl):
+    flow.dispatched(project, rl)
+    for url in ("ssh://git:SECRET1@example.invalid/r.git", "https://example.invalid/r.git?a=b'c&token=SECRET2"):
+        _box(project, connect="ssh", code="git", git_url=url)
+        a = _attempt(rl, url[:5])
+        for text in (ok(rl("compute", who=R)), ok(rl("compute", "steps", "--attempt", a, who=R))):
+            assert "SECRET" not in text
+
+
+def test_a_batch_that_fails_halfway_still_tells_of_the_ends_it_recorded(project, rl, tmp_path, monkeypatch):
+    from smooth_research import cli
+    flow.dispatched(project, rl)
+    a = register(rl, "a", 10)
+    told: list = []
+    monkeypatch.setattr(cli, "handoff", lambda store, args, result: told.append(result["wake"]) or ["sent"])
+    f = tmp_path / "ends.json"
+    f.write_text(json.dumps([{"attempt_id": a, "execution_state": "ended", "outcome": "success", "record_id": "e1"},
+                             {"attempt_id": "ATT-9999-1", "execution_state": "ended", "outcome": "success"}]))
+    code, out, err = rl("run", "record", "--observation", f"@{f}", who="coordinator")
+    assert code != 0 and told == [[R]] and "notice: sent" in err
+
+
+def test_a_later_reading_fills_a_reset_the_first_did_not_give(project, monkeypatch):
+    from smooth_research import herdr, launch
+    s = {"id": "SE-0009", "name": "scientist-H1", "host": "claude", "status": "open", "herdr_pane": "w1:p1"}
+    state = {"scientist-H1": {"host": "claude", "excerpt": "limit", "zero": ["5h"], "resets_at": None,
+                              "seen_since": "2026-11-30T00:00:00+00:00"}}
+    monkeypatch.setattr(launch, "bound", lambda store, rec: ("w1:p1", {"agent_status": "idle"}))
+    monkeypatch.setattr(herdr, "read", lambda pane: "limit")
+    monkeypatch.setattr(launch, "limited", lambda host, screen: "limit")
+    monkeypatch.setattr(usage, "reading", lambda host: {"at": "2026-11-30T01:00:00+00:00", "windows": [
+        {"name": "5h", "used": 100.0, "resets_at": 7.0}]})
+    observe._limit_one(project, s, state, {}, [])
+    assert state["scientist-H1"]["resets_at"] == 7.0

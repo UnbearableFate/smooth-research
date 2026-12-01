@@ -475,12 +475,13 @@ def contains(project: Project, commit: str, tip: str) -> bool | None:
     """Whether tip has commit: None when git cannot say (no repository, a ref or commit it does not have, as in a
     project restored elsewhere), so a reader that only advises says nothing rather than something false."""
     def ask():
-        deadline = DEADLINE.get()
-        left = None if deadline is None else deadline - time.monotonic()
-        if left is not None and left <= 0:
-            return None  # a hook's time is spent: unknown, asked again by the next command
         try:
-            out = subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=top(project),
+            where = top(project)  # (git too: before the time left for the probe itself is taken)
+            deadline = DEADLINE.get()
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                return None  # a hook's time is spent: unknown, asked again by the next command
+            out = subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=where,
                                  capture_output=True, check=False, timeout=left)
         except (RLError, OSError, subprocess.SubprocessError):
             return None

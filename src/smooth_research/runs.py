@@ -138,6 +138,7 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
         except RLError:
             own = None
     clone = compute.effective_git_url(store.project, res) if res is not None else None  # git outside the lock
+    pushes = compute.git_push_urls(store.project, res) if res is not None else []
     with store.write() as tx:
         previous = tx.request("run.register", request_id, payload)
         if previous:
@@ -170,7 +171,7 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
             if exp:
                 tx.link("of_experiment", run_id, exp["id"])
         attempt = f"ATT-{run_id.split('-')[1]}-{index}"
-        placed = {**res.record(), **({"git_url": clone} if clone else {}),
+        placed = {**res.record(), **({"git_url": clone} if clone else {}), **({"git_push": pushes} if pushes else {}),
                   **compute.locations(store.project, res, commit, attempt, own)} if res else None
         expected = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(timespec="seconds") \
             if minutes else None
@@ -674,8 +675,11 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
     artifacts = reported.get("artifacts") or []
     if not isinstance(artifacts, list):
         raise RLError("INVALID", "manifest.artifacts is a list")
+    from .tasks import refuted, source_check
     with store.read() as tx:
-        run_task = tx.require(tx.require(attempt, "Attempt")["run_id"], "Run")["task_id"]
+        att_rec = tx.require(attempt, "Attempt")
+        run_task = tx.require(att_rec["run_id"], "Run")["task_id"]
+    checked = source_check(att_rec, store.project.root)  # the wrapper's own check of the code it ran (4.4)
     verification, scope = _verify_artifacts(store.project, artifacts, run_task)
     manifest_digest = digest_json(reported)
     payload = digest_json({"attempt": attempt, "manifest": reported})
@@ -693,6 +697,8 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
             tx.remember("run.import-result", request_id, payload, result)
             return {**result, "duplicate": True, "summary": f"same manifest already imported as {same[0]['id']}"}
         mismatches, unreported = _mismatches(tx, run, reported)
+        if refuted(checked):  # the code that ran was not the registered commit: a difference from the registration
+            mismatches = [*mismatches, {"field": "source", "expected": run.get("code_commit"), "actual": checked}]
         bad = [v["path"] for v in verification if v["check"] in ("digest_mismatch", "ambiguous_locally")]
         rid = tx.next_id("Result")
         scope_text = scope + (f"; fields not reported: {', '.join(unreported)}" if unreported else "")
@@ -711,6 +717,9 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
         tx.event("run.import_result", attempt, f"{rid} {reported['status']} ({scope_text})")
         tidy = compute.cleanup_hint(tx, store.project, [attempt])
     notes = []
+    if refuted(checked):
+        notes.append(f"its run's source check says {checked}: the code it ran was not its commit, so it is kept and "
+                     "is not usable as evidence")
     if mismatches:
         notes.append("differs from the registration or the sealed manifest in " + ", ".join(
             f"{m['field']} ({m['actual']})" for m in mismatches) + ": kept, marked deviating, not evidence")

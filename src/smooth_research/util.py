@@ -161,6 +161,7 @@ def load_json_records(value: str) -> list[dict]:
 
 
 CREDENTIALS = re.compile(r"(?i)(https?://)[^/@\s]+@")
+PASSWORD = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/:@\s]+):[^/@\s]*@")  # ssh://user:password@ -> user@
 URL_QUERY = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#'\"]+)[?#][^\s'\"]*")
 
 
@@ -188,4 +189,4 @@ def redact(text: str) -> str:
     and the query and fragment of any URL (?access_token=..): what rl prints or records never carries a credential
     a remote URL holds. A host fetching code authenticates by its own means (a deploy key, gh auth login). An ssh
     login (ssh://git@host) is no secret and stays: the clone needs it."""
-    return URL_QUERY.sub(r"\1", CREDENTIALS.sub(r"\1", text or ""))
+    return URL_QUERY.sub(r"\1", PASSWORD.sub(r"\1@", CREDENTIALS.sub(r"\1", text or "")))

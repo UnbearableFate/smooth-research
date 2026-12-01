@@ -1,6 +1,6 @@
 # Smooth Research：llm-opt 问题记录 010–012、远程代码暂存（snapshot → detached worktree）、观察者职责与插件问题记录的修改设计
 
-2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整，10.4–10.7 节是代码评审的处理）
+2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整，10.4–10.8 节是代码评审的处理）
 
 来源：
 
@@ -486,6 +486,23 @@ echo "staged: $src"
 | 8 | Medium | 钩子在 `gitops.within(deadline)` 里：截止后不再问 git，进行中的 git 子进程超时取剩余时间；SessionStart 记宿主会话 id 的读写也在预算内 |
 | 9 | Medium | 进行中的上限 episode 若当初没有读数，之后的读数出现用完的窗口时补上 `zero` 和 `resets_at` |
 | Low | Low | merge-check 的新键只来自 `task.test-source` 事件里的撤回（一开始就不符的结果不改键）；pack 用同一个 `refuted` 判断；补记命令里的路径在生成时用 shell 引号 |
+
+### 10.8 新一组代码评审第 2 轮（`gpt-6.2-astra_1eb8370_recheck_261201-0200.md`）
+
+第 1 轮的九条在原复现上都改善了；新报告 4 条 High、5 条 Medium、1 条 Low。中等以上全部接受，Low 暂不改（见表末）。
+
+| # | 级别 | 处理 |
+|---|---|---|
+| 1 | High | 没有 `--resource` 登记、在本机跑的 attempt 也读 `research/artifacts/<ATT>/` 下包装写的校验文件（没有就是无证据，照旧）；`run import-result` 读同一个校验，不符时在结果的 `mismatches` 里记一条 `source`（不改记录格式），结果因此不可用、证据运行标为偏离 |
+| 2 | High | 登记时也记下远端的 push 地址（`git_push`，去凭据）；比较时取当前的；远端现在推到别处时，steps 直接打印推到记下地址的命令并说明 |
+| 3 | High | 凡是显示仓库地址的地方（资源描述、检查、sync、事件）都用解析后的 `repository_identity`；`redact` 另去掉任何 scheme 的密码（`ssh://user:pw@` → `user@`） |
+| 4 | High | 删除先在锁内确认，再把目录改名为 `$src.removing`，只删这个；中断后重跑先删完它，绝不碰之后出现在 `$src` 的东西。暂存遇到过渡标记时，只有确是 rl 开始建的 worktree（`ours`）才重做，否则保留 |
+| 5 | Medium | 一次记多条、中途某条失败时，先把已记下的结束通知出去，再报错 |
+| 6 | Medium | 缓存仓库的 set-url、clone、fetch 在 `$ws/.repo.lock` 下串行，锁持有到脚本结束 |
+| 7 | Medium | 删除提示只用记下的位置（传输、主机、路径），写事务里不再跑 git |
+| 8 | Medium | `contains` 先找仓库顶层，再按剩余时间起 `merge-base` |
+| 9 | Medium | episode 缺 `resets_at` 时，之后同样用完的读数补上 |
+| Low | Low | 不改：一个从未覆盖合并提交的临时通过被撤回时，merge-check 会多一次通知。判断“这次撤回是否改变了覆盖”要在 inbox 里重算历史覆盖，代价大于多一条提醒 |
 
 ## 11. 实现中的调整
 

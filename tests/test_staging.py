@@ -135,10 +135,16 @@ def test_an_interrupted_staging_is_redone_and_an_unmarked_directory_kept(project
     (src / "stray").write_text("x")
     left = stage(rl, a)
     assert left.returncode != 0 and "not staged by rl" in left.stderr and (src / "stray").exists()
-    Path(f"{src}.staging").touch()  # as an interrupted run of the script leaves it
+    Path(f"{src}.staging").touch()  # marked, but what is there is no worktree rl began: still kept
+    kept = stage(rl, a)
+    assert kept.returncode != 0 and "not a worktree rl began" in kept.stderr and (src / "stray").exists()
+    import shutil
+    shutil.rmtree(src)
+    sha = src.name  # as an interrupted run of the script leaves it: a worktree made, not checked, still marked
+    git(store.project.root, "worktree", "add", "-q", "--detach", str(src), sha)
     redo = stage(rl, a)
     assert redo.returncode == 0, redo.stderr
-    assert not (src / "stray").exists() and (src / "plan.md").exists() and not Path(f"{src}.staging").exists()
+    assert (src / "plan.md").exists() and not Path(f"{src}.staging").exists() and Path(f"{src}.ready").exists()
 
 
 def test_a_stage_that_fails_its_check_is_kept_for_inspection(project, rl, shared):
@@ -399,3 +405,18 @@ def test_a_cleanup_keeps_what_replaced_the_stage_since_it_was_printed(project, r
 def test_the_cached_clone_fetches_from_the_repository_each_attempt_names():
     text = compute._clone("https://example.invalid/b.git")
     assert "remote set-url origin https://example.invalid/b.git" in text
+
+
+def test_a_removal_interrupted_after_taking_the_stage_aside_never_deletes_what_came_since(project, rl, shared):
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
+    src = Path(placed(project, a)["source"])
+    os.remove(f"{src}.users/{a}")
+    os.rename(src, f"{src}.removing")  # as the script does just before it is interrupted
+    src.mkdir()
+    (src / "recovery-note.txt").write_text("keep me")
+    again = sh(cleanup)
+    assert again.returncode != 0 and (src / "recovery-note.txt").exists()
+    assert not Path(f"{src}.removing").exists()  # what it had taken aside is finished
