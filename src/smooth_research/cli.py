@@ -133,6 +133,7 @@ def _run_on(store: Store, focus: bool = False) -> list[str]:
         done.append(f"candidate branches not repaired: {exc.message[:200]}")
     terminal = sessions.terminal_coordinator(store)
     problem = herdr.problem()
+    gitops.warm(store)  # the items below are read once git was asked outside the lock
     if problem and not terminal:
         done.append(f"no session was opened: {problem}. rl session open NAME --print prints the command that "
                     "opens one by hand")
@@ -357,6 +358,7 @@ def cmd_session(args):
     if problem:
         return {"summary": f"{args.name} was not opened: {problem}. In a terminal, run:\n"
                            + sessions.print_command(store, args.name)}
+    gitops.warm(store)  # what the notice says of branches and worktrees is asked before the lock
     with store.read() as tx:
         live = sessions.open_record(tx, args.name)
     if live:

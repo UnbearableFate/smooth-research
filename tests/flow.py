@@ -8,7 +8,7 @@ from pathlib import Path
 
 from conftest import git
 
-from smooth_research import inbox
+from smooth_research import gitops, inbox
 from smooth_research import tree as tree_draft
 from smooth_research.store import Store
 
@@ -40,7 +40,9 @@ def ok(result) -> str:
 
 
 def items(store: Store, who: str, reports: bool = False) -> list[inbox.Item]:
-    """The recipient's to-do items; the ones that only report (a worktree to clean up) with reports=True."""
+    """The recipient's to-do items; the ones that only report (a worktree to clean up) with reports=True. Warmed first,
+    as every command that reads the to-do list is: what git says of a branch or a worktree is asked before the lock."""
+    gitops.warm(store)
     with store.read() as tx:
         found = inbox.for_recipient(tx, store.project.config, who)
     return found if reports else inbox.work(found)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -15,6 +16,11 @@ DIGEST_ALGO = "blake2b"
 REF_RE = re.compile(r"^(?P<id>[A-Z]+-[0-9]+(?:-[0-9]+)?)(?:@(?P<rev>[0-9]+))?$")
 # the hierarchical label of a hypothesis (H2.1.3) or an experiment (EH2.1/2), with an optional @revision
 LABEL_RE = re.compile(r"^(?P<label>H[0-9]+(?:\.[0-9]+)*|EH[0-9]+(?:\.[0-9]+)*/[0-9]+)(?:@(?P<rev>[0-9]+))?$")
+
+
+# How many records locks (Store._lock) this thread holds now: while there is one, nothing may start git
+# (gitops.probe): a reader that waits for git holds every writer up for as long as git takes.
+LOCK_HELD: contextvars.ContextVar = contextvars.ContextVar("records_lock_held", default=0)
 
 
 class RLError(Exception):

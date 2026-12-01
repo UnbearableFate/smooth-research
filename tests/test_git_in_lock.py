@@ -1,0 +1,40 @@
+"""Nothing starts git while the records' lock is held in the commands that compute the to-do list (design 2026-12-01,
+A4): rl inbox, rl pack, rl status and rl view. The git they need is asked first, outside the lock (gitops.warm,
+gitops.probe), so a slow git never holds a writer up (a hook is killed after 30 s)."""
+
+import flow
+import gitspy
+import pytest
+from test_scans import grow
+
+
+@pytest.fixture
+def busy(project, rl):
+    """The project at a dispatched task, with merge checks owed, worktrees retained and a branch that lacks what its
+    prerequisite merged."""
+    flow.dispatched(project, rl)
+    grow(project, 3)
+    with project.write() as tx:  # a researcher's task whose prerequisite was accepted: is its branch behind the mainline?
+        tx.create("Task", {"id": "T-0300", "title": "after", "kind": "execute", "state": "active", "revision": 2,
+                           "creator": "scientist-H1", "holder": "researcher-T-0300", "branch": "sr/T-0300",
+                           "worktree": str(project.project.worktrees_dir / "T-0300")})
+        tx.link("depends_on", "T-0300", "T-0010")  # the first grown task: accepted, with its merge commit
+    return project
+
+
+@pytest.mark.parametrize("command", [("inbox", "--for", "coordinator"), ("inbox", "--for", "scientist-H1"),
+                                     ("pack", "--for", "coordinator"), ("pack", "--for", "scientist-H1"),
+                                     ("pack", "--for", "researcher-T-0002"), ("status",), ("view",)])
+def test_the_readers_of_the_todo_start_no_git_under_the_lock(busy, rl, command):
+    code, _, err = rl(*command)  # the first run: the facts that outlast a command are kept
+    assert code == 0, err
+    with gitspy.git_in_lock() as started:
+        code, _, err = rl(*command)
+    assert code == 0, err
+    assert started == [], f"git under the lock: {started[:5]}"
+
+
+def test_the_merge_check_steps_are_still_written_from_what_git_said(busy, rl):
+    code, out, _ = rl("inbox", "--for", "scientist-H1")
+    assert code == 0 and "merge-check" in out
+    assert "its worktree is" in out or "test a mainline commit" in out or "rl task test" in out

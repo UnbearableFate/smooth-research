@@ -25,7 +25,7 @@ from .project import Project
 from .schema import (ENTITIES, ENUMS, MIN_SCHEMA_VERSION, PREFIX_LABEL, RECORDS_FORMAT, RELATIONS,
                      SCHEMA_VERSION)
 from .upgrade import build, migrate
-from .util import LABEL_RE, RLError, now_utc
+from .util import LABEL_RE, LOCK_HELD, RLError, now_utc
 
 LOCK_TIMEOUT_S = 60.0
 OPEN_RETRY_S = 10.0
@@ -437,7 +437,11 @@ class Store:
                         "command": " ".join(["rl", *sys.argv[1:4]])}
                 os.ftruncate(fd, 0)
                 os.pwrite(fd, json.dumps(note).encode("utf-8"), 0)
-            yield
+            token = LOCK_HELD.set(LOCK_HELD.get() + 1)
+            try:
+                yield
+            finally:
+                LOCK_HELD.reset(token)
         finally:
             if held:
                 os.ftruncate(fd, 0)

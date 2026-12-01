@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 from .project import Project, linked_worktree, repo_top
-from .util import RLError
+from .util import LOCK_HELD, RLError
 
 
 DEADLINE: contextvars.ContextVar = contextvars.ContextVar("git_deadline", default=None)
@@ -52,12 +52,18 @@ def git(cwd: Path, *args: str, check: bool = True, timeout: int = 120) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
-def top(project: Project) -> Path:
-    """The main checkout of the project's repository."""
+def _top(project: Project) -> Path:
+    """Where the main checkout of the project's repository is, read from the files (no git process)."""
     found = repo_top(project.root)
     if found is None or linked_worktree(project.root):
         raise RLError("INVALID", f"task branches need the project in its own git repository: in {project.root} run "
                                  "`git init`, `git add -A` and `git commit`")
+    return found
+
+
+def top(project: Project) -> Path:
+    """The main checkout of the project's repository, which has a commit (asks git)."""
+    found = _top(project)
     if not git(found, "rev-parse", "--verify", "--quiet", "HEAD", check=False):
         raise RLError("INVALID", f"{found} has no commit yet: commit the project first (task branches start from it)")
     return found
@@ -81,7 +87,7 @@ def branch_name(task_id: str) -> str:
 
 def prefix(project: Project) -> str:
     """The project's directory inside the repository ('' at its top, else 'sub/dir/')."""
-    rel = project.root.resolve().relative_to(top(project).resolve()).as_posix()
+    rel = project.root.resolve().relative_to(_top(project).resolve()).as_posix()  # where things are: no git asked
     return "" if rel == "." else rel + "/"
 
 
@@ -345,8 +351,9 @@ def _read_facts(path: Path) -> dict:
 
 def _lasting(key: str, value) -> bool:
     """A tree is the commit's for good; that a commit holds another stays so. That it does not, or that git cannot
-    say, may change (a shallow clone deepened, a fetch): those are kept for this command only."""
-    return value is not None and (key.startswith("tree ") or value is True)
+    say, may change (a shallow clone deepened, a fetch): those are kept for this command only. What a probe answers
+    (where a branch is, whether a worktree has changes) moves: never kept."""
+    return value is not None and not key.startswith("probe ") and (key.startswith("tree ") or value is True)
 
 
 def _keep(project: Project, key: str, value) -> None:
@@ -381,6 +388,67 @@ def _fact(project: Project, key: str, operands: tuple[str, ...], ask):
     value = ask()
     _keep(project, key, value)
     return value
+
+
+def probe(key: str, ask, unknown=None):
+    """git's answer to a question about something that moves (a branch's tip, the mainline, a worktree's head or
+    changes) for the readers that compute the to-do list under the records' lock (design 2026-12-01, A4): answered
+    already in this command, or deferred while warm runs the rules (asked after, outside the lock), or, under the lock
+    with nothing asked yet, unknown. Nothing under the lock starts git: a reader that waits for it holds every writer up
+    for as long as git takes. Outside any lock (a command that is not a reader of the rules) it asks at once."""
+    key = f"probe {key}"
+    if key in _answered:
+        return _answered[key]
+    deferred = _DEFER.get()
+    if deferred is not None:
+        deferred[key] = ask
+        return unknown
+    if LOCK_HELD.get():
+        return unknown
+    value = _answered[key] = ask()
+    return value
+
+
+def branch_tip(project: Project, ref: str) -> str | None:
+    """The commit a branch or ref is at, or None when git cannot say (or has not been asked: probe)."""
+    return probe(f"tip {ref}", lambda: _quietly(lambda: rev(project, ref)))
+
+
+def mainline_tip_known(project: Project) -> str | None:
+    """mainline_tip for a reader under the lock (probe)."""
+    return probe("mainline-tip", lambda: mainline_tip(project))
+
+
+def head_known(project: Project, task_id: str) -> str | None:
+    """head for a reader under the lock: None when the task has no worktree or git cannot say (probe)."""
+    return probe(f"head {task_id}", lambda: _quietly(lambda: head(project, task_id)))
+
+
+def dirty_known(project: Project, task_id: str) -> list[str] | None:
+    """dirty for a reader under the lock: None when git cannot say (probe)."""
+    return probe(f"dirty {task_id}", lambda: _quietly(lambda: dirty(project, task_id)))
+
+
+def gitlinks_known(project: Project, commit: str) -> list[str] | None:
+    """gitlinks for a reader under the lock: the submodule paths of a commit (it never changes), None when not asked."""
+    return _fact(project, f"gitlinks {commit}", (commit,), lambda: gitlinks(project, commit))
+
+
+def parents_of(project: Project, commit: str) -> list[str] | None:
+    """The parents of a commit (it never changes): None when git cannot say or has not been asked."""
+    def ask():
+        try:
+            return git(top(project), "rev-list", "--parents", "-n", "1", commit, check=False).split()[1:]
+        except RLError:
+            return None
+    return _fact(project, f"parents {commit}", (commit,), ask)
+
+
+def _quietly(ask):
+    try:
+        return ask()
+    except RLError:
+        return None
 
 
 def warm(store, passes: int = 3, deadline: float | None = None) -> None:
