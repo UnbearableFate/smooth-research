@@ -245,6 +245,25 @@ def beat_lock(store: Store) -> Iterator[bool]:
         os.close(fd)
 
 
+def agent_of(store: Store, s: dict) -> tuple[dict, str, dict] | str | None:
+    """The open session's agent as it is: (record, pane, agent) when it lives in its pane or, its pane id gone stale, under
+    its name (the record is bound to where it lives); a line when it lives nowhere (herdr answered; a herdr that does
+    not answer raised): its record ends, so that the session opens again for the work that waits (design 2026-12-01,
+    B1); None when nothing can be said now."""
+    name = s["name"]
+    pane, info = launch.bound(store, s)
+    if info is None:
+        again = sessions.rebind(store, name)  # its pane id went stale while its agent lives on
+        if again is None:
+            sessions.end_gone(store, s)
+            return f"{name}: its agent is gone; its record ended"
+        s = again
+        pane, info = launch.bound(store, s)
+        if info is None:
+            return None
+    return s, pane, info
+
+
 def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     """One open session: at a dialog (noted), working (left alone), or idle with something not told yet, or told
     longer ago than its deadline and not reminded (typed once)."""
@@ -252,18 +271,10 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     name = s["name"]
     if sessions.starting(s) or s.get("terminal"):  # a terminal session gets its items from its hooks
         return None
-    pane, info = launch.bound(store, s)
-    if info is None:
-        again = sessions.rebind(store, name)  # its pane id went stale while its agent lives on in its tab
-        if again is None:
-            # its agent is in no pane and under no name (herdr answered; a herdr that does not answer raised): the record
-            # ends, so that the session opens again for the work that waits (design 2026-12-01, B1)
-            sessions.end_gone(store, s)
-            return f"{name}: its agent is gone; its record ended"
-        s = again
-        pane, info = launch.bound(store, s)
-        if info is None:
-            return None
+    found = agent_of(store, s)
+    if not isinstance(found, tuple):
+        return found
+    s, pane, info = found
     status, s = sessions._status(store, s, pane, info)
     if status != "idle" and status != "done":
         return None
@@ -374,10 +385,14 @@ def beat(store: Store) -> dict:
         except RLError as exc:
             done.append(f"usage limits: {exc.message}")
         for s in opened:
-            if s["name"] in stopped:  # stopped by its usage limit: nothing typed until it has passed (5.1)
-                continue
             try:
-                out = look(store, s, by_to.get(s["name"], []))
+                if s["name"] in stopped:  # stopped by its usage limit: nothing typed until it has passed (5.1), but whether
+                    # its agent lives is asked all the same: a limit shown on a screen that is gone is no reason to
+                    # leave its record open (a session that died stopped is opened again for the work that waits)
+                    out = None if sessions.starting(s) or s.get("terminal") else agent_of(store, s)
+                    out = out if isinstance(out, str) else None
+                else:
+                    out = look(store, s, by_to.get(s["name"], []))
             except RLError as exc:  # one session's trouble does not stop the beat for the others
                 out = f"{s['name']}: {exc.message}"
             if out:

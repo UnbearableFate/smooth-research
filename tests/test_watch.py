@@ -250,8 +250,8 @@ def test_a_session_bound_meanwhile_is_returned_and_not_started_again(project, rl
 
 def test_a_tab_lookup_herdr_cannot_answer_closes_and_starts_nothing(project, rl, fake, monkeypatch):
     flow.tree(project, rl)
-    _coordinator_row(project, "open", pane="w1:p3")  # stale: its agent lives in w1:p7
-    _live_coordinator(project, fake)
+    _coordinator_row(project, "ended")  # its agent lives on in w1:p7: whether that tab is rl's decides (an open record's
+    _live_coordinator(project, fake)  # agent found by name is followed without that question, test_liveness.py)
     real, failed = fake.call, []
 
     def timeout_once(*args, timeout=90):

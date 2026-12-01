@@ -19,7 +19,7 @@ from .roles import TALKS_WITH_USER
 from .store import Store
 from .util import atomic_write, now_utc, parse_time
 
-LIMITS = "observer-limits.json"  # session name -> {host, seen_since, resets_at, excerpt, zero, at}
+LIMITS = "observer-limits.json"  # session name -> {host, seen_since, resets_at, excerpt, zero, at, session: its record's id}
 HEALTH = "health.json"  # {at, disks: [{path, device, free_gb, percent, band}], load, cores, bands: {device: band}}
 
 
@@ -108,6 +108,10 @@ RECOVERED = "_recovered"  # session name -> {text, at}: the limit text still sho
 
 def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[inbox.Item]) -> str | None:
     name, host = s["name"], s.get("host")
+    for kept in (state, recovered):  # a limit seen, or a banner remembered, belongs to the session record that saw it
+        mine = kept.get(name)  # (design 2026-12-01, B1): a session of the same name opened since starts with none
+        if isinstance(mine, dict) and mine.get("session") not in (None, s["id"]):
+            kept.pop(name)
     if host not in launch.LIMITED or sessions.starting(s) or s.get("terminal"):
         return None
     pane, info = launch.bound(store, s)
@@ -118,7 +122,7 @@ def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[
     if status == "working":  # a banner seen after its limit passed is remembered until the pane stops showing it
         if rec:  # someone woke it: the episode ended without us; its banner on the screen is no new one
             state.pop(name)
-            recovered[name] = {"text": rec.get("excerpt"), "at": now_utc()}
+            recovered[name] = {"text": rec.get("excerpt"), "at": now_utc(), "session": s["id"]}
             return f"{name}: working again after its usage limit"
         return None
     if status not in ("idle", "done", "unknown"):
@@ -129,13 +133,13 @@ def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[
     text = launch.limited(host, screen)
     seen = recovered.get(name)
     if seen is not None and not isinstance(seen, dict):  # an earlier build kept the text alone: judged from now on
-        seen = recovered[name] = {"text": seen, "at": now_utc()}
+        seen = recovered[name] = {"text": seen, "at": now_utc(), "session": s["id"]}
     seen = seen or {"text": None, "at": None}
     if not text or seen["text"] != text or _exhausted_since(host, seen["at"]):
         recovered.pop(name, None)  # that banner is gone, another one shows, or a newer reading has no room again
     if text and rec:
         if rec.get("resets_at") and time.time() >= rec["resets_at"] and _room_again(host, rec):
-            recovered[name] = {"text": text, "at": now_utc()}  # passed, though the pane still shows it
+            recovered[name] = {"text": text, "at": now_utc(), "session": s["id"]}  # passed, though the pane still shows it
         else:
             rec.update(excerpt=text, at=now_utc())
             zero, resets, _ = _zero_windows(host)  # every window seen exhausted in the episode, the latest reset
@@ -148,7 +152,7 @@ def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[
             return None
         zero, resets, _ = _zero_windows(host)
         state[name] = {"host": host, "seen_since": now_utc(), "resets_at": resets, "excerpt": text,
-                       "zero": zero, "at": now_utc()}
+                       "zero": zero, "at": now_utc(), "session": s["id"]}
         return f"{name}: stopped by its usage limit ({text[:120]})"
     if not rec:
         return None

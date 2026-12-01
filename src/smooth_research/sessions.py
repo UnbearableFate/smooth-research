@@ -342,9 +342,12 @@ def _rebind_row(rows: list[dict]) -> dict | None:
 
 
 def rebind(store: Store, name: str) -> dict | None:
-    """Bind a session's latest record to the agent that lives under its herdr name in the tab rl made for it: one
-    whose record ended while the agent ran on, or one still open whose pane id went stale (herdr renumbered it).
-    The record bound to the live agent, or None when no such agent lives."""
+    """Bind a session's latest record to the agent that lives under its herdr name: one still open whose pane id went
+    stale (herdr renumbered it, or the agent was moved to another tab, a tab of the user's too: an agent found by its name
+    is the session's, and its record follows it, design 2026-12-01, B1; the user's tab stays the user's, since rl closes
+    only the tab it made, launch.own_tab), or one whose record ended while the agent ran on, in the tab rl made for it
+    (an ended record is not brought back to an agent in a tab of someone else's). The record bound to the live agent, or
+    None when no such agent lives."""
     info = herdr.agent(launch.herdr_name(store, name))
     if not info or not info.get("pane_id"):
         return None
@@ -355,7 +358,7 @@ def rebind(store: Store, name: str) -> dict | None:
         return None
     if old["status"] == "open" and old.get("herdr_pane") == pane:
         return old
-    if launch.own_tab(store, {**old, "herdr_tab": tab}) is None:
+    if old["status"] != "open" and launch.own_tab(store, {**old, "herdr_tab": tab}) is None:
         return None
     with store.write() as tx:
         s = _rebind_row(tx.all("Session", name=name))
