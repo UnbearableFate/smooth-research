@@ -5,7 +5,7 @@ import flow
 import pytest
 import scans
 
-from smooth_research import gitops, inbox, pack, page
+from smooth_research import cli, gitops, inbox, pack, page
 from smooth_research.roles import parse
 
 
@@ -84,6 +84,7 @@ def entry_points(store, rl):
         "pack": lambda: pack.build(store, parse("scientist-H1")),
         "coordinator pack": lambda: pack.build(store, parse("coordinator")),
         "page": lambda: page.collect(store),
+        "status": lambda: cli.status_lines(store),  # lists the sessions whose work ended: each asks what else it holds
     }
 
 

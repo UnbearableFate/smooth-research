@@ -361,8 +361,10 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str]
     cardl += _doc_text(store, tx, t.get("mandate_ref"), 2500)
     running = [f"{a['id']} {a['execution_state']} until {(a.get('expected_end') or '?')[11:16]} (run {r['id']} "
                f"{r['category']} arm {r.get('arm')} seed {r.get('seed')})"
-               if executing(a) else f"{a['id']} prepared: registered, not submitted (run {r['id']} {r['category']} arm "
-                                    f"{r.get('arm')} seed {r.get('seed')}): submit it and rl run record, or rl run handled"
+               if executing(a) else f"{a['id']} prepared: rl has seen no submission of it (run {r['id']} {r['category']} arm "
+                                    f"{r.get('arm')} seed {r.get('seed')}): look at your execution tool first: if it was "
+                                    f"submitted, rl run record what it shows; if not, submit it and record that, or rl run "
+                                    f"handled {a['id']} --note \"never submitted\""
                for r in tx.all("Run", task_id=t["id"]) for a in tx.all("Attempt", run_id=r["id"])
                if a["execution_state"] != "ended"]
     ended = [f"{a['id']} ended {a['outcome']} result {a['result_status']}" for r in tx.all("Run", task_id=t["id"])

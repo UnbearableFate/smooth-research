@@ -548,18 +548,24 @@ def _plain(line: str) -> str:
     return " ".join(_FRAME.sub(" ", line).split())
 
 
+_TIMER = re.compile(r"\(\s*\d+(?:\.\d+)?\s*[smh](?:\s*\d+(?:\.\d+)?\s*[smh])*\b[^)]*\)")  # (12s) (1m 3s) (12s · esc to interrupt)
+
+
 def _steady(text: str) -> str:
-    """The text without what changes while the same dialog stays up (a timer, a spinner), casefolded."""
-    text = re.sub(r"\(?\b\d+(?:\.\d+)?\s*[smh]\b\)?|\b\d{1,2}:\d{2}(?::\d{2})?\b", "", text)  # timers
+    """The text without what changes while the same dialog stays up: a timer the host draws in parentheses, (12s), (1m 3s),
+    (12s · esc to interrupt), and a spinner. Nothing else is left out or changed (review point 2): what the dialog asks
+    about is a command, a path, an argument (--time 01:00:00), the case of a name, and another one of them is another
+    dialog."""
+    text = _TIMER.sub("", text)
     text = re.sub("[\u2800-\u28ff\u273b\u2736\u2733\u2722\u00b7\u23fa\u25d0\u25d3\u25d1\u25d2]", "", text)  # spinners
-    return " ".join(text.split()).casefold()
+    return " ".join(text.split())
 
 
 def dialog_signature(screen: str) -> str | None:
     """What identifies the dialog a screen shows (design 2026-12-01, B2), taken from the screen itself: every line above
     the dialog's numbered options (the question and what it is about, a command, a path) and the options' labels, which
-    option is selected, the frame, a timer and a spinner left out, and what the host prints under the options (its
-    keys to press) too. The same dialog redrawn has the same signature; another question over the same options has
+    option is selected, the frame, a parenthesised timer and a spinner left out, and what the host prints under the
+    options (its keys to press) too. The same dialog redrawn has the same signature; another question over the same options has
     another. One short digest of that text; None when no options can be told (a dialog this does not recognize: it is
     judged the same as the one before, never a new one for every redraw)."""
     lines = [x for x in (_plain(x) for x in redact(screen).splitlines()) if x][-DIALOG_LINES:]

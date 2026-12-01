@@ -84,7 +84,9 @@ def finished(tx: Tx, name: str) -> bool:
 
 def notice_line(item: inbox.Item) -> str:
     note = f" — {' '.join(str(item.note).split())[:200]}" if item.note else ""
-    return f"{NOTICE} {item.type} {item.subject}: {item.ask}{note}"
+    # a dialog is answered for the instance the one told of saw: the command that names it goes with the notice
+    cmd = f" — {item.cmd}" if item.type == "session-needs-decision" and item.cmd else ""
+    return f"{NOTICE} {item.type} {item.subject}: {item.ask}{note}{cmd}"
 
 
 def notice_text(items: list[inbox.Item], tail: str = " — handle these; you may end your turn when nothing waits on you.") -> str:
@@ -545,11 +547,17 @@ def note_host_session(store: Store, s: dict, pane: str, status: str) -> str | No
     """A session whose record has no host session id (a start-up dialog handled by hand, a Codex that herdr and its hook
     gave none, design 2026-12-01, B7) is asked for it once, when its agent is first at rest and at no dialog: what herdr
     reports, else what the host's status command shows (typed into the input, no model is called). The next opening of
-    the session then goes on with this conversation. Once per record, said by a session.id event; never for a session
-    the user talks to (its input is theirs). The id noted, or None."""
-    if s.get("host_session_id") or s.get("terminal") or s["name"] in TALKS_WITH_USER or status not in ("idle", "done") \
+    the session then goes on with this conversation. Once per record, said by a session.id event. A session the user
+    talks to has its input to themselves: nothing is typed into it, only what herdr itself reports is asked, at each
+    look until it is known. The id noted, or None."""
+    if s.get("host_session_id") or s.get("terminal") or status not in ("idle", "done") \
             or s.get("host") not in launch.STATUS or s.get("needs_decision"):
         return None
+    if s["name"] in TALKS_WITH_USER:
+        found = herdr.session_id(pane)
+        if found:
+            settle(store, lambda tx: tx.update(s["id"], {"host_session_id": found}))
+        return found
     with store.read() as tx:
         if any((e.get("summary") or "").startswith(s["id"]) for e in tx.events("session.id", s["name"])):
             return None
@@ -695,7 +703,10 @@ def _wake(store: Store, name: str, open_it: bool) -> str:
         if not typed:
             return (f"{name}: did not take up notices typed {TYPE_TRIES} times; not typed again (its hooks hand them "
                     f"over; look at its pane)")
-        why = type_items(store, s, pane, typed)
+        if not s.get("last_prompt_at") and not s.get("terminal"):  # nothing was ever typed to it (it was opened at a dialog
+            why = type_items(store, s, pane, typed[:FIRST_ITEMS], first_prompt(store, name, typed))  # that is answered
+        else:  # now): what this wake brings comes with who it is and its pack, once (design 12-01, B4)
+            why = type_items(store, s, pane, typed)
         if why is None:
             return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in typed[:SHOWN])
         return f"{name}: {why}" if delivered(why) else f"could not notify {name}: {why}; it sees the items in rl inbox"
@@ -799,6 +810,14 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
         with store.write() as tx:
             tx.update(sid, {"status": "ended", "ended_at": now_utc()})
             tx.event("session.failed", name, exc.message[:300])
+        if exc.details.get("herdr_code") == "agent_name_taken":  # not a thing to run again: say what holds the name
+            try:
+                alive = herdr.agent(launch.herdr_name(store, name)) or {}
+            except RLError:
+                alive = {}
+            return (f"could not open {name}: an agent with its herdr name is alive" +
+                    (f" in {alive['pane_id']}" if alive.get("pane_id") else "") + ", in a tab rl did not make for it, so "
+                    f"rl closes nothing there; close that pane in herdr (or let it finish), then rl session open {name}")
         return f"could not open {name}: {exc.message[:300]}; remedy: rl session open {name}"
     # a new fresh budget for what is written now: the agent's start (up to 90 s) is not part of the time the writes after it
     # may wait for the store (design 2026-12-01, B6)

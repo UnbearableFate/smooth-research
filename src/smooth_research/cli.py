@@ -811,6 +811,10 @@ def cmd_agent(args):
     if pane is None:
         raise RLError("NOT_FOUND", f"no open session {args.name} with its agent in herdr")
     if args.action == "dialog":
+        # the dialog on the screen is the one named below it: one that the observer has not been round to since it appeared
+        # (or that replaced another) is noted here the way the observer notes it, so that what is shown and the instance an
+        # answer carries are the same dialog (review point 2, second round)
+        _, s = sessions._status(store, s, pane, herdr.agent(pane) or {})
         instance = s.get("needs_decision_id")
         return {"summary": launch.excerpt(herdr.read(pane), 1500)
                 + (f"\n(dialog {instance}: rl agent answer {args.name} \"<option>\" --dialog {instance} --reason ..)"

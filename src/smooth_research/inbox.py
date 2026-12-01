@@ -65,7 +65,8 @@ class Item:
         """Whether a session's told record (item key -> when) says it was told of this item: of its key; or, for an
         envelope line, of the key an older build gave the same line (without the instance of the crossing), when that
         notice was told after the crossing began: it covered it, and an upgrade does not tell it again. A crossing that
-        began after that notice is news (design 2026-12-01, C1)."""
+        began after that notice, or in the same second (the records say no more than seconds), is news: a notice told
+        twice is the smaller loss (design 2026-12-01, C1; review point 2, second round)."""
         if self.key() in told:
             return True
         rev = str(self.extra.get("rev") or "")
@@ -73,7 +74,7 @@ class Item:
             return False
         stamp = told.get(f"{self.type}:{self.subject}:{self.to}@{rev.split(':')[0]}")
         try:
-            return bool(stamp) and parse_time(self.since) <= parse_time(stamp)
+            return bool(stamp) and parse_time(self.since) < parse_time(stamp)
         except (RLError, TypeError, ValueError):
             return False
 
@@ -1010,8 +1011,8 @@ class Rules:
         if not any(t["kind"] == "hypothesis" and t["state"] not in TASK_DONE for t in self.tasks) and not any(
                 h["disposition"] == "active" and h["evidence_status"] == "untested" for h in hypotheses):
             self.candidates(hypotheses)  # nothing is active nor under test now: who has to decide what would start (C3)
-        if not any(t["kind"] == "hypothesis" for t in self.tasks) and any(
-                h["disposition"] == "active" and h["evidence_status"] == "untested" for h in hypotheses):
+        untasked = [h for h in hypotheses if h["disposition"] == "active" and h["evidence_status"] == "untested"]
+        if untasked and not any(t["kind"] == "hypothesis" for t in self.tasks):
             self.add(type="tree-recorded", to="coordinator", subject=(req or {}).get("recorded") or "tree",
                      since=(req or {}).get("recorded_at") or now_utc(), frm=TREE_BUILDER if req else "cli",
                      ask="the tree is recorded (rl tree): make and release a hypothesis task, usually one",
@@ -1019,6 +1020,16 @@ class Rules:
                          "its tier's ceiling unless --envelope is given); rl task release T-x",
                      note="close the tree builder once the user is done with it: rl session close tree-builder"
                      if req else None)
+        elif untasked and not any(t["kind"] == "hypothesis" and t["state"] not in TASK_DONE for t in self.tasks):
+            # tasks there were, and none is open (a cancelled one; a candidate kept after its doubt, C3): a hypothesis that
+            # is active and untested with nothing testing it is the coordinator's, or the research waits for nobody
+            for h in untasked:
+                self.add(type="tree-recorded", to="coordinator", subject=h["id"], frm="cli",
+                         ask=f"{h['id']} ({h.get('title')}) is active and untested and no hypothesis task is open: make "
+                             "and release a hypothesis task for it",
+                         since=self.since([h["id"]], h.get("updated_at") or h.get("created_at")),
+                         cmd=f"rl task create --kind hypothesis --targets {h['id']} --priority 1 --reason .. ; "
+                             "rl task release T-x")
 
     def candidates(self, hypotheses: list[dict]) -> None:
         """A tree is recorded, no hypothesis task is open (one that ended, accepted or cancelled, is history) and no

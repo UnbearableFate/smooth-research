@@ -75,8 +75,9 @@ default). rl adds no sandbox or permission-bypass flags of its own.
 
 rl answers the folder trust question for the folder it opened a session in. Any other dialog (an approval, a
 question in the pane) is recorded as needing a decision: the coordinator answers another session's with
-`{{rl}} agent dialog <name>` and `{{rl}} agent answer <name> "<option>" --reason ..`; the coordinator's own is the
-user's, listed in `{{rl}} status`.
+`{{rl}} agent dialog <name>` (it shows the dialog and the command that answers it) and `{{rl}} agent answer <name>
+"<option>" --dialog <the instance it names> --reason ..`: it presses nothing when the session has gone on to another
+dialog than the one you were told of. The coordinator's own is the user's, listed in `{{rl}} status`.
 
 ## The observer (optional)
 

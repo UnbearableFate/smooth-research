@@ -89,7 +89,9 @@ Steps of a project:
      found, what next>" [--highlights '[{"decision":"D-x","why":".."}]']`; its report then waits on the user as
      RQ-x: record what they say, `rl request answer RQ-x --by user --text ..`.
    - A blocker on a task you made: `rl task answer T-x --text ..` or `rl task cancel T-x --reason ..`.
-   - `session-needs-decision`: `rl agent dialog NAME`, then `rl agent answer NAME "<option>" --reason ..`.
+   - `session-needs-decision`: `rl agent dialog NAME` shows the dialog and the command that answers it, then
+     `rl agent answer NAME "<option>" --dialog <the instance it names> --reason ..`: it presses nothing if the session
+     has gone on to another dialog than the one you were told of.
    - Take a task back: `rl task claim T-x` (its holder is told); stop one: `rl task cancel T-x --reason ..`.
 5. A question to any session: `rl question --to NAME --on RECORD --text ..`; `rl question --close MSG-x` after
    reading the answer.

@@ -89,6 +89,23 @@ def scientist_of(task: dict) -> str:
     return task.get("scientist_session") or session_name("scientist", task["id"])
 
 
+def _held_by(tx, held: dict[str, list[dict]] | None, name: str) -> list[dict]:
+    """The tasks a session holds: from the table the caller has, else (in a read transaction) from one built once for
+    every session asked about in it, else asked for."""
+    if held is not None:
+        return held.get(name, [])
+    if tx.writable:
+        return tx.all("Task", holder=name)
+
+    def table() -> dict[str, list[dict]]:
+        out: dict[str, list[dict]] = {}
+        for t in tx.all("Task"):
+            if t.get("holder"):
+                out.setdefault(t["holder"], []).append(t)
+        return out
+    return tx.memo("tasks-by-holder", table).get(name, [])
+
+
 def task_of(tx, who: Actor | str | None, held: dict[str, list[dict]] | None = None) -> dict | None:
     """The task a session is on. For researcher-T-x: T-x while it is unfinished and nobody else took it, else the
     newest unfinished task it holds (a follow-up it recorded under the hypothesis), else T-x (T-x of scientist-T-x
@@ -97,7 +114,8 @@ def task_of(tx, who: Actor | str | None, held: dict[str, list[dict]] | None = No
     there is no other (a retest queued meanwhile takes the session neither from its current task nor from the one
     that just ended: design 11, items 15 and 16). None for the coordinator, a reviewer or an advisor, and for a name
     that leads to no task. held (session name -> the tasks it holds): when the caller has every task in hand, the
-    researcher's other tasks come from it, not from a scan of the label per call (design 2026-12-01, A5)."""
+    researcher's other tasks come from it, not from a scan of the label per call (design 2026-12-01, A5); a read
+    transaction builds that table once for all the sessions it asks about."""
     actor = parse(who) if isinstance(who, str) else who
     if actor is None or not actor.subject or actor.role not in ("scientist", "researcher"):
         return None
@@ -106,8 +124,7 @@ def task_of(tx, who: Actor | str | None, held: dict[str, list[dict]] | None = No
             own = tx.get(actor.subject, "Task")
             if actor.role == "researcher" and (own is None or own["state"] in TASK_DONE
                                                or own.get("holder") not in (None, actor.name)):
-                more = [t for t in (held.get(actor.name, []) if held is not None
-                                    else tx.all("Task", holder=actor.name)) if t["state"] not in TASK_DONE]
+                more = [t for t in _held_by(tx, held, actor.name) if t["state"] not in TASK_DONE]
                 if more:
                     return max(more, key=lambda t: t["id"])
             return own
