@@ -65,21 +65,24 @@ def engine_check() -> None:
     """The native library this process loaded is exactly the locked LatticeDB. The package on disk may differ from
     what the process holds (an environment updated after it loaded 0.15 still reports 0.18 in its metadata), and
     LATTICE_LIB_PATH makes it load another library, so the loaded library itself is asked. Called before the records
-    are first opened for writing; once per process."""
+    are first opened, to read or to write; once per process. A library that does not load, or is another version, is
+    said as that, with how to mend it, and not as an unexpected error of the first open."""
     global _engine_ok
     if _engine_ok:
         return
     from . import launch
     fix = f"run `{launch.own_rl()} setup` to rebuild the environments" if launch.own_rl() else \
         "run the plugin's `bin/rl setup` to rebuild the environments"
+    lib = os.environ.get("LATTICE_LIB_PATH")
     try:
         import latticedb
         found = latticedb.version()
     except Exception as exc:  # the native library did not load at all
-        raise RLError("ENGINE", f"the LatticeDB native library did not load ({type(exc).__name__}: {exc}); nothing "
-                                f"was written. This build needs LatticeDB {ENGINE_VERSION}: {fix}") from exc
+        raise RLError("ENGINE", f"the LatticeDB native library did not load ({type(exc).__name__}: {exc})"
+                                + (f"; LATTICE_LIB_PATH={lib} chooses the library: check that path, or unset it"
+                                   if lib else "") + f"; nothing was written. This build needs LatticeDB "
+                                                     f"{ENGINE_VERSION}: {fix}") from exc
     if found != ENGINE_VERSION:
-        lib = os.environ.get("LATTICE_LIB_PATH")
         raise RLError("ENGINE", f"this process loaded LatticeDB {found}, and records in format {RECORDS_FORMAT} need "
                                 f"exactly {ENGINE_VERSION}" + (f" (LATTICE_LIB_PATH={lib} chooses the library)"
                                                               if lib else "") + f"; nothing was written: {fix}")
@@ -153,10 +156,9 @@ def pin_info(project) -> dict:
     return info
 
 
-def make_backup(project, version: int, extra: dict | None = None) -> Path:
-    """A new directory research/state/backups/schema-<n>-<time>-<pid>[-k], made exclusively, holding the whole set
-    of database files (the main file and its write-ahead log), the project's pyproject.toml and uv.lock, and the
-    manifest, which is written last: a directory without it is not a backup. extra goes into the manifest."""
+def reserve_backup(project, version: int) -> Path:
+    """A new directory research/state/backups/schema-<n>-<time>-<pid>[-k], made exclusively: the place a backup goes to,
+    named before anything is copied, so that the switch record can say which one is its own."""
     root = project.state_dir / BACKUPS
     root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -167,9 +169,19 @@ def make_backup(project, version: int, extra: dict | None = None) -> Path:
             backup.mkdir()
         except FileExistsError:
             continue
-        break
-    else:
-        raise RLError("CONFLICT", f"no free backup directory name under {root}")
+        return backup
+    raise RLError("CONFLICT", f"no free backup directory name under {root}")
+
+
+def make_backup(project, version: int, extra: dict | None = None, into: Path | None = None) -> Path:
+    """The backup: the whole set of database files (the main file and its write-ahead log), the project's pyproject.toml
+    and uv.lock, and the manifest, which is written last: a directory without it is not a backup. into: the
+    directory reserved for it (reserve_backup; left from an attempt that stopped, it is made empty first), else a new
+    one. extra goes into the manifest."""
+    backup = into if into is not None else reserve_backup(project, version)
+    for leftover in backup.iterdir() if backup.exists() else ():
+        shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
+    backup.mkdir(exist_ok=True)
     db = project.db_path
     files = {}
     for path in sorted(db.parent.glob(db.name + "*")):
@@ -190,27 +202,38 @@ def make_backup(project, version: int, extra: dict | None = None) -> Path:
     return backup
 
 
-def backup_complete(project, rel: str | None) -> bool:
-    """The backup directory is whole: its manifest is there and every file it lists has its size."""
+def backup_manifest(project, rel: str | None) -> dict | None:
+    """The manifest of a backup directory that is whole (its manifest is there and every file it lists has its size),
+    else None."""
     if not rel:
-        return False
+        return None
     backup = project.abs(rel)
     try:
         manifest = json.loads((backup / MANIFEST).read_text(encoding="utf-8"))
-        return bool(manifest.get("files")) and all(
+        whole = bool(manifest.get("files")) and all(
             (backup / name).is_file() and (backup / name).stat().st_size == meta["size"]
             for name, meta in manifest["files"].items())
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False
+        return None
+    return manifest if whole else None
+
+
+def backup_complete(project, rel: str | None) -> bool:
+    return backup_manifest(project, rel) is not None
 
 
 # -- the steps ------------------------------------------------------------------------------------------------------
 
 
-def begin(store, version: int) -> dict:
-    """Steps 1 to 3 of a switch, under the exclusive lock: the engine, the backup with the record (or the record of
-    the interrupted switch), the pin. Returns the record. Nothing is written when the engine is not the right one or
-    when the process is not run by a plugin's bin/rl."""
+def begin(store, version: int, data_version: int | None = None) -> dict:
+    """Steps 1 to 3 of a switch, under the exclusive lock: the engine, the switch record and the backup it names (or the
+    record of the interrupted switch), the pin. Returns the record. Nothing is written when the engine is not the right
+    one or when the process is not run by a plugin's bin/rl.
+
+    The record is written first, naming the directory the backup goes to, so a switch that stopped has one backup and
+    one original pin to go on from. A backup the records have moved on from (data_version: an older plugin, or a process
+    that was already running, wrote after it was made; the records are as they are now, and that is what a return goes
+    back to) is made again, in a new directory the record then names; the earlier one is listed with it."""
     from . import launch, upgrade
     project = store.project
     rl = launch.own_rl()
@@ -226,15 +249,24 @@ def begin(store, version: int) -> dict:
     engine_check()
     record = read_record(project)
     build = upgrade.build()
-    if record is None or not backup_complete(project, record.get("backup")):
+    if record is None:
         info = pin_info(project)
-        if record is not None:  # its backup is not whole: a new one, with the pin the first attempt noted
-            info = {k: record.get(k, info[k]) for k in info}
-        backup = make_backup(project, version, {**info, "target": rl, "target_build": build})
-        record = {"started": now_utc(), "from_schema": version, "backup": project.rel(backup), **info,
+        reserved = reserve_backup(project, version)
+        record = {"started": now_utc(), "from_schema": version, "backup": project.rel(reserved), **info,
                   "target": rl, "target_build": build}
+        write_record(project, record)
     else:
         record = {**record, "target": rl, "target_build": build, "resumed": int(record.get("resumed") or 0) + 1}
+    manifest = backup_manifest(project, record.get("backup"))
+    if manifest is None or (data_version is not None and manifest.get("data_version") != data_version):
+        earlier = record.get("earlier_backups") or []
+        if manifest is not None:  # whole, but of records that have moved on: kept, and said
+            earlier = [*earlier, record["backup"]]
+            record = {**record, "backup": project.rel(reserve_backup(project, version)), "earlier_backups": earlier}
+        write_record(project, record)
+        make_backup(project, version, {**{k: record.get(k) for k in ("pin", "pin_build", "pin_source")},
+                                       "target": rl, "target_build": build, "data_version": data_version},
+                    into=project.abs(record["backup"]))
     write_record(project, record)
     launch.write_pin(project, rl)
     return record
@@ -264,7 +296,9 @@ def describe(project, record: dict, last_build: str | None) -> str:
     """What the project.upgrade event says of the switch, from its record: where the copy is, the pin it replaced
     and the target."""
     pin = record.get("pin")
-    text = (f"copy of the old database: {record.get('backup')}; the pin before: "
+    text = (f"copy of the old database: {record.get('backup')}"
+            + (f" (an earlier copy, of records written to since: {', '.join(record['earlier_backups'])})"
+               if record.get("earlier_backups") else "") + "; the pin before: "
             + (f"{pin} (build {record.get('pin_build') or 'not found'})" if pin else "none")
             + f"; now: {record.get('target')} (build {record.get('target_build')})")
     if record.get("pin_build") and last_build and record["pin_build"] != last_build:

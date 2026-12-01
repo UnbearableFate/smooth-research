@@ -227,11 +227,17 @@ def notes(project, done: dict) -> list[str]:
     return out
 
 
-def _stored_version(store: "Store") -> int | None:
+def _stored(store: "Store") -> tuple[int | None, int | None]:
+    """(the schema version, the data version) the records hold."""
     from .store import Tx
     with store._open(write=False) as db, db.read() as txn:
-        version = Tx(txn, False, "upgrade").meta().get("schema_version")
-    return version if isinstance(version, int) else None
+        meta = Tx(txn, False, "upgrade").meta()
+    version, data = meta.get("schema_version"), meta.get("data_version")
+    return (version if isinstance(version, int) else None), (data if isinstance(data, int) else None)
+
+
+def _stored_version(store: "Store") -> int | None:
+    return _stored(store)[0]
 
 
 def migrate(store: "Store", timeout: float | None = None) -> dict | None:
@@ -245,14 +251,16 @@ def migrate(store: "Store", timeout: float | None = None) -> dict | None:
     from .store import Tx
     project = store.project
     with store._lock(exclusive=True, timeout=timeout):
-        version = _stored_version(store)
+        version, data_version = _stored(store)
         if version is None or version >= SCHEMA_VERSION:
             if version == SCHEMA_VERSION and switch.unfinished(project):
                 switch.finish(project)
             return None
-        record = switch.begin(store, version) if switch.needs_switch(project) else None
-        backup = project.abs(record["backup"]) if record else switch.make_backup(project, version)
+        record = switch.begin(store, version, data_version) if switch.needs_switch(project) else None
+        backup = project.abs(record["backup"]) if record else switch.make_backup(
+            project, version, {"data_version": data_version})
         changes = []
+        committed = False
         try:
             with store._open(write=True) as db, db.write() as txn:
                 tx = Tx(txn, True, "upgrade")
@@ -267,18 +275,26 @@ def migrate(store: "Store", timeout: float | None = None) -> dict | None:
                 tx.event("project.upgrade", None, f"schema {version} -> {SCHEMA_VERSION} by build {build()}; {where}; "
                                                   + "; ".join(c.strip() for c in changes))
                 txn.commit()
+                committed = True
         except BaseException as exc:
-            if record is None:
+            # Only a migration that is known not to have committed is taken back (the pin, the record): an interrupt
+            # or an error after (or around) the commit leaves the record, as a kill would, and the next command
+            # finishes the switch; a pin put back under records that are format 9 would shut the project out.
+            if record is None or committed or not isinstance(exc, Exception):
+                raise
+            try:
+                now = _stored_version(store)
+            except Exception:  # noqa: BLE001 -- cannot tell: as after a kill, the record stays
+                now = None
+            if now is None or now >= SCHEMA_VERSION:
                 raise
             switch.abort(project, record)  # before the commit: the records are as they were, so is the pin
             saved = f" (the copy of the old records: {record['backup']})"
             if isinstance(exc, RLError):
                 raise RLError(exc.code, f"{exc.message}; the records were not switched to format {SCHEMA_VERSION} and "
                                         f"stay as they were{saved}", **exc.details) from exc
-            if isinstance(exc, Exception):
-                raise RLError("SWITCH_FAILED", f"switching the records to format {SCHEMA_VERSION} failed "
-                                               f"({type(exc).__name__}: {exc}); they stay as they were{saved}") from exc
-            raise
+            raise RLError("SWITCH_FAILED", f"switching the records to format {SCHEMA_VERSION} failed "
+                                           f"({type(exc).__name__}: {exc}); they stay as they were{saved}") from exc
         if record is not None:
             switch.finish(project)
     if version < 6:  # a watcher of the old rules still running would go on scheduling (2026-11-27, 3.4)

@@ -100,7 +100,12 @@ def start_project(project: Project, plan: str | None = None, title: str | None =
         except UnicodeDecodeError as exc:
             raise RLError("INVALID", f"the plan {plan} is not UTF-8 text: {exc}") from exc
     if created:
-        Store.create(project, title)
+        try:
+            Store.create(project, title)
+        except RLError as exc:
+            if exc.code != "CONFLICT":
+                raise
+            created = False  # another start made the records first: this one goes on with them (the plan check below)
     env_line, _ = environment(project)
     store = Store(project, "coordinator")
     if plan:

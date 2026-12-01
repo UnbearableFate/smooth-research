@@ -28,14 +28,6 @@
 # A project runs on one rl: the one it chose in research/state/rl (rl start, rl upgrade --use-this, else the first
 # command that writes records). Every bin/rl and the link forward to it before doing anything (below).
 set -eu
-# a hook never ends in exit 2, which a host reads as "block": this script runs again as a child, and a 2 becomes {}
-if [ "${1-}" = hook ] && [ -z "${SMOOTH_RESEARCH_HOOK_GUARD-}" ]; then
-  guarded=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/rl
-  SMOOTH_RESEARCH_HOOK_GUARD=1 "$guarded" "$@" && exit 0 || code=$?
-  [ "$code" -eq 2 ] && { echo '{}'; exit 0; }
-  exit "$code"
-fi
-unset SMOOTH_RESEARCH_HOOK_GUARD
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)  # resolved: a pin and the commands printed for agents name the build itself
 root=$(dirname -- "$here")
 package=$root
@@ -73,10 +65,10 @@ wheels/
 
 say() { printf 'smooth-research: %s\n' "$*" >&2; }
 
-need_uv() {
+need_uv() {  # 1, saying so, when there is no uv
   command -v uv >/dev/null 2>&1 && return 0
   say "needs uv to build its Python environments: https://docs.astral.sh/uv/getting-started/installation/"
-  exit 2
+  return 1
 }
 
 # >>> finding the project and its rl (copied as it is into the rl that rl setup --link writes)
@@ -102,14 +94,16 @@ flag() {  # option $1 is among the remaining arguments
   return 1
 }
 
-find_project() {  # the research project of this command: --project (rl init: --dir, the directory it makes the
-  # project of, resolved before anything is forwarded), $SMOOTH_RESEARCH_PROJECT, else the nearest
+find_project() {  # the research project of this command: for rl init the directory it makes the project of (--dir,
+  # else the working directory: a --project or $SMOOTH_RESEARCH_PROJECT that names another is not it; resolved before
+  # anything is forwarded); else --project, $SMOOTH_RESEARCH_PROJECT, else the nearest
   # directory with smooth-research.yaml above the working directory, looked up in the main checkout when the
   # working directory is in a linked git worktree (a researcher's)
-  if p=$(option --project "$@"); then (CDPATH= cd -- "$p" 2>/dev/null && pwd -P); return; fi
-  if [ "$(subcommand "$@" || true)" = init ] && p=$(option --dir "$@"); then
+  if [ "$(subcommand "$@" || true)" = init ]; then
+    p=$(option --dir "$@") || p=.
     (CDPATH= cd -- "$p" 2>/dev/null && pwd -P); return
   fi
+  if p=$(option --project "$@"); then (CDPATH= cd -- "$p" 2>/dev/null && pwd -P); return; fi
   if [ -n "${SMOOTH_RESEARCH_PROJECT-}" ]; then (CDPATH= cd -- "$SMOOTH_RESEARCH_PROJECT" 2>/dev/null && pwd -P); return; fi
   d=$(pwd -P)
   g=$d
@@ -137,6 +131,20 @@ subcommand() {  # the command word among the arguments (global options may come 
   return 1
 }
 
+after_command() {  # the argument right after the command word (rl hook session-start, rl usage statusline)
+  seen=0
+  while [ "$#" -gt 0 ]; do
+    if [ "$seen" = 1 ]; then printf '%s\n' "$1"; return 0; fi
+    case $1 in
+      --project|--as) shift ;;
+      -*) ;;
+      *) seen=1 ;;
+    esac
+    [ "$#" -gt 0 ] && shift
+  done
+  return 1
+}
+
 forwardable() {  # every command goes to the rl the project chose, except the ones that choose it or make it: rl
   # start and rl init of a project that has no records yet make them, setup and rl upgrade --use-this run on the rl
   # called (it also upgrades the records); in a started project start and init go to its rl like the rest
@@ -153,6 +161,7 @@ pinned_rl() {  # the bin/rl the project of this command chose (research/state/rl
   # the one above that, as in a source checkout's plugin/), and one that writes the storage format the records are in
   # (research/state/rl-format, none: 1; the pin's records_format= line, none: 1): an older one cannot open them
   pp=$(find_project "$@") || return 1
+  [ ! -e "$pp/research/state/switch.json" ] || return 1  # a switch of the records is under way: no rl but the one that goes on with it
   pin=$(sed -n 1p "$pp/research/state/rl" 2>/dev/null) || return 1
   [ -n "$pin" ] && [ -f "$pin" ] && [ -x "$pin" ] || return 1
   pr=$(dirname -- "$(dirname -- "$pin")")
@@ -165,6 +174,14 @@ pinned_rl() {  # the bin/rl the project of this command chose (research/state/rl
   printf '%s\n' "$pin"
 }
 # <<< finding the project and its rl
+
+# a hook never ends in exit 2, which a host reads as "block": this script runs again as a child, and a 2 becomes {}
+if [ "$(subcommand "$@" || true)" = hook ] && [ -z "${SMOOTH_RESEARCH_HOOK_GUARD-}" ]; then
+  SMOOTH_RESEARCH_HOOK_GUARD=1 "$here/rl" "$@" && exit 0 || code=$?
+  [ "$code" -eq 2 ] && { echo '{}'; exit 0; }
+  exit "$code"
+fi
+unset SMOOTH_RESEARCH_HOOK_GUARD
 
 at_least() {  # version $1 >= version $2 (major.minor)
   awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, ".")
@@ -275,24 +292,24 @@ plugin_ready() {
   fi
 }
 
-build_plugin() {
+build_plugin() {  # 1 when any step failed: the environment is marked ready only when every one went through
   rm -f "$env_dir/.ready"
   if [ "$build" = dev ]; then
     say "building the dependency environment of this source checkout's lock file (its code runs from its src/)"
-    UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --project "$package" --frozen --no-dev --no-install-project --quiet
-    "$env_dir/bin/python" -I -c 'import latticedb, yaml'
-    cp "$package/uv.lock" "$env_dir/uv.lock"
+    UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --project "$package" --frozen --no-dev --no-install-project --quiet || return 1
+    "$env_dir/bin/python" -I -c 'import latticedb, yaml' || return 1
+    cp "$package/uv.lock" "$env_dir/uv.lock" || return 1
   else
     say "building the CLI environment of plugin build $build (once per plugin version)"
     # --reinstall-package: uv keys a built local package on pyproject.toml alone, so a changed source would reuse the old wheel
-    UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --project "$package" --frozen --no-dev --no-editable --reinstall-package smooth-research --quiet
-    "$env_dir/bin/rl" --help >/dev/null
+    UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --project "$package" --frozen --no-dev --no-editable --reinstall-package smooth-research --quiet || return 1
+    "$env_dir/bin/rl" --help >/dev/null || return 1
   fi
   : > "$env_dir/.ready"
 }
 
-plugin_env() {  # $1 force|auto
-  need_uv
+plugin_env() {  # $1 force|auto; 1 when the environment could not be made
+  need_uv || exit 2  # nothing else can run an rl, here
   mkdir -p "$home"
   locked "$env_dir.building" plugin_ready build_plugin "$1"
 }
@@ -317,9 +334,10 @@ records_in_this_format() {  # the records are in the storage format this build w
 }
 
 env_allowed() {  # rule 1: the project's environment is made, used and updated only for a project with no records
-  # yet (rl init, rl start) and, once its records are in this build's storage format, for the build it chose
+  # yet (rl init, rl start) and, once its records are in this build's storage format (and no switch record is left:
+  # the plugin's environment finishes that first), for the build it chose
   [ -f "$target/research/state/research.lattice" ] || return 0
-  [ "$pin_is_me" = 1 ] && records_in_this_format
+  [ ! -e "$target/research/state/switch.json" ] && [ "$pin_is_me" = 1 ] && records_in_this_format
 }
 
 project_env_allowed() { own_env && env_allowed; }
@@ -369,8 +387,8 @@ build_project() {  # 1 when it could not be made (and says why)
   fi
 }
 
-project_env() {  # $1 force|auto
-  need_uv
+project_env() {  # $1 force|auto; 1 when it could not be made ready (no uv, uv add failed): a command goes on the plugin's
+  need_uv || return 1
   mkdir -p "$home/locks"
   locked "$home/locks/project-$(printf '%s' "$target" | cksum | cut -d' ' -f1)" project_ready build_project "$1"
 }
@@ -437,8 +455,12 @@ LINK
 
 # -- commands ---------------------------------------------------------------------------------------------------
 
+# the command word, whatever global options come before it (rl --json init, rl --project X setup)
+cmd=$(subcommand "$@" || true)
+event=$(after_command "$@" || true)
+
 # rl setup lives here only (the Python CLI has no setup): its help is printed here and builds or writes nothing
-if [ "${1-}" = setup ]; then
+if [ "$cmd" = setup ]; then
   for arg in "$@"; do
     case $arg in
       -h|--help)
@@ -463,20 +485,20 @@ HELP
 fi
 
 # rl --read-only changes nothing: it neither makes nor updates an environment in the project (uv init, uv add)
-case ${1-} in
+case $cmd in
   init|setup)
     if flag --read-only "$@"; then
-      say "rl $1 makes environments and records; --read-only changes nothing, so it did not run"
+      say "rl $cmd makes environments and records; --read-only changes nothing, so it did not run"
       exit 2
     fi
     ;;
 esac
 
-case ${1-} in
+case $cmd in
   init)
     for arg in "$@"; do  # help builds nothing in the directory
       case $arg in
-        -h|--help) plugin_ready || plugin_env auto; run_plugin "$@" ;;
+        -h|--help) plugin_ready || plugin_env auto || exit 1; run_plugin "$@" ;;
       esac
     done
     python=$(option --python "$@") || python=$default_python
@@ -494,7 +516,7 @@ case ${1-} in
     if ! env_allowed; then
       # a started project whose records this plugin does not run yet: init only writes the configuration, and the
       # project's environment stays as it is (rule 1); the plugin's environment does that
-      plugin_ready || plugin_env auto
+      plugin_ready || plugin_env auto || exit 1
       run_plugin "$@"
     fi
     for_init=1
@@ -503,7 +525,7 @@ case ${1-} in
     ;;
   setup)
     if flag --link "$@"; then link_rl; exit 0; fi
-    plugin_env force
+    plugin_env force || exit 1
     target=$(find_project "$@") || target=
     if own_env; then
       if env_allowed; then
@@ -522,42 +544,50 @@ target=$(find_project "$@") || target=
 if project_env_allowed; then
   use_plugin=
   if ! project_ready; then
-    case ${1-} in
-      hook)  # never block or break the host session: update in the background, say so (at session start only)
+    case $cmd in
+      hook)  # never block or break the host session: update the project's environment in the background; the hook itself
+        # (it binds a session to its conversation, hands over what is new) runs on the plugin's environment when that is
+        # ready, which holds the same library, and says so otherwise
         ( project_env auto >/dev/null 2>&1 & ) >/dev/null 2>&1
-        if [ "${2-}" = session-start ]; then
-          printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Smooth Research plugin: the Python environment of this project (%s/.venv) is being updated for this plugin version in the background; the first %s command waits for it. Then read the session notes with %s status."}}\n' "$target" "$here/rl" "$here/rl"
+        if plugin_ready; then
+          use_plugin=1
         else
-          echo '{}'  # Stop, UserPromptSubmit: nothing to hand over until the records can be read
+          if [ "$event" = session-start ]; then
+            printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Smooth Research plugin: the Python environment of this project (%s/.venv) is being updated for this plugin version in the background; the first %s command waits for it. Then read the session notes with %s status."}}\n' "$target" "$here/rl" "$here/rl"
+          else
+            echo '{}'  # Stop, UserPromptSubmit: nothing to hand over until the records can be read
+          fi
+          exit 0
         fi
-        exit 0
         ;;
-      usage) [ "${2-}" = statusline ] && exit 0 ;;  # the status line never waits for a build
+      usage) [ "$event" = statusline ] && exit 0 ;;  # the status line never waits for a build
     esac
-    if flag --read-only "$@"; then
-      say "--read-only: $target/.venv is not updated for this plugin version (uv add); reading on the plugin's environment"
-      use_plugin=1
-    elif ! project_env auto; then
-      say "the project's environment could not be updated (above); this command runs on the plugin's environment"
-      use_plugin=1
+    if [ -z "$use_plugin" ]; then
+      if flag --read-only "$@"; then
+        say "--read-only: $target/.venv is not updated for this plugin version (uv add); reading on the plugin's environment"
+        use_plugin=1
+      elif ! project_env auto; then
+        say "the project's environment could not be updated (above); this command runs on the plugin's environment"
+        use_plugin=1
+      fi
     fi
   fi
   [ -n "$use_plugin" ] || run_project "$@"
 fi
 
 if ! plugin_ready; then
-  case ${1-} in
+  case $cmd in
     hook)  # never block or break the host session: build in the background, say so (at session start only)
       ( plugin_env auto >/dev/null 2>&1 & ) >/dev/null 2>&1
-      if [ "${2-}" = session-start ]; then
+      if [ "$event" = session-start ]; then
         printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Smooth Research plugin: the CLI environment of this plugin version is being built in the background; the first %s command waits for it (needs uv; %s setup rebuilds it). Then read the session notes with %s status."}}\n' "$here/rl" "$here/rl" "$here/rl"
       else
         echo '{}'  # Stop, UserPromptSubmit: nothing to hand over until the records can be read
       fi
       exit 0
       ;;
-    usage) [ "${2-}" = statusline ] && exit 0 ;;
+    usage) [ "$event" = statusline ] && exit 0 ;;
   esac
-  plugin_env auto
+  plugin_env auto || exit 1
 fi
 run_plugin "$@"

@@ -341,3 +341,116 @@ def test_a_plugin_reached_through_a_link_names_the_build_itself_not_the_link(lab
     link.symlink_to(Path(real).parent.parent)
     done, [ran] = lab.run(str(link / "bin" / "rl"), "status")
     assert ran["rl"] == str(Path(real).resolve()) and "link-to-the-build" not in ran["rl"]
+
+
+# -- review 1 ---------------------------------------------------------------------------------------------------------
+
+
+def old_launcher(lab, name: str, build: str) -> str:
+    """A plugin of 0.7.0's kind: its launcher declares no storage format (format 1)."""
+    rl = lab.plugin(name, build)
+    Path(rl).write_text(Path(rl).read_text().replace("records_format=2", "# no declaration: 0.7.0"))
+    return rl
+
+
+def test_a_switch_under_way_is_not_forwarded_to_the_old_pin_and_no_project_environment_is_touched(lab):
+    """Review 1, high 1 and medium 1: with a switch record in research/state, the command goes to no pin (the old rl
+    would write records after the backup was made), and runs on the plugin's environment, which finishes the switch;
+    also once the marker is written and the record is still there."""
+    this, old = lab.plugin("this", "aaaa-1"), old_launcher(lab, "old", "oooo-1")
+    log = lab.fake_uv()
+    lab.records()  # format 1: no marker
+    lab.pin(old)
+    lab.own_env(engine="0.15.0")
+    (lab.project / "research/state/switch.json").write_text("{}")
+    _, [ran] = lab.run(this, "status")
+    assert ran["rl"] == this and ran["arrived"] == "" and ran["env"] == "plugin"
+    assert lab.uv_calls() == []
+    lab.records(marker=2)  # the marker is written, the record is not deleted yet
+    lab.pin(this)
+    lab.own_env()
+    _, [ran] = lab.run(this, "status")
+    assert ran["env"] == "plugin" and lab.uv_calls() == []
+    (lab.project / "research/state/switch.json").unlink()  # finished: the project's environment serves again
+    _, [ran] = lab.run(this, "status")
+    assert ran["env"] == "project"
+
+
+def test_init_acts_on_the_directory_it_makes_whatever_project_option_or_variable_names_another(lab, tmp_path):
+    """Review 1, high 3: rl init is of --dir (else the working directory); --project and SMOOTH_RESEARCH_PROJECT are not
+    what it works on, so they are not what its pin and its environment are looked up by."""
+    a, b = lab.plugin("a", "aaaa-1"), lab.plugin("b", "bbbb-1")
+    lab.fake_uv()
+    other = tmp_path / "other"
+    lab.records(marker=2, project=other)
+    (other / "smooth-research.yaml").write_text("{}\n")
+    lab.own_env(project=other)
+    (other / "research/state/rl").write_text(b + "\n")  # the other project is switched and chose b
+    lab.pin(a)  # the project the command is called from chose a (an older rl)
+    for args, env in ((["init", "--project", str(lab.project), "--dir", str(other)], {}),
+                      (["init", "--dir", str(other)], {"SMOOTH_RESEARCH_PROJECT": str(lab.project)})):
+        done, lines = lab.run(b, *args, **env)
+        assert done.returncode == 0, done.stderr
+        assert lines[0]["rl"] == b and lines[0]["arrived"] == "" and lines[0]["env"] == "project"
+        assert lab.uv_calls() == []  # its environment was ready for this build: nothing was changed
+    # a global option before the command word is still the command init: it makes the environment of an empty directory
+    fresh = tmp_path / "fresh"
+    done, lines = lab.run(b, "--json", "init", "--dir", str(fresh))
+    assert done.returncode == 0, done.stderr
+    assert any(c[0] == "add" and str(fresh) in c for c in lab.uv_calls()) and lines[0]["env"] == "project"
+
+
+def test_global_options_before_the_command_word_are_no_obstacle_to_setup_and_hooks(lab):
+    this = lab.plugin("this", "aaaa-1")
+    lab.fake_uv()
+    done, _ = lab.run(this, "--project", str(lab.project), "setup")
+    assert done.returncode == 0 and "CLI ready" in done.stdout
+    done, lines = lab.run(this, "--project", str(lab.project), "hook", "stop", "--host", "claude", stdin="{}",
+                          FAKE_EXIT="2")
+    assert done.returncode == 0 and done.stdout.strip().splitlines()[-1] == "{}"  # a hook is never told to block
+
+
+def test_the_first_hook_after_a_switch_runs_on_the_plugin_environment_while_the_project_one_is_updated(lab):
+    """Review 1, high 4: the SessionStart hook of a session that was opened before the switch carries its conversation's
+    id, which only the hook can note; it must not be answered with 'the environment is being updated' and dropped."""
+    this = lab.plugin("this", "aaaa-1")
+    log = lab.fake_uv()
+    lab.records(marker=2)
+    lab.pin(this)
+    lab.own_env(stamped=False)  # the project's environment still has to be updated for this build
+    event = json.dumps({"cwd": str(lab.project), "session_id": "host-123"})
+    done, lines = lab.run(this, "hook", "session-start", "--host", "codex", stdin=event)
+    assert done.returncode == 0 and where(lines) == "plugin" and lines[0]["stdin"] == event  # the hook itself ran
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not any(c[0] == "add" for c in lab.uv_calls()):
+        time.sleep(0.05)
+    assert any(c[0] == "add" for c in lab.uv_calls())  # and the update goes on in the background
+    # with no plugin environment either, the host gets the notice and the exit 0 it always got
+    shutil.rmtree(lab.home / "env-aaaa-1")
+    shutil.rmtree(lab.project / ".venv")
+    lab.own_env(stamped=False)  # stale again (the update above has finished); this time the update fails
+    done, lines = lab.run(this, "hook", "session-start", "--host", "codex", stdin=event, FAKE_UV_FAIL="add")
+    assert done.returncode == 0 and lines == [] and "being updated" in done.stdout
+
+
+def test_a_build_that_fails_is_not_marked_ready_and_setup_says_so(lab):
+    """Review 1, medium 3: a failed uv sync left .ready; the next command then failed on a missing module."""
+    this = lab.plugin("this", "zzzz-1")
+    shutil.rmtree(lab.home / "env-zzzz-1")
+    lab.fake_uv()
+    done, _ = lab.run(this, "setup", FAKE_UV_FAIL="sync")
+    assert done.returncode == 1 and not (lab.home / "env-zzzz-1" / ".ready").exists()
+    assert "CLI ready" not in done.stdout
+    done, lines = lab.run(this, "status")  # uv works now: the next command builds it
+    assert done.returncode == 0 and where(lines) == "plugin" and (lab.home / "env-zzzz-1" / ".ready").exists()
+
+
+def test_without_uv_a_command_that_needs_the_project_environment_updated_runs_on_the_plugin_environment(lab, tmp_path):
+    this = lab.plugin("this", "aaaa-1")
+    lab.records(marker=2)
+    lab.pin(this)
+    lab.own_env(stamped=False)
+    bin_dir = tools_without_flock(tmp_path)  # no uv here (and no flock)
+    done, lines = lab.run(this, "status", PATH=str(bin_dir))
+    assert done.returncode == 0 and where(lines) == "plugin"
+    assert "needs uv" in done.stderr and "runs on the plugin's environment" in done.stderr

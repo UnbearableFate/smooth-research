@@ -138,7 +138,33 @@ def test_a_dist_directory_of_the_earlier_layout_becomes_a_build_of_its_own(tmp_p
     (repo / "src/smooth_research/store.py").write_text((repo / "src/smooth_research/store.py").read_text() + "\n")
     [new] = build_plugins.build(["claude"], out, repo)
     assert (out / "claude").is_symlink() and (out / "claude").resolve().name == f"claude-{new['build_id']}"
-    assert tree_digest(out / ".builds" / f"claude-{old['build_id']}") == before  # the old one was moved, not changed
+    assert tree_digest(out / ".builds" / f"claude-{old['build_id']}") == before  # the old one was kept, not changed
+
+
+def test_the_entry_of_the_earlier_layout_keeps_working_if_taking_it_over_stops_midway(tmp_path, monkeypatch):
+    """What a pin names (dist/<host>/plugins/smooth-research/bin/rl) is executable at every moment of the first
+    build with the new script: the earlier directory stays in place until a link takes its place in one step."""
+    repo, out = copy_sources(tmp_path), tmp_path / "dist"
+    [old] = build_plugins.build(["claude"], out, repo)
+    kept = out / ".builds" / f"claude-{old['build_id']}"
+    (out / "claude").unlink()
+    kept.rename(out / "claude")  # the earlier layout
+    (out / ".builds").rmdir()
+    entry = out / "claude/plugins/smooth-research/bin/rl"
+    (repo / "src/smooth_research/store.py").write_text((repo / "src/smooth_research/store.py").read_text() + "\n")
+
+    def stops(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(build_plugins, "_link", stops)  # after the copy under .builds, before the entry changes
+    with pytest.raises(OSError):
+        build_plugins.build(["claude"], out, repo)
+    assert entry.is_file() and not (out / "claude").is_symlink()  # the pin's path still runs
+    assert (out / ".builds" / f"claude-{old['build_id']}").is_dir()
+    monkeypatch.undo()
+    [new] = build_plugins.build(["claude"], out, repo)  # the next build finishes it
+    assert (out / "claude").is_symlink() and entry.is_file()
+    assert (out / "claude").resolve().name == f"claude-{new['build_id']}"
+    assert not [p for p in out.iterdir() if p.name.startswith(".claude")]  # no leftover of the swap
 
 
 def test_a_failed_build_leaves_the_current_link_alone(tmp_path):

@@ -782,14 +782,25 @@ def cmd_agent(args):
 # -- parser ---------------------------------------------------------------------------------------------------
 
 
+class _StrictParser(argparse.ArgumentParser):
+    """A parser whose options are written out in full (no allow_abbrev), at every level."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="rl", description="Smooth Research: hypotheses, experiments, tasks, runs, "
-                                                        "evidence, decisions, reviews and advice, as records.")
+    # allow_abbrev=False, here and in every subparser: bin/rl reads --project, --dir and the command word by their full
+    # spelling to decide which project's rl and environment a command goes to; an abbreviation only this parser accepted
+    # (--proj) would send the command to another project than the one it then works on
+    p = _StrictParser(prog="rl", description="Smooth Research: hypotheses, experiments, tasks, runs, evidence, "
+                                             "decisions, reviews and advice, as records.")
     p.add_argument("--project", help="project directory (default: the nearest smooth-research.yaml above cwd)")
     p.add_argument("--json", action="store_true", help="print the full JSON result")
     p.add_argument("--as", dest="as_", help="the session this command runs as (default: SMOOTH_RESEARCH_SESSION)")
     p.add_argument("--read-only", action="store_true", help="read without writing anything (no upgrade, no caches)")
-    sub = p.add_subparsers(dest="command", required=True, metavar="command")
+    sub = p.add_subparsers(dest="command", required=True, metavar="command", parser_class=_StrictParser)
 
     def add(name, fn, help_):
         sp = sub.add_parser(name, help=help_, description=help_)
@@ -797,7 +808,7 @@ def build_parser() -> argparse.ArgumentParser:
         return sp
 
     def subs(sp):
-        return sp.add_subparsers(dest="action", required=True)
+        return sp.add_subparsers(dest="action", required=True, parser_class=_StrictParser)
 
     sp = add("init", cmd_init, "make this directory a research project: its uv environment (bin/rl) and the default "
                                "configuration, to look over before rl start")
@@ -836,7 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("tree", cmd_tree, "the hypothesis tree, one line each; open: the tree builder, in its own tab; "
                                "prompt, check, record: its draft, which it goes through with the user and records "
                                "once they approve")
-    ss = sp.add_subparsers(dest="action", metavar="{open,prompt,check,record}")
+    ss = sp.add_subparsers(dest="action", metavar="{open,prompt,check,record}", parser_class=_StrictParser)
     s = ss.add_parser("open", help="open the tree builder (tree-builder) on a tree request: the documents to read "
                                    "and the user's words; it is told, and opened in its own tab when not open")
     s.add_argument("--from", dest="from_", nargs="+", action="extend", metavar="DOC",
@@ -1282,24 +1293,28 @@ def _main(args) -> int:
         return 3 if exc.code in CONFLICT_CODES else 1
     warnings = list(getattr(args, "config_warnings", None) or [])
     store = getattr(args, "store", None)
+    pin_warning = []
     if store is not None and not store.read_only and _writes(args):
         try:  # the first command that writes records chooses this rl when the project has no usable choice
             launch.ensure_pin(store)
         except Exception as exc:  # the command's own writes are committed: it succeeded; this is said, not hidden
-            warnings.append(f"the project's rl (research/state/rl) was not chosen: {getattr(exc, 'message', None) or exc}"
-                            "; the next command that writes tries again")
+            pin_warning = [f"the project's rl (research/state/rl) was not chosen: {getattr(exc, 'message', None) or exc}"
+                           "; the next command that writes tries again"]
+            warnings += pin_warning
     if store is not None and isinstance(result, dict) and (result.get("wake") or result.get("close")):
         result["notified"] = handoff(store, args, result)
     upgraded = getattr(store, "upgraded", None) if store is not None and args.command != "hook" else None
     if upgraded and isinstance(result, dict):
         result = {**result, "upgraded": upgraded}  # --json says what the open did, the text says it below
+    if pin_warning and isinstance(result, dict) and args.command != "hook":
+        result = {**result, "warnings": [*(result.get("warnings") or []), *pin_warning]}  # also to --json
     if args.command == "hook" or args.json:
         print(json.dumps(result, ensure_ascii=False, default=str, indent=None if args.command == "hook" else 1))
     else:
         print(result.get("summary", ""))
         for f in result.get("flags") or []:
             print(f"flag: [{f['code']}] {f['text']}")
-        for w in [*(result.get("warnings") or []), *warnings]:
+        for w in dict.fromkeys([*(result.get("warnings") or []), *warnings]):
             print(f"warning: {w}")
         for line in [*(result.get("notified") or []), *(upgrade.notes(store.project, upgraded) if upgraded else [])]:
             print(f"notice: {line}")

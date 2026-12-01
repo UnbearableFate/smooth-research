@@ -222,12 +222,14 @@ def test_a_switch_killed_at_any_step_goes_on_from_the_same_backup_and_original_p
     launch.write_pin(find_project(str(root)), old)
     killed = run_cli(root, "status", rl=first, die=die)
     assert killed.returncode == -signal.SIGKILL, (killed.returncode, killed.stderr)
-    if die in ("after-record", "after-pin", "before-commit"):  # the record is there, the records still format 8
+    named_before = None
+    if die in ("after-record", "after-backup", "after-pin", "before-commit"):  # the record is there, the records still 8
         assert (state / "switch.json").exists() and not (state / "rl-format").exists()
-        if die != "after-record":
+        named_before = json.loads((state / "switch.json").read_text())["backup"]  # the record names its own backup
+        if die in ("after-pin", "before-commit"):
             assert (state / "rl").read_text().strip() == first  # the pin already names the new build
-        before_commit = old_engine and read_with(old_engine, state, write=False)
-        assert before_commit.get("schema") == 8 or "error" in before_commit
+        if die == "after-record":
+            assert (root / named_before).is_dir() and not (root / named_before / "backup.json").exists()  # reserved
     if die == "before-marker":  # committed: the records are 9, the record waits for its last step
         assert (state / "switch.json").exists() and not (state / "rl-format").exists()
     # the next command, run by another build, completes it
@@ -241,8 +243,9 @@ def test_a_switch_killed_at_any_step_goes_on_from_the_same_backup_and_original_p
     named = event["summary"].split("copy of the old database: ")[1].split(";")[0]
     assert (root / named).is_dir() and files_of(root / named) == original  # a whole backup of what 0.15 wrote
     assert f"the pin before: {old} (build oooo-1)" in event["summary"]  # not the new build the dead switch chose
-    if die in ("after-record", "after-pin", "before-commit"):
-        assert len(backups) == 1  # the first backup was kept, no second one made
+    assert len(backups) == 1  # one backup: the one the record named, made again if the stop left it incomplete
+    if named_before:
+        assert named == named_before  # the event cites that very directory, not "the latest one"
     assert read_with(old_engine, root / named, write=True)["schema"] == 8
 
 
@@ -376,6 +379,10 @@ def test_a_pin_repair_that_fails_is_a_warning_and_the_command_still_succeeds(tmp
     code, out, err = rl("hypothesis", "add", "--title", "t", "--statement", "s", "--purpose", "p", who="coordinator")
     assert code == 0 and "H-0002" in out  # the frozen project holds H-0001
     assert "warning: the project's rl (research/state/rl) was not chosen" in out and "tries again" in out
+    code, out, err = rl("--json", "hypothesis", "add", "--title", "u", "--statement", "s", "--purpose", "p",
+                        who="coordinator")  # the warning is part of the JSON result too, and the command succeeded
+    result = json.loads(out)
+    assert code == 0 and result["id"] == "H-0003" and any("was not chosen" in w for w in result["warnings"])
 
 
 def test_every_format_upgrades_to_the_same_complete_9(tmp_path, monkeypatch):
@@ -415,3 +422,128 @@ def test_a_restored_project_keeps_the_meta_of_its_snapshot_and_nothing_else(tmp_
     snapshot.restore(str(FIXTURES / "projects/schema-8"), str(old))
     m = meta(old)  # an older snapshot is migrated like one upgraded in place: a new id, no branch prefix
     assert m["schema_version"] == 9 and "branch_prefix" not in m and m["project_id"] != data["meta"]["project_id"]
+
+
+def test_a_write_made_after_the_backup_is_in_the_backup_the_switch_ends_with(tmp_path, old_engine):
+    """Review 1, high 1: a switch that stopped after its backup, then an older plugin's command wrote (the project's
+    pin was still the old one): the backup the switch ends with holds that write, the earlier copy is listed."""
+    root = format8_project(tmp_path, "clean")
+    state = root / "research/state"
+    old = plugin(tmp_path / "old", "oooo-1", declares=False)
+    first, second = plugin(tmp_path / "first", "ffff-1"), plugin(tmp_path / "second", "ssss-1")
+    launch.write_pin(find_project(str(root)), old)
+    assert run_cli(root, "status", rl=first, die="after-backup").returncode == -signal.SIGKILL
+    earlier = json.loads((state / "switch.json").read_text())["backup"]
+    # what an older plugin's command does: one more committed write, with the engine it runs on
+    script = (
+        "import sys\n"
+        "from latticedb import Database\n"
+        "db = Database(sys.argv[1]); db.open()\n"
+        "with db.write() as txn:\n"
+        "    meta = [m for m in txn.query('MATCH (m:Meta) RETURN id(m) AS i')][0]['i']\n"
+        "    version = txn.get_property(meta, 'data_version')\n"
+        "    txn.set_property(meta, 'data_version', version + 1)\n"
+        "    txn.create_node(labels=['Event'], properties={'id': 'EVT-000999', 'seq': 999, 'type': 'note.meanwhile',\n"
+        "                                                 'actor': 'an-older-plugin', 'summary': 'written after the backup',\n"
+        "                                                 'created_at': '2026-12-01T00:00:00+00:00'})\n"
+        "    txn.commit()\n"
+        "db.close()\n")
+    written = subprocess.run([str(old_engine), "-c", script, str(state / "research.lattice")], capture_output=True,
+                             text=True)
+    assert written.returncode == 0, written.stderr
+    done = run_cli(root, "status", rl=second, build="ssss-1")
+    assert done.returncode == 0, done.stderr
+    [event] = events(root, "project.upgrade")
+    latest = event["summary"].split("copy of the old database: ")[1].split(" ")[0].split(";")[0]
+    assert latest != earlier and f"an earlier copy, of records written to since: {earlier}" in event["summary"]
+    copy = tmp_path / "latest-copy"
+    shutil.copytree(root / latest, copy)
+    assert read_with(old_engine, copy, write=True)["events"] == 32  # 31 and the write made meanwhile
+    copy = tmp_path / "earlier-copy"
+    shutil.copytree(root / earlier, copy)
+    assert read_with(old_engine, copy, write=True)["events"] == 31  # the earlier one stays as it was
+
+
+def test_an_interrupt_after_the_commit_does_not_put_the_pin_back_the_next_command_finishes_the_switch(
+        tmp_path, monkeypatch):
+    """Review 1, high 2: Ctrl-C right after the migration committed: the records are format 9, so the pin must stay
+    on the new build and the record must stay for the next command (a pin put back would shut the project out)."""
+    from latticedb import Transaction
+    root = format8_project(tmp_path, "clean")
+    state = root / "research/state"
+    old, new = plugin(tmp_path / "old", "oooo-1", declares=False), plugin(tmp_path / "new", "nnnn-1")
+    launch.write_pin(find_project(str(root)), old)
+    monkeypatch.setenv("SMOOTH_RESEARCH_RL", new)
+    monkeypatch.setenv("SMOOTH_RESEARCH_BUILD", "nnnn-1")
+    real = Transaction.commit
+
+    def commit_then_interrupt(self):
+        real(self)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(Transaction, "commit", commit_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        with Store(find_project(str(root)), "test").read():
+            pass
+    monkeypatch.setattr(Transaction, "commit", real)
+    assert (state / "rl").read_text().strip() == new and (state / "switch.json").exists()
+    assert not (state / "rl-format").exists()
+    assert meta(root)["schema_version"] == 9  # the records are 9: the commit stands
+    assert (state / "rl-format").read_text().strip() == "2" and not (state / "switch.json").exists()  # finished by that open
+    assert len(events(root, "project.upgrade")) == 1
+
+
+def test_a_failure_of_the_migration_that_left_the_records_at_8_is_taken_back_even_after_a_late_error(
+        tmp_path, monkeypatch):
+    """The opposite of the above, an error after the body but before the commit stood: the records still format 8 (the
+    version is read again to tell), so the pin goes back and the record goes."""
+    from latticedb import Transaction
+    root = format8_project(tmp_path, "clean")
+    state = root / "research/state"
+    old, new = plugin(tmp_path / "old", "oooo-1", declares=False), plugin(tmp_path / "new", "nnnn-1")
+    launch.write_pin(find_project(str(root)), old)
+    monkeypatch.setenv("SMOOTH_RESEARCH_RL", new)
+    monkeypatch.setenv("SMOOTH_RESEARCH_BUILD", "nnnn-1")
+
+    def refuses(self):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(Transaction, "commit", refuses)
+    with pytest.raises(RLError) as exc:
+        with Store(find_project(str(root)), "test").read():
+            pass
+    assert exc.value.code == "SWITCH_FAILED" and "No space left" in exc.value.message
+    assert (state / "rl").read_text().strip() == old and not (state / "switch.json").exists()
+
+
+def test_a_library_that_does_not_load_is_said_as_that_before_anything_is_opened(tmp_path):
+    """Review 1, medium 4: a LATTICE_LIB_PATH that is not a library, or another version's, fails at the first open of
+    the records; it is the ENGINE error with what to check, not an unexpected error."""
+    root = format8_project(tmp_path)
+    state = root / "research/state"
+    original = files_of(state)
+    broken = tmp_path / "liblattice.so"
+    broken.write_text("not a library")
+    new = plugin(tmp_path / "new", "nnnn-1")
+    done = run_cli(root, "status", rl=new, env={"LATTICE_LIB_PATH": str(broken)})
+    assert done.returncode == 1 and "error[ENGINE]" in done.stderr and "did not load" in done.stderr
+    assert f"LATTICE_LIB_PATH={broken}" in done.stderr and "unexpected error" not in done.stderr
+    assert files_of(state) == original and switch_files(state) == set()
+
+
+def test_two_first_starts_make_one_project_and_the_second_goes_on_with_it(tmp_path, monkeypatch):
+    """Review 1, medium 6: the start that finds the records made when it comes to make them goes on with them."""
+    from smooth_research import research
+    from smooth_research.project import Project, load_config
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "plan.md").write_text("# Plan\n")
+    research.init_config(root)
+    project = Project(root.resolve(), load_config(root.resolve()))
+    real = Store.create
+
+    def the_other_start_was_first(project_, title=None, meta=None):
+        real(project_, "the other")  # the other start makes the records ...
+        real(project_, title, meta)  # ... and this one, when it comes to make them, is refused
+    monkeypatch.setattr(Store, "create", staticmethod(the_other_start_was_first))
+    done = research.start_project(project, str(root / "plan.md"), "mine")
+    assert done["created"] is False and "already started" in done["summary"]
+    assert meta(root)["title"] == "the other" and len(events(root, "project.reinit")) == 1

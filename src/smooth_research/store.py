@@ -354,9 +354,16 @@ class Store:
         is the whole Meta record as it was (a snapshot restore: nothing is added to it)."""
         switch.engine_check()
         path = project.db_path
-        if path.exists() or path.with_name(path.name + "-wal").exists():
-            raise RLError("CONFLICT", f"database already exists: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
+        with Store(project)._lock(exclusive=True):  # two first starts: the one that comes second finds the records made
+            if path.exists() or path.with_name(path.name + "-wal").exists():
+                raise RLError("CONFLICT", f"database already exists: {path}")
+            Store._build(project, title, meta)
+        switch.write_format(project, RECORDS_FORMAT)
+
+    @staticmethod
+    def _build(project: Project, title: str | None, meta: dict | None) -> None:
+        path = project.db_path
         with Database(path, create=True) as db:
             for label in ENTITIES:
                 db.create_node_property_index(label, "id")
@@ -370,7 +377,6 @@ class Store:
                     "created_at": stamp, "updated_at": stamp, "title": title or project.root.name,
                     "project_id": project_id, "branch_prefix": f"sr/{project_id}/"})
                 txn.commit()
-        switch.write_format(project, RECORDS_FORMAT)
 
     def _lock_file(self) -> int | None:
         """The lock file, opened. --read-only creates nothing: an existing one is opened for reading, which a shared
@@ -454,8 +460,7 @@ class Store:
         if not self.path.exists():
             raise RLError("NO_PROJECT", f"no research database at {self.path}: the project has not started; "
                                         "run `rl start --plan <plan.md>` in a terminal")
-        if write:
-            switch.engine_check()  # the library this process loaded is the locked one, before anything is written
+        switch.engine_check()  # the library this process loaded is the locked one, before the records are opened
         deadline = time.monotonic() + OPEN_RETRY_S
         while True:
             db = Database(self.path, read_only=not write)

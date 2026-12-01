@@ -202,10 +202,16 @@ def _earlier(project) -> bytes | None:
         return None
 
 
-def put_back(project, earlier: bytes | None) -> None:
-    """The pin as it was (no file if there was none), after a transaction that should have recorded its change
-    did not commit."""
+def put_back(project, earlier: bytes | None, wrote: bytes) -> None:
+    """The pin as it was (no file if there was none), after a transaction that should have recorded its change did not
+    commit: only when it still is what this call wrote. A call that never wrote it (the store stayed busy: another
+    command holds the lock and chooses meanwhile) puts nothing back, and does not undo the one that succeeded."""
     from .util import atomic_write
+    try:
+        if pin_path(project).read_bytes() != wrote:
+            return
+    except OSError:
+        return
     if earlier is None:
         pin_path(project).unlink(missing_ok=True)
     else:
@@ -217,9 +223,11 @@ def choose(store, rl: str, because: str, only_unusable: bool = False) -> str | N
     change is always recorded, and put back when the transaction does not commit. only_unusable: only when there is no
     usable choice (read again under the lock). Returns what the event said, None when nothing was changed."""
     project = store.project
+    wrote: list[bytes] = []
     earlier = _earlier(project)
     try:
         with store.write() as tx:
+            earlier = _earlier(project)  # as it is under the lock: what a failure puts back
             before, why = read_pin(project)
             if only_unusable and before:
                 return None
@@ -227,9 +235,11 @@ def choose(store, rl: str, because: str, only_unusable: bool = False) -> str | N
                     + (f"; before: {before}" if before and before != rl else "")
                     + (f"; its earlier choice was not usable: {why}" if why else ""))
             write_pin(project, rl)
+            wrote.append((rl + "\n").encode())
             tx.event("project.rl", None, note)
     except BaseException:
-        put_back(project, earlier)
+        if wrote:
+            put_back(project, earlier, wrote[0])
         raise
     return note
 

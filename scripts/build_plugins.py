@@ -156,29 +156,50 @@ def archive(source: Path, output: Path, prefix: str) -> None:
 BUILDS = ".builds"
 
 
+def _exchange(a: Path, b: Path) -> bool:
+    """Swap two paths in one step (renameat2 with RENAME_EXCHANGE); False where the system has no such call."""
+    import ctypes
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+    except (OSError, AttributeError):
+        return False
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    return fn(-100, os.fsencode(a), -100, os.fsencode(b), 2) == 0  # AT_FDCWD, RENAME_EXCHANGE
+
+
 def _link(output: Path, target: str, build_dir: Path) -> None:
     """dist/<target> as a relative symbolic link to build_dir, put in place by renaming a new link over the old
-    one, so a reader sees the old build or the new one."""
+    one, so a reader sees the old build or the new one. Where the earlier layout left a directory there, the link
+    and the directory are swapped in one step (it is kept under .builds first: _adopt), so the entry a pin names never
+    stops existing; without that call the directory is removed and the link renamed in, a gap of a moment."""
     link = output / target
     temp = output / f".{target}.link-{os.getpid()}"
     temp.unlink(missing_ok=True)
     temp.symlink_to(os.path.relpath(build_dir, output))
+    if link.exists() and not link.is_symlink():  # the earlier layout
+        if _exchange(temp, link):
+            shutil.rmtree(temp)  # the earlier directory, now at the temporary name
+            return
+        shutil.rmtree(link)  # (its content is kept under .builds)
     os.replace(temp, link)
 
 
 def _adopt(output: Path, target: str) -> None:
-    """The earlier layout kept the build itself at dist/<target>. It becomes a build directory of its own, named by the
-    build id its BUILD.json holds, so that the link can take its place; its content is not touched."""
+    """The earlier layout kept the build itself at dist/<target>. A copy of it becomes a build directory of its own,
+    named by the build id its BUILD.json holds, so that a link can take its place; the original stays where it is,
+    usable by what names it, until the link replaces it (_link)."""
     old = output / target
     if old.is_symlink() or not old.exists():
         return
     record = json.loads((old / "BUILD.json").read_text(encoding="utf-8"))
     kept = output / BUILDS / f"{target}-{record['build_id']}"
+    if kept.exists():  # the same build was kept already
+        return
     kept.parent.mkdir(parents=True, exist_ok=True)
-    if kept.exists():  # the same build was kept already: the old directory is only a copy of it
-        shutil.rmtree(old)
-    else:
-        old.rename(kept)
+    partial = kept.with_name(f".{kept.name}.copy-{os.getpid()}")
+    shutil.rmtree(partial, ignore_errors=True)
+    shutil.copytree(old, partial, symlinks=True)
+    partial.rename(kept)
 
 
 def build(targets: list[str], output: Path, repo: Path = REPO) -> list[dict]:

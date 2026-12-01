@@ -21,8 +21,10 @@ import json, os, subprocess, sys
 stdin = "" if sys.stdin.isatty() else sys.stdin.read()
 argv = sys.argv[1:]
 src = None
-if argv[:1] == ["-I"]:  # a python called with the CLI's boot code (-I -c <code> <src> args): a source checkout's
-    src, argv = argv[3], argv[4:]  # environment or a project's
+if argv[:1] == ["-I"] and len(argv) > 3:  # a python called with the CLI's boot code (-I -c <code> <src> args): a source
+    src, argv = argv[3], argv[4:]  # checkout's environment or a project's (-I -c <import check> is the build's own)
+elif argv[:1] == ["-I"]:
+    sys.exit(0)
 print(json.dumps({{"rl": os.environ.get("SMOOTH_RESEARCH_RL"), "build": os.environ.get("SMOOTH_RESEARCH_BUILD"),
                   "args": argv, "fwd": os.environ.get("SMOOTH_RESEARCH_FORWARDED_FROM"),
                   "arrived": os.environ.get("SMOOTH_RESEARCH_ARRIVED_FROM"), "stdin": stdin, "env": "{label}",

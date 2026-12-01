@@ -462,3 +462,45 @@ def test_a_switch_whose_record_fails_restores_the_earlier_choice(project, rl, tm
     code, _, err = rl("upgrade", "--use-this")  # an unexpected error: its traceback and the hint (design 010-012, 6.3)
     assert code == 1 and "OSError: disk full" in err and "unexpected error" in err
     assert launch.read_pin(project.project) == (a, None)
+
+
+def test_a_call_that_never_wrote_the_pin_does_not_put_one_back_over_another_commands(project, tmp_path, monkeypatch):
+    """Review 1, medium 2: the command that stayed busy (the lock timed out) never changed the pin; it must not undo the
+    pin another command wrote and recorded meanwhile."""
+    a, b, c = (_fake_plugin(tmp_path / n, f"{n}{n}{n}{n}-1") for n in "abc")
+    launch.write_pin(project.project, a)
+    real_write = type(project).write
+
+    def busy(self, timeout=None):
+        launch.write_pin(self.project, b)  # another command chose b while this one waited for the lock ...
+        raise RLError("LOCKED", "the research store stayed busy")  # ... and this one gave up
+    monkeypatch.setattr(type(project), "write", busy)
+    with pytest.raises(RLError):
+        launch.choose(project, c, "chosen by a test")
+    monkeypatch.setattr(type(project), "write", real_write)
+    assert launch.read_pin(project.project) == (b, None)
+
+
+def test_a_pin_that_was_written_and_not_recorded_is_put_back_only_while_it_is_still_that_pin(project, tmp_path,
+                                                                                             monkeypatch):
+    from latticedb import Transaction
+    a, b, c = (_fake_plugin(tmp_path / n, f"{n}{n}{n}{n}-1") for n in "abc")
+    launch.write_pin(project.project, a)
+    real = Transaction.commit
+
+    def commit_fails(self):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(Transaction, "commit", commit_fails)
+    with pytest.raises(OSError):
+        launch.choose(project, b, "chosen by a test")
+    assert launch.read_pin(project.project) == (a, None)  # the transaction did not commit: the earlier choice stands
+    monkeypatch.setattr(Transaction, "commit", real)
+
+
+def test_the_parser_takes_no_abbreviations_so_the_launcher_and_the_cli_read_the_same_words(project, rl):
+    for args in (("--proj", str(project.project.root), "status"), ("status", "--read-on"), ("task", "lis")):
+        with pytest.raises(SystemExit) as exc:
+            rl(*args)
+        assert exc.value.code == 2
+    code, _, _ = rl("--project", str(project.project.root), "status")
+    assert code == 0
