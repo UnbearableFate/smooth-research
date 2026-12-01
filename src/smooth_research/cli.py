@@ -1268,7 +1268,7 @@ def unexpected_hint(root) -> str:
 def _main(args) -> int:
     try:
         gitops.PERSIST["on"] = not args.read_only  # the git facts cache is a file too
-        gitops._answered.clear()  # what may change is learnt again by each command
+        gitops.new_epoch()  # what may change is learnt again by each command
         if args.read_only:
             _check_read_only(args)
         result = args.fn(args)

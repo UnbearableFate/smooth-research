@@ -337,6 +337,7 @@ def beat(store: Store) -> dict:
     opened: list[dict] = []
     by_to: dict[str, list[inbox.Item]] = {}
     stopped: set[str] = set()
+    gitops.new_epoch()  # what git says of branches and worktrees is asked again every beat
     if herdr.problem() is None:
         gitops.warm(store)
         with store.read() as tx:

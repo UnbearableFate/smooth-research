@@ -205,10 +205,8 @@ class Rules:
         deps = [d for d in self.deps(task) if d["state"] == "accepted" and d.get("merge_commit")]
         if not deps or not task.get("branch") or self.project is None:
             return None
-        tip = gitops.branch_tip(self.project, task["branch"])  # where the branch is now: asked outside the lock
-        if tip is None:
-            return None  # git has not said: nothing is claimed
-        late = [d["id"] for d in deps if gitops.contains(self.project, d["merge_commit"], tip) is False]
+        # does the branch, where it is now, hold each merge commit: asked outside the lock, nothing is claimed unsaid
+        late = [d["id"] for d in deps if gitops.holds_known(self.project, d["merge_commit"], task["branch"]) is False]
         return ",".join(sorted(late)) or None
 
     def researcher_waits(self, task: dict) -> str | None:
@@ -912,8 +910,28 @@ def work(items: list[Item]) -> list[Item]:
     return [i for i in items if i.type not in REPORT_TYPES]
 
 
+_TODO: dict[tuple, list[Item]] = {}  # (project, data_version, epoch) -> the complete computation made in this epoch
+
+
 def all_items(tx: Tx, config: dict) -> list[Item]:
-    return Rules(tx, config).run()
+    """Every to-do item, computed once per command (design 2026-12-01, A3): a complete computation (every git fact
+    it needed was answered) is kept with the version of the records it read and the epoch (gitops.new_epoch: a
+    command, a beat of the observer), and the next reader of the same version gets it. Only a read transaction is
+    kept: a write transaction reads what it has not committed. The records changed since (a reopening, a typed
+    notice noted) have a new version: they are computed again, on demand."""
+    key = None
+    if not tx.writable and tx.project is not None:
+        key = (str(tx.project.root), tx.meta().get("data_version"), gitops.EPOCH[0])
+        kept = _TODO.get(key)
+        if kept is not None:
+            return list(kept)
+    before = gitops.UNASKED[0]
+    items = Rules(tx, config).run()
+    if key is not None and gitops.UNASKED[0] == before:  # nothing was left to be asked outside the lock: complete
+        for old in [k for k in _TODO if k[0] == key[0]]:
+            del _TODO[old]  # an earlier version of this project's records is over
+        _TODO[key] = items
+    return list(items)
 
 
 def for_recipient(tx: Tx, config: dict, who: str) -> list[Item]:
@@ -954,19 +972,21 @@ def merge_check_steps(project, task: dict, m: str) -> str:
         inner = gitops.checkout_in(project, tid)
     except RLError:
         return f"merge commit {m[:12]}; test a mainline commit that holds it (git cannot say more here)"
-    tip = gitops.mainline_tip_known(project)
-    if tip is None:
+    known = gitops.mainline_known(project)
+    changed = at = None
+    if tests_mode(project.config) != "job" and path.is_dir():  # asked with the mainline: one round of asking
+        changed, at = gitops.dirty_known(project, tid), gitops.head_known(project, tid)
+    if known is None:
         return f"merge commit {m[:12]}; test a mainline commit that holds it (git cannot say more here)"
+    tip, links = known
     if tests_mode(project.config) == "job":
         return (f"rl run register --task {tid} --request-id <new id> --purpose design-test --commit {tip[:12]} "
                 f"--minutes N [--resource R], then rl task test {tid} --record pass|fail --attempt <ATT>")
-    links = gitops.gitlinks_known(project, tip)
     if not path.is_dir():
         return (f"its worktree is gone: git worktree add {path} {task.get('branch') or gitops.branch_name(tid)}; "
                 f"git -C {path} checkout --detach {tip[:12]}"
                 + (f"; git -C {path} submodule update --init --recursive" if links else "")
                 + f"; then rl task test {tid} (in {inner})")
-    changed, at = gitops.dirty_known(project, tid), gitops.head_known(project, tid)
     if changed:
         return (f"its worktree has uncommitted changes ({', '.join(changed[:5])}): deal with them before testing "
                 f"there (checking out the mainline would carry or clobber them), or test it as a design-test job")

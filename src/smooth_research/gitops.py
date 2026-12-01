@@ -327,6 +327,15 @@ _DEFER: contextvars.ContextVar = contextvars.ContextVar("git_defer", default=Non
 _known: dict[str, dict] = {}  # facts file path -> {key: value}: what stays true however history changes
 _answered: dict[str, object] = {}  # key -> this command's answer, a False or an unknown (None) too
 PERSIST = {"on": True}  # off for rl --read-only: it writes no file, the cache neither
+EPOCH = [0]  # what a command (or one beat of the observer) has learnt of what moves belongs to one epoch
+UNASKED = [0]  # how often a fact or probe was answered "not asked yet": a computation that moved it is not complete
+
+
+def new_epoch() -> None:
+    """A new command, or a new beat of the observer: what may have changed since is learnt again (the answers of
+    probes and unknowns of the last epoch, and the to-do computations built on them: inbox.all_items)."""
+    _answered.clear()
+    EPOCH[0] += 1
 
 
 def _facts_path(project: Project) -> Path:
@@ -384,6 +393,7 @@ def _fact(project: Project, key: str, operands: tuple[str, ...], ask):
     deferred = _DEFER.get()
     if deferred is not None:
         deferred[key] = ask
+        UNASKED[0] += 1
         return None
     value = ask()
     _keep(project, key, value)
@@ -402,21 +412,29 @@ def probe(key: str, ask, unknown=None):
     deferred = _DEFER.get()
     if deferred is not None:
         deferred[key] = ask
+        UNASKED[0] += 1
         return unknown
     if LOCK_HELD.get():
+        UNASKED[0] += 1
         return unknown
     value = _answered[key] = ask()
     return value
 
 
-def branch_tip(project: Project, ref: str) -> str | None:
-    """The commit a branch or ref is at, or None when git cannot say (or has not been asked: probe)."""
-    return probe(f"tip {ref}", lambda: _quietly(lambda: rev(project, ref)))
+def holds_known(project: Project, commit: str, ref: str) -> bool | None:
+    """Whether a branch or ref that moves (a task's branch) has a commit: asked in one question, so the reader under
+    the lock needs one round of asking, not a round for where the branch is and another for what it holds (probe);
+    None when git cannot say or has not been asked."""
+    return probe(f"holds {ref} {commit}", lambda: contains(project, commit, ref))
 
 
-def mainline_tip_known(project: Project) -> str | None:
-    """mainline_tip for a reader under the lock (probe)."""
-    return probe("mainline-tip", lambda: mainline_tip(project))
+def mainline_known(project: Project) -> tuple[str, list[str]] | None:
+    """The commit the mainline is at and the submodule paths it records, asked as one question (probe); None when git
+    cannot say or has not been asked."""
+    def ask():
+        tip = mainline_tip(project)
+        return (tip, gitlinks(project, tip)) if tip else None
+    return probe("mainline", ask)
 
 
 def head_known(project: Project, task_id: str) -> str | None:
@@ -427,11 +445,6 @@ def head_known(project: Project, task_id: str) -> str | None:
 def dirty_known(project: Project, task_id: str) -> list[str] | None:
     """dirty for a reader under the lock: None when git cannot say (probe)."""
     return probe(f"dirty {task_id}", lambda: _quietly(lambda: dirty(project, task_id)))
-
-
-def gitlinks_known(project: Project, commit: str) -> list[str] | None:
-    """gitlinks for a reader under the lock: the submodule paths of a commit (it never changes), None when not asked."""
-    return _fact(project, f"gitlinks {commit}", (commit,), lambda: gitlinks(project, commit))
 
 
 def parents_of(project: Project, commit: str) -> list[str] | None:
@@ -456,10 +469,11 @@ def warm(store, passes: int = 3, deadline: float | None = None) -> None:
     hooks, a handover): compute it with the git facts it lacks deferred, then ask git for those outside the store
     lock, so the real read finds them answered (an unknown too: it is not asked again under the lock). A fact can
     lead to the next one (a commit's tree before the trees of the results to compare with it): at most `passes`
-    rounds. What this command learnt that may change is forgotten first (the observer warms every beat). deadline
-    (time.monotonic): a hook's, after which it stops warming."""
+    rounds. What may have changed is learnt again once per epoch (new_epoch: each command, each beat of the
+    observer); the last complete computation is kept for the epoch (inbox.all_items), so a second warm-up, or the
+    reader that follows, costs one look at the version of the records. deadline (time.monotonic): a hook's, after
+    which it stops warming."""
     from . import inbox
-    _answered.clear()
     for _ in range(passes):
         left = None if deadline is None else deadline - time.monotonic()
         if left is not None and left <= 0:

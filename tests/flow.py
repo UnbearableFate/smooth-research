@@ -42,6 +42,7 @@ def ok(result) -> str:
 def items(store: Store, who: str, reports: bool = False) -> list[inbox.Item]:
     """The recipient's to-do items; the ones that only report (a worktree to clean up) with reports=True. Warmed first,
     as every command that reads the to-do list is: what git says of a branch or a worktree is asked before the lock."""
+    gitops.new_epoch()  # each call is a command of its own
     gitops.warm(store)
     with store.read() as tx:
         found = inbox.for_recipient(tx, store.project.config, who)
