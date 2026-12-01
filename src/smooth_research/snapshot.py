@@ -208,6 +208,11 @@ def restore(snapshot: str, into: str) -> dict:
                                  "sealed object's")
             if not (root / CONFIG_NAME).exists():
                 atomic_write(root / CONFIG_NAME, (source / CONFIG_NAME).read_bytes(), shared=True)  # whole or not there
+            elif (source / CONFIG_NAME).is_file() and (root / CONFIG_NAME).read_bytes() != (source / CONFIG_NAME).read_bytes():
+                # the directory's own stays (it may be the user's, or what an earlier restore of another snapshot left):
+                # said, with where the snapshot's is, so that the one in use is a choice
+                stray.append(f"{CONFIG_NAME} was there already and is kept: it differs from the snapshot's "
+                             f"({source / CONFIG_NAME}); copy that over it to take the snapshot's settings")
             # the library goes in last, and onto nothing: a link is made only where there is no file
             try:
                 wal = shadow.db_path.with_name(shadow.db_path.name + "-wal")

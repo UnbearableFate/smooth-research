@@ -5,7 +5,9 @@ Three kinds:
   (or `H-0001@1`): the record (and the finding, the revision) exists; it is saved as its id (design 12-01, F8);
 - code, `<commit>:<path>::<symbol>` (or `<commit>:<path>`): the commit exists and has the path; for a Python file
   the symbol too. A branch name is replaced by the commit it points at when written;
-- a file, `DOC-0031` (a record) or an output a task registered, `research/work/T-0042/report.md`.
+- a file, `DOC-0031` (a record) or an output a task registered, `research/work/T-0042/report.md`. A registered output
+  whose name a record could have (a directory `T-0042`, `SAMPLE-0042`) is saved as `./T-0042`: the path stays the file
+  it was written for, whatever records come to exist; a record that exists is a record, and `./T-0042` names the file.
 
 A locator that does not resolve is refused (it cannot be recorded: it points at nothing), with a hint of where the
 content belongs instead. How many locators and how long a note are not checked here: a long note is kept and flagged
@@ -39,6 +41,11 @@ def _outputs(tx: Tx) -> set[str]:
                 out.add(o["path"] if isinstance(o, dict) else o)
         return out
     return tx.memo("registered-outputs", gather)
+
+
+def _like_record(ref: str) -> bool:
+    from .util import LABEL_RE
+    return bool(RECORD.match(ref) or LABEL_RE.match(ref))
 
 
 def canonical(tx: Tx, ref: str) -> tuple[str | None, str | None]:
@@ -89,7 +96,10 @@ def check(tx: Tx, project: Project, refs: list[str], note: str | None = None, no
             continue
         outputs = outputs if outputs is not None else _outputs(tx)
         if ref in outputs:  # an output a delivery registered, wherever in the project it is (src/…, research/work/…):
-            out.append(ref)  # whatever its name looks like (a record's label, a time with colons in it)
+            out.append(f"./{ref}" if _like_record(ref) else ref)  # whatever its name looks like; one that a record could
+            continue                                              # have is kept as a path, so that it stays the file
+        if ref.startswith("./") and ref[2:] in outputs:  # the path form, written by whoever means the file
+            out.append(ref)
             continue
         if why:
             bad.append(f"{ref}: {why}")
@@ -138,7 +148,9 @@ def expand(tx: Tx, project: Project, refs: list[str], since: str | None = None) 
     for ref in refs:
         m = RECORD.match(ref)
         try:
-            if m:
+            if ref.startswith("./") and ref[2:] in _outputs(tx):  # a path kept as a path (see check)
+                line = "registered output"
+            elif m:
                 rec = tx.get(m[1])
                 if rec is None:
                     line = "gone"

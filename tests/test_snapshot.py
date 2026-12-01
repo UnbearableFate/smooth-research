@@ -274,6 +274,39 @@ def test_a_restore_that_stops_early_leaves_no_configuration_for_the_next_one_to_
     assert out["problems"] == [] and "tests: job" in (dest / "smooth-research.yaml").read_text()
 
 
+def test_a_configuration_left_by_an_interrupted_restore_of_another_snapshot_is_kept_and_said(
+        project, rl, tmp_path, monkeypatch):
+    """A restore stopped after its configuration was in (the log linked, the process gone); the next one is of another
+    snapshot of the project, whose settings differ. The directory's stays, as ever, and the result says which one is
+    in use and where the other is."""
+    snap_a = exported(project, rl, tmp_path, "snap-a")
+    (snap_a / "smooth-research.yaml").write_text("compute:\n  tests: local\n")
+    snap_b = tmp_path / "snap-b"
+    shutil = snapshot.shutil
+    shutil.copytree(snap_a, snap_b)
+    (snap_b / "smooth-research.yaml").write_text("compute:\n  tests: job\n")
+    dest = tmp_path / "dest"
+    real = snapshot.os.link
+
+    def stops(src, dst, **kw):  # the process is gone after the first link into research/state
+        if "research/state" in str(dst):
+            raise OSError(5, "the process was killed here")
+        return real(src, dst, **kw)
+    monkeypatch.setattr(snapshot.os, "link", stops)
+    with pytest.raises(OSError):
+        snapshot.restore(str(snap_a), str(dest))
+    monkeypatch.setattr(snapshot.os, "link", real)
+    assert "tests: local" in (dest / "smooth-research.yaml").read_text()  # the configuration of the stopped restore
+    out = snapshot.restore(str(snap_b), str(dest))
+    assert out["problems"] == [] and "tests: local" in (dest / "smooth-research.yaml").read_text()  # a directory's stays
+    said = "\n".join(out["kept"])
+    assert "smooth-research.yaml was there already and is kept" in said and str(snap_b / "smooth-research.yaml") in said
+    third = tmp_path / "dest3"
+    third.mkdir()
+    (third / "smooth-research.yaml").write_text((snap_b / "smooth-research.yaml").read_text())  # the user's own, the same
+    assert "was there already" not in snapshot.restore(str(snap_b), str(third))["summary"]  # nothing to say then
+
+
 def test_a_log_left_without_a_library_is_kept_aside_and_the_restore_goes_on(project, rl, tmp_path):
     snap = exported(project, rl, tmp_path)
     dest = tmp_path / "dest"

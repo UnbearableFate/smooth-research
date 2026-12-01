@@ -1137,14 +1137,19 @@ def deliver(store: Store, actor: Actor, tid: str, conclusion: str | None = None,
     fl = _check(actor, "researcher" if work else "scientist", what=f"delivering a {task['kind']} task")
     _note(note, fl)
     here = gitops.checkout_in(store.project, tid)  # where a link in an output's path leads is read there
-    outputs = list(dict.fromkeys(gitops.output_path(o, here if here.is_dir() else None) or o
-                                 for o in outputs))  # as they are written plainly, once
+    plain = {o: gitops.output_path(o, here if here.is_dir() else None) for o in outputs}
+    stray = [o for o, name in plain.items() if name is None]  # no file of the project by a name that opens it
+    outputs = list(dict.fromkeys(name or o for o, name in plain.items()))  # as they are written plainly, once
     replaces = task["state"] in ("delivered", "merging")
     if not (task["state"] in ("active", "blocked") or replaces) or not task.get("worktree"):
         raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is delivered while it is worked on, or again while "
                                   "its delivery is not accepted yet")
     if replaces and (finished := _acceptance_first(store, tid, task, fl)) is not None:
         return finished
+    if stray:  # one reading of a path decides: what does not read as a file of the project is not checked by another
+        raise RLError("INVALID", f"outputs that are no file of the project by a name that opens it: {', '.join(stray)} "
+                                 "(an output is a project-relative path; a link in it has to lead inside the project: "
+                                 "write the path of the file itself)")
     if work:
         return _deliver_work(store, actor, tid, conclusion, limitations, list(outputs), reusable, note, fl,
                              task["revision"], replaces)

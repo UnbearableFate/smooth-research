@@ -63,32 +63,43 @@ def test_a_finding_that_is_not_there_is_refused_and_what_is_saved_expands(projec
 
 
 def test_a_registered_output_is_a_reference_whatever_its_name_looks_like(project, rl):
-    """A time with colons in a file name reads as <commit>:<path>, a directory called H42 as a record: neither is, when a
-    delivery registered it (review point 3, second round)."""
+    """A time with colons in a file name reads as <commit>:<path>, a directory called H42 or T-0003 as a record: neither
+    is, when a delivery registered it. A name a record could have is saved as a path, so that it stays the file when a
+    task or a hypothesis of that name comes to exist (review point 3, second and third round)."""
     from conftest import git
     flow.dispatched(project, rl)
     flow.run_arm(project, rl, "single")
     wt = flow.worktree(project, "T-0002")
     (wt / "metrics").mkdir()
     (wt / "metrics" / "2026-12-01T10:30:00.csv").write_text("a,1\n")
-    (wt / "H42").mkdir()
-    (wt / "H42" / "notes.txt").write_text("n\n")
+    for name in ("H42", "T-0003", "SAMPLE-0042"):
+        (wt / name).mkdir()
+        (wt / name / "notes.txt").write_text("n\n")
     git(wt, "add", "-A")
     git(wt, "commit", "-qm", "results")
     ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "l", "--outputs",
-          "metrics/2026-12-01T10:30:00.csv,H42", who="researcher-T-0002"))
-    names = ["metrics/2026-12-01T10:30:00.csv", "H42"]
+          "metrics/2026-12-01T10:30:00.csv,H42,T-0003,SAMPLE-0042", who="researcher-T-0002"))
+    names = ["metrics/2026-12-01T10:30:00.csv", "H42", "T-0003", "SAMPLE-0042"]
     with project.read() as tx:
         saved = refs.check(tx, project.project, names)
-        assert saved == names
+        assert saved == ["metrics/2026-12-01T10:30:00.csv", "./H42", "./T-0003", "./SAMPLE-0042"]
+        assert refs.check(tx, project.project, saved) == saved  # what is saved is accepted again
         assert all("registered output" in line for line in refs.expand(tx, project.project, saved))
     assert "registered output" in ok(rl("refs", "metrics/2026-12-01T10:30:00.csv"))
-    assert "registered output" in ok(rl("refs", "H42"))
+    assert "registered output" in ok(rl("refs", "SAMPLE-0042"))
+    # a task of that name comes to exist after the reference was saved: the saved one is still the directory
+    ok(rl("task", "create", "--kind", "prep", "--title", "Calibrate new instrument", "--requirement", "r",
+          "--done-check", "true", who="coordinator"))
+    with project.read() as tx:
+        assert tx.require("T-0003")["title"] == "Calibrate new instrument"
+        lines = refs.expand(tx, project.project, saved)
+        assert "registered output" in lines[2] and "Calibrate" not in " ".join(lines)
+        assert "Calibrate" in refs.expand(tx, project.project, refs.check(tx, project.project, ["T-0003"]))[0]  # a record is a record
     with pytest.raises(RLError):  # a name nothing registered stays what it was: no such hypothesis
         with project.read() as tx:
             refs.check(tx, project.project, ["H43"])
-    with project.read() as tx:  # a record that exists is a record
+    with project.read() as tx:
         assert refs.check(tx, project.project, ["T-0002"]) == ["T-0002"]
 
 

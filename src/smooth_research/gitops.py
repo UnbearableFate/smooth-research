@@ -191,26 +191,39 @@ def source_state(path: Path, sha: str | None = None) -> SourceState:
 
 
 def _submodule_untracked(path: Path) -> list[str]:
-    """The files git does not track inside the checkouts of submodules, named as seen from path like the others: the
-    listing of the project's own checkout stops at the submodule, whose scripts are no more a commit's than any file
-    there. Nothing is run where the checkout has no .gitmodules."""
+    """The files git does not track under the submodules of the checkout, named as seen from path like the others: the
+    listing of the project's own checkout stops at a gitlink. A submodule that is checked out lists its own files (and
+    those under its own submodules); where none is (a task worktree begins with the folder empty), whatever files are in
+    the folder are in no commit. Nothing is run where the checkout has no .gitmodules."""
     top = git(path, "rev-parse", "--show-toplevel", check=False)
     if not top or not (Path(top) / ".gitmodules").is_file():
         return []
-    names = subprocess.run(["git", "submodule", "--quiet", "foreach", "--recursive", "echo $displaypath"], cwd=top,
-                           capture_output=True, text=True, errors="replace", timeout=120)
-    if names.returncode != 0:
-        return ["(git could not list the files a submodule does not track)"]
+    return _under_gitlinks(Path(top), path)
+
+
+def _under_gitlinks(repo: Path, base: Path) -> list[str]:
+    staged = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=repo, capture_output=True, text=True,
+                            errors="replace", timeout=120)
+    if staged.returncode != 0:
+        return [f"({os.path.relpath(repo, base)}: git could not list its submodules)"]
     found: list[str] = []
-    for sub in names.stdout.split("\n"):
-        if not sub:
+    for entry in staged.stdout.split("\0"):  # "<mode> <object> <stage>\t<path>": a submodule's mode is 160000
+        if not entry.startswith("160000 ") or "\t" not in entry:
             continue
-        listed = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=Path(top) / sub,
-                                capture_output=True, text=True, errors="replace", timeout=120)
-        if listed.returncode != 0:
-            found.append(f"({sub}: git could not list the files it does not track)")
+        folder = repo / entry.split("\t", 1)[1]
+        if not folder.is_dir():
+            continue
+        if (folder / ".git").exists():
+            listed = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=folder,
+                                    capture_output=True, text=True, errors="replace", timeout=120)
+            if listed.returncode != 0:
+                found.append(f"({os.path.relpath(folder, base)}: git could not list the files it does not track)")
+            else:
+                found += [os.path.relpath(folder / x, base) for x in listed.stdout.split("\0") if x]
+            found += _under_gitlinks(folder, base)
         else:
-            found += [os.path.relpath(Path(top) / sub / x, path) for x in listed.stdout.split("\0") if x]
+            found += [os.path.relpath(os.path.join(here, name), base) for here, _, names in os.walk(folder)
+                      for name in names]
     return found
 
 

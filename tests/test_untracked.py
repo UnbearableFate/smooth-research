@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 
 import flow
+import pytest
 from conftest import git
 from flow import ok
 
@@ -240,40 +241,71 @@ def test_a_test_command_is_ended_with_the_cli_that_a_ctrl_c_interrupts(project, 
     assert child.returncode != 0 and not alive  # the CLI is gone, and the command it started with it
 
 
-def test_a_script_inside_a_submodule_that_nobody_committed_proves_no_commit_of_the_project(project, rl, tmp_path):
-    """The submodule's own files are not the project's tracked or untracked files to git: its checkout is one changed
-    entry. A prep whose done check runs a script that only exists there is a pass that proves nothing."""
+def add_submodule(root, source, name: str) -> None:
+    """A repository whose only file is a README, added to the repository at root as the submodule `name`."""
     import os
     import subprocess
-    sub = tmp_path / "evalrepo"
-    sub.mkdir()
-    git(sub, "init", "-q", "-b", "main")
-    (sub / "README").write_text("evaluation\n")
-    git(sub, "add", "-A")
-    git(sub, "commit", "-qm", "init")
-    root = project.project.root
-    subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "evaluation"],
-                   cwd=root, check=True, capture_output=True, env={**os.environ})
-    git(root, "commit", "-qm", "the evaluation submodule")
-    ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check",
-          "sh evaluation/smoke.sh", who=C))
+    source.mkdir()
+    git(source, "init", "-q", "-b", "main")
+    (source / "README").write_text("evaluation\n")
+    git(source, "add", "-A")
+    git(source, "commit", "-qm", "init")
+    subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), name], cwd=root,
+                   check=True, capture_output=True, env={**os.environ})
+    git(root, "commit", "-qm", f"the {name} submodule")
+
+
+def init_submodules(worktree) -> None:
+    import subprocess
+    subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"], cwd=worktree,
+                   check=True, capture_output=True)
+
+
+def prep_with_check(project, rl, check: str):
+    ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", check, who=C))
     ok(rl("task", "release", "T-0001", who=C))
     wt = flow.worktree(project, "T-0001")
-    subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"], cwd=wt,
-                   check=True, capture_output=True)
+    return wt
+
+
+@pytest.mark.parametrize("initialized", [True, False])
+def test_a_script_inside_a_submodule_that_nobody_committed_proves_no_commit_of_the_project(
+        project, rl, tmp_path, initialized):
+    """The submodule's own files are not the project's tracked or untracked files to git: its checkout is one entry. A
+    prep whose done check runs a script that only exists there is a pass that proves nothing, whether the submodule is
+    checked out in the task's worktree or is the empty folder a new worktree begins with."""
+    add_submodule(project.project.root, tmp_path / "evalrepo", "evaluation")
+    wt = prep_with_check(project, rl, "sh evaluation/smoke.sh")
+    if initialized:
+        init_submodules(wt)
     (wt / "f.txt").write_text("x")
     git(wt, "add", "f.txt")
     git(wt, "commit", "-qm", "work")
-    (wt / "evaluation" / "smoke.sh").write_text("exit 0\n")  # in the submodule, committed nowhere
+    (wt / "evaluation" / "smoke.sh").write_text("exit 0\n")  # in the submodule's folder, committed nowhere
     ok(rl("task", "test", "T-0001", who=R))
     head = flow.head(project, "T-0001")
     with project.read() as tx:
         t = tx.require("T-0001")
         assert t["tests"][-1]["outcome"] == "pass" and t["tests"][-1]["source_check"].startswith("mismatch")
-        assert "evaluation" in t["tests"][-1]["source_check"]
+        assert "evaluation/smoke.sh" in t["tests"][-1]["source_check"]
         assert tasks.test_state(tx, project.project, t, head).outcome == "none"
     out = ok(rl("task", "deliver", "T-0001", "--conclusion", "made", "--limitations", "none", who=R))
     assert "not accepted on delivery" in out
+
+
+@pytest.mark.parametrize("name", ["Evaluation  Tools", "評価 tools"])
+def test_a_clean_submodule_whose_name_has_spaces_does_not_stop_a_test(project, rl, tmp_path, name):
+    add_submodule(project.project.root, tmp_path / "evalrepo", name)
+    wt = prep_with_check(project, rl, f"test -f '{name}/README'")
+    init_submodules(wt)
+    (wt / "f.txt").write_text("x")
+    git(wt, "add", "f.txt")
+    git(wt, "commit", "-qm", "work")
+    assert gitops.source_state(wt).untracked == []  # nothing in it is untracked, and the folder is found by its name
+    ok(rl("task", "test", "T-0001", who=R))
+    with project.read() as tx:
+        last = tx.require("T-0001")["tests"][-1]
+        assert last["outcome"] == "pass" and not last.get("source_check")  # a clean checkout: nothing to say
 
 
 def test_the_untracked_files_of_a_submodule_are_named_as_seen_from_the_directory_asked(tmp_path):

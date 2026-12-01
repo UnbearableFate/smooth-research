@@ -199,11 +199,14 @@ def _unreviewed_why(tx: Tx, rounds: list[dict], task_id: str, commit: str, desig
         return f"no review of {task_id} yet"
     t = rounds[-1]
     p = (t.get("passes") or [{}])[-1]
-    if t["status"] == "waiting" and p.get("commit") == commit:
-        return f"{t['id']} still waits for its reviewer at {commit[:12]}"
+    said = []
     found = _deciding(tx, rounds, commit, design)  # the review that decides is the one named, whichever round it is of
     if found:
-        return f"{found[0]['id']} did not pass {commit[:12]} ({found[1].get('verdict')})"
+        said.append(f"{found[0]['id']} did not pass {commit[:12]} ({found[1].get('verdict')})")
+    if t["status"] == "waiting" and p.get("commit") == commit and (not design or p.get("design") in (None, design)):
+        said.append(f"{t['id']} still waits for its reviewer at {commit[:12]}")  # for this design: another is another
+    if said:
+        return "; ".join(said)
     lp = last_pass(t)
     if lp and lp.get("commit") == commit and design and lp.get("design") != design:
         return (f"{t['id']} reviewed {lp.get('design') or 'another design'}, and the experiment is {design} now "

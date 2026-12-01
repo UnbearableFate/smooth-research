@@ -246,6 +246,26 @@ def test_two_answers_in_the_same_second_stand_in_the_order_they_were_recorded(pr
         assert "RV-0001" in [e["id"] for e in tx.out(d1, "based_on")]  # the edge is the review that was answered last
 
 
+def test_the_reason_names_the_answer_for_the_design_as_it_stands_and_not_a_wait_for_another_design(project, rl):
+    """RV-0001 and RV-0002 wait at one commit; the experiment is edited (another design at the same commit) and RV-0001
+    is moved to it and fails it; RV-0002 still waits for the design it was asked about. The reason for the flag is the
+    fail of the design that stands (a review still waiting for another one is not what the work waits for)."""
+    c1 = setup(project)
+    ok(rl("review", "request", "T-0002", who=S))  # RV-0001
+    ok(rl("review", "request", "T-0002", who=S))  # RV-0002: a second round on the same commit and design
+    with project.write() as tx:
+        tx.update("E-0001", {"question": "is mean3 better than 1, on two seeds?"})  # another design, the same commit
+    ok(rl("review", "request", "T-0002", "--recheck-of", "RV-0001", who=S))  # RV-0001 waits on the new design now
+    at = reviews.target_text(ticket(project, "RV-0001")["passes"][-1])
+    assert "+E-0001@1#" in at
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", at, "--findings", FAIL_METHOD,
+          who="reviewer-RV-0001"))
+    with project.read() as tx:
+        why = dict(reviews.review_flags(tx, "T-0002", c1, for_evidence=False))["unreviewed"]
+    assert why.startswith("RV-0001 did not pass") and "(fail)" in why
+    assert "RV-0002 still waits" not in why  # it waits for the design that was edited
+
+
 def test_a_round_that_ended_when_the_limit_was_lowered_has_its_findings_closed_by_the_next_round(project, rl):
     setup(project)
     d1 = draft_of(project)

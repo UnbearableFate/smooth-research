@@ -387,3 +387,43 @@ def test_an_output_whose_path_goes_up_after_a_link_is_kept_by_the_name_the_syste
     assert shown == "run42,0.2"  # the file the program wrote, in the delivered commit
     assert gitops.output_path("a/x/../b", wt) == "a/b"  # no link in the way: the plain name, as before
     assert gitops.output_path("results/latest/../../../x", wt) is None  # it leaves the directory it is relative to
+
+
+def test_an_output_whose_path_leaves_the_project_through_a_link_is_not_checked_as_another_file(project, rl, tmp_path):
+    """results/latest leads out of the project (a scratch directory shared with the runs): results/latest/../metrics.csv
+    is the scratch file, not the repository's results/metrics.csv that the same words name without the link. One reading
+    decides, and a path that does not read as a file of the project is refused, not passed by the other reading."""
+    delivered_once(project, rl)
+    wt = flow.worktree(project, "T-0002")
+    scratch = tmp_path / "shared" / "run42"
+    (scratch / "checkpoints").mkdir(parents=True)
+    (scratch / "metrics.csv").write_text("run42,0.2\n")
+    results = wt / "research" / "work" / "T-0002" / "results"
+    results.mkdir(parents=True)
+    (results / "metrics.csv").write_text("aggregate,0.8\n")
+    (results / "latest").symlink_to(scratch / "checkpoints")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "results and a link out of the project")
+    code, _, err = rl("task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "x", "--outputs",
+                      "research/work/T-0002/results/latest/../metrics.csv", who=R)
+    assert code == 1 and "no file of the project" in err and "results/latest/../metrics.csv" in err
+    assert task(project)["delivered_commit"] != flow.head(project, "T-0002")  # nothing was delivered
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "x", "--outputs",
+          "research/work/T-0002/results/metrics.csv", who=R))  # the repository's own file, by its own name
+
+
+def test_an_output_that_goes_up_after_a_link_inside_the_project_is_the_file_the_system_opens(project, rl):
+    delivered_once(project, rl)
+    wt = flow.worktree(project, "T-0002")
+    runs = wt / "research" / "work" / "T-0002" / "runs"
+    (runs / "run42" / "ckpt").mkdir(parents=True)
+    (runs / "run42" / "ckpt" / "step-1.pt").write_text("w\n")
+    (runs / "metrics.csv").write_text("all,0.5\n")
+    (wt / "research" / "work" / "T-0002" / "recent").symlink_to("runs/run42/ckpt")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "runs and a link to the latest checkpoints")
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "x", "--outputs",
+          "research/work/T-0002/recent/../../metrics.csv", who=R))
+    t = task(project)
+    assert [o["path"] for o in t["outputs"]] == ["research/work/T-0002/runs/metrics.csv"]
+    assert git(wt, "show", f"{t['delivered_commit']}:{t['outputs'][0]['path']}") == "all,0.5"
