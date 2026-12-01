@@ -156,6 +156,22 @@ def pin_info(project) -> dict:
     return info
 
 
+def old_entry(pin: str | None, last_build: str | None) -> str | None:
+    """The immutable entry of the build that last used the records (dist/.builds/<host>-<id>/plugins/smooth-research/bin/rl,
+    where scripts/build_plugins.py keeps every build), found from the pin that named it by a path of the layout it
+    was built in. A pin of an earlier layout leads, through the link that took its place, to the newest build: the one
+    this switch moves to. What a return points the pin at, since the pin's own path no longer leads to the old plugin
+    (review point 5). None when there is no such entry."""
+    if not pin or not last_build or last_build == "dev":
+        return None
+    parts = Path(pin).parts
+    for i in range(len(parts) - 1, 0, -1):
+        if parts[i] == "plugins" and i >= 2:
+            entry = Path(*parts[:i - 1]) / ".builds" / f"{parts[i - 1]}-{last_build}" / Path(*parts[i:])
+            return str(entry) if entry.is_file() else None
+    return None
+
+
 def plan_backup(project, version: int) -> Path:
     """The directory a backup is to go to: research/state/backups/schema-<n>-<time>-<pid>[-k], a name that is free (the
     caller holds the store's exclusive lock). Nothing is made: the switch record names it first, then make_backup makes
@@ -247,8 +263,10 @@ def begin(store, version: int, data_version: int | None = None) -> dict:
     build = upgrade.build()
     if record is None:
         info = pin_info(project)
+        last = upgrade.stored_meta(store).get("last_build")  # the plugin build that last used the records
         record = {"started": now_utc(), "from_schema": version, "backup": project.rel(plan_backup(project, version)),
-                  **info, "target": rl, "target_build": build, "format": RECORDS_FORMAT}
+                  **info, "last_build": last, "pin_entry": old_entry(info.get("pin"), last),
+                  "target": rl, "target_build": build, "format": RECORDS_FORMAT}
         write_record(project, record)  # the first durable step: the intention, with the name of the directory it goes to
     else:
         record = {**record, "target": rl, "target_build": build, "format": RECORDS_FORMAT,
@@ -259,7 +277,8 @@ def begin(store, version: int, data_version: int | None = None) -> dict:
             record = {**record, "earlier_backups": [*(record.get("earlier_backups") or []), record["backup"]],
                       "backup": project.rel(plan_backup(project, version))}
             write_record(project, record)
-        make_backup(project, version, {**{k: record.get(k) for k in ("pin", "pin_build", "pin_source")},
+        make_backup(project, version, {**{k: record.get(k) for k in ("pin", "pin_build", "pin_source", "last_build",
+                                                                     "pin_entry")},
                                        "target": rl, "target_build": build, "data_version": data_version},
                     into=project.abs(record["backup"]))
     write_record(project, record)
@@ -299,4 +318,6 @@ def describe(project, record: dict, last_build: str | None) -> str:
     if record.get("pin_build") and last_build and record["pin_build"] != last_build:
         text += (f"; that pin's build differs from the one that last used the project ({last_build}): rebuilt in "
                  "place, or the plugin moved")
+    if record.get("pin_entry"):
+        text += f"; to go back, point the pin at {record['pin_entry']} (the build that last used the project)"
     return text

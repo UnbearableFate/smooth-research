@@ -34,7 +34,8 @@ def test_a_missing_shared_file_is_said_to_be_missing(project, rl):
     assert re.search(r"constraints: \S+ \(not found\)", ok(rl("pack", who=S)))
 
 
-def test_an_output_of_a_task_the_work_depends_on_is_read_in_that_tasks_checkout(project, rl):
+def test_an_output_of_a_task_the_work_depends_on_is_the_delivered_file_and_its_checkout_copy_only_while_it_is_the_same(
+        project, rl):
     flow.dispatched(project, rl)
     for arm in ("single", "mean3"):
         flow.run_arm(project, rl, arm)
@@ -46,9 +47,19 @@ def test_an_output_of_a_task_the_work_depends_on_is_read_in_that_tasks_checkout(
           "research/work/T-0002/mean3-0.json", who="researcher-T-0002"))
     ok(rl("task", "create", "--kind", "execute", "--title", "after", "--experiment", "E-0001", "--depends-on", "T-0002",
           "--estimate", "0.02 cpu·h", who=S))  # T-0003 waits on T-0002, whose output is in T-0002's checkout
+    delivered = flow.head(project, "T-0002")
     pack = ok(rl("pack", who="researcher-T-0003"))
     mine = gitops.checkout_in(project.project, "T-0002") / "research/work/T-0002/mean3-0.json"
-    assert f"(in T-0002's checkout: {mine})" in pack and mine.is_file()
+    assert f"git show {delivered[:12]}:./research/work/T-0002/mean3-0.json" in pack  # what was delivered, by its commit
+    assert f"the same file in T-0002's checkout: {mine}" in pack and mine.is_file()
+    # the producer's worktree goes on (another analysis of the same output): its file is not what was delivered any more
+    mine.write_text('{"abs_error": 9.75}\n')
+    git(wt, "commit", "-qam", "redone")
+    later = ok(rl("pack", who="researcher-T-0003"))
+    assert f"git show {delivered[:12]}:./research/work/T-0002/mean3-0.json" in later
+    assert "the same file in T-0002's checkout" not in later and str(mine) not in later  # not offered as the delivered one
+    shown = git(wt, "show", f"{delivered[:12]}:./research/work/T-0002/mean3-0.json")
+    assert "9.75" not in shown  # and the command it gives reads the delivered file
 
 
 def test_a_decision_that_decides_several_hypotheses_of_the_chain_is_one_line_of_the_scientists_pack(project, rl):

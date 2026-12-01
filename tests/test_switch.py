@@ -656,3 +656,19 @@ def test_the_project_option_of_a_hook_is_the_project_the_handler_works_on(tmp_pa
     assert main(["--project", str(b), "hook", "session-start", "--host", "codex"]) == 0
     said = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
     assert f"Smooth Research project at {b.resolve()}" in said and str(a.resolve()) not in said
+
+
+def test_a_return_is_pointed_at_the_immutable_entry_of_the_build_that_last_used_the_records(tmp_path):
+    """Review point 5: a pin of the earlier dist layout leads, through the link that took the directory's place, to the
+    newest build; what the backup lists for the return is the entry of the build that last used the records."""
+    from smooth_research import switch
+    dist = tmp_path / "dist"
+    old = dist / ".builds" / "codex-f3123400969473a5-5f1ee448" / "plugins" / "smooth-research" / "bin"
+    old.mkdir(parents=True)
+    (old / "rl").write_text("#!/bin/sh\n")
+    pin = str(dist / "codex" / "plugins" / "smooth-research" / "bin" / "rl")  # the earlier layout's path
+    assert switch.old_entry(pin, "f3123400969473a5-5f1ee448") == str(old / "rl")
+    assert switch.old_entry(pin, "0000000000000000-00000000") is None  # that build is not kept: nothing is claimed
+    assert switch.old_entry(pin, None) is None and switch.old_entry(None, "f3123400969473a5-5f1ee448") is None
+    assert switch.old_entry(pin, "dev") is None  # a source checkout rolls forward with its commit: the backup lists that
+    assert switch.old_entry(str(tmp_path / "somewhere" / "rl"), "f3123400969473a5-5f1ee448") is None  # not of that layout

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import re
 import shutil
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ def copy_sources(tmp_path: Path) -> Path:
     repo.mkdir()
     for name in build_plugins.PACKAGE_FILES:
         if (REPO / name).is_file():
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO / name, repo / name)
     for name in (".claude-plugin", ".agents", "src", "plugin", "hosts"):
         shutil.copytree(REPO / name, repo / name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -211,3 +213,41 @@ def test_a_failure_to_swap_that_is_not_about_support_keeps_the_earlier_directory
     monkeypatch.undo()
     [new] = build_plugins.build(["claude"], out, repo)
     assert (out / "claude").resolve().name == f"claude-{new['build_id']}" and entry.is_file()
+
+
+def test_the_package_holds_the_configuration_reference_its_readme_and_its_upgrade_note_point_to(built):
+    out, results = built
+    for target in ("claude", "codex"):
+        plugin = out / target / "plugins" / "smooth-research"
+        assert (plugin / "docs" / "configuration.md").is_file()  # the README's link, and the steps of a return, are there
+        readme = (plugin / "README.md").read_text(encoding="utf-8")
+        assert "docs/configuration.md" in readme
+    with zipfile.ZipFile(next(out.glob("smooth-research-claude-*.zip"))) as bundle:
+        assert any(n.endswith("/docs/configuration.md") for n in bundle.namelist())  # and in the archive that is installed
+
+
+def test_the_directory_of_the_earlier_layout_is_moved_not_copied_so_a_process_in_it_goes_on_working(tmp_path):
+    """Review point 5: a shell whose working directory is the old plugin's folder (an installer, a user) still has it, and
+    its files, after the next build puts a link where it was."""
+    import os
+    import subprocess
+    repo, out = copy_sources(tmp_path), tmp_path / "dist"
+    [old] = build_plugins.build(["claude"], out, repo)
+    kept = out / ".builds" / f"claude-{old['build_id']}"
+    (out / "claude").unlink()
+    kept.rename(out / "claude")  # the earlier layout
+    (out / ".builds").rmdir()
+    plugin = out / "claude" / "plugins" / "smooth-research"
+    inode = (out / "claude").stat().st_ino
+    holder = subprocess.Popen(["sh", "-c", "echo ready; read line; ls bin/rl; test -d ."], cwd=plugin,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == "ready"
+    (repo / "src/smooth_research/store.py").write_text((repo / "src/smooth_research/store.py").read_text() + "\n")
+    build_plugins.build(["claude"], out, repo)
+    assert (out / "claude").is_symlink()
+    kept_old = out / ".builds" / f"claude-{old['build_id']}"
+    assert kept_old.stat().st_ino == inode  # the directory itself, not a copy
+    if Path("/proc/self/cwd").exists():  # where the process is now: in the directory, under its new name
+        assert os.readlink(f"/proc/{holder.pid}/cwd") == str(kept_old / "plugins" / "smooth-research")
+    out_text, _ = holder.communicate("go\n", timeout=30)
+    assert holder.returncode == 0 and out_text.strip() == "bin/rl", out_text  # its working directory and its files were there

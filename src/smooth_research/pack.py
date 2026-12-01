@@ -221,14 +221,24 @@ def source_lines(store: Store, h: dict) -> list[str]:
     return [f"  source: {where}{missing}" + (f" § {section}" if section else "")]
 
 
-def _output_where(store: Store, tid: str, path: str) -> str:
-    """An output of another task, as it can be read from here (design 12-01, G1): its path, and where the file is in that
-    task's own checkout when it is there now (what the task made is in its worktree, not in yours until it is merged)."""
+def _output_where(store: Store, tid: str, path: str, commit: str | None = None) -> str:
+    """An output of another task, as it can be read from here (design 12-01, G1; review point 5): the file of the commit
+    that task delivered, which stays what it was (git show <commit>:./<path>); and the file in that task's own checkout
+    only while it is the same file (its worktree goes on: more commits, another analysis, a removal)."""
+    if not commit:  # an older record that names no commit: where the file is now, as it was
+        try:
+            there = gitops.checkout_in(store.project, tid) / path
+        except RLError:
+            return path
+        return f"{path} (in {tid}'s checkout: {there})" if there.exists() else path
+    text = f"{path} (as delivered: git show {commit[:12]}:./{path}"
     try:
         there = gitops.checkout_in(store.project, tid) / path
+        if there.is_file() and gitops.same_file(store.project, commit, path, there):
+            text += f"; the same file in {tid}'s checkout: {there}"
     except RLError:
-        return path
-    return f"{path} (in {tid}'s checkout: {there})" if there.exists() else path
+        pass
+    return text + ")"
 
 
 def _worktree(store: Store, t: dict) -> str:
@@ -380,7 +390,7 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str]
                    + ("" if f["severity"] in ("medium", "high") else " (a low note: you may skip it)")
                    for f in r.get("findings") or [] if f["status"] in ("open", "draft", "rejected", "disputed")]
     deps = [f"{d['id']} {tx.require(d['id'])['title']}: " + ", ".join(
-        _output_where(store, d["id"], o["path"] if isinstance(o, dict) else o)
+        _output_where(store, d["id"], o["path"] if isinstance(o, dict) else o, tx.require(d["id"]).get("delivered_commit"))
         for o in tx.require(d["id"]).get("outputs") or [])
         for d in tx.out(t["id"], "depends_on")]
     compute = _compute(store)

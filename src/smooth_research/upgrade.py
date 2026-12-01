@@ -211,6 +211,17 @@ def same_source(last: str | None, current: str) -> bool:
     return bool(last) and last.split("-", 1)[0] == current.split("-", 1)[0]
 
 
+def _docs() -> str:
+    """Where the configuration reference is for this plugin: in its package when it is there (a plugin installed from
+    its archive has it beside its README), else its place in a source checkout."""
+    here = Path(__file__).resolve()
+    for root in (here.parents[2], here.parents[3]):
+        found = root / "docs" / "configuration.md"
+        if found.is_file():
+            return str(found)
+    return "docs/configuration.md"
+
+
 def notes(project, done: dict) -> list[str]:
     """What a command that upgraded the records when it opened them tells (store.upgraded): the copy of the old ones,
     and for a switch to the new records library what changes for the sessions and the observer that run on the older
@@ -221,7 +232,8 @@ def notes(project, done: dict) -> list[str]:
         out.append("the records now need LatticeDB 0.18, which the older plugins cannot open: the project runs on "
                    "this plugin from now on (research/state/rl). A session of an older plugin forwards to it; an "
                    "observer (rl watch) of an older plugin stops at its next beat, and rl resume starts a new one. "
-                   "Going back to the old plugin means restoring the copy (docs/configuration.md, Upgrading)")
+                   f"Going back to the old plugin means restoring the copy ({_docs()}, Upgrading: the steps, "
+                   "and what the copy lists to point the pin at)")
     return out
 
 
@@ -232,6 +244,16 @@ def _stored(store: "Store", until: float | None = None) -> tuple[int | None, int
         meta = Tx(txn, False, "upgrade").meta()
     version, data = meta.get("schema_version"), meta.get("data_version")
     return (version if isinstance(version, int) else None), (data if isinstance(data, int) else None)
+
+
+def stored_meta(store: "Store", until: float | None = None) -> dict:
+    """The Meta record of the records as they stand now, read only (what a switch notes of the plugin that last used them)."""
+    from .store import Tx
+    try:
+        with store._open(write=False, until=until) as db, db.read() as txn:
+            return Tx(txn, False, "upgrade").meta()
+    except Exception:  # noqa: BLE001 -- what a note needs is never a reason to stop the switch it is for
+        return {}
 
 
 def _stored_version(store: "Store") -> int | None:

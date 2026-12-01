@@ -82,17 +82,52 @@ def init_config(root: Path) -> dict:
             "warnings": project.warnings, "summary": "\n".join(lines), "next": nxt}
 
 
-def set_title(root: Path, title: str) -> None:
+def set_title(root: Path, title: str) -> str | None:
     """rl start --title: the project's name on the research page, kept in the configuration as its `title` key (design
-    12-01, H9). A title line of the file is replaced, else one is added; the rest of the file (its comments too) stays."""
+    12-01, H9). The top-level `title` entry (all the lines of its value: a folded or block scalar goes on over several)
+    is replaced, else one is added before a document end marker or at the end; the rest of the file (its comments too)
+    stays. What is written is checked first: read back, the configuration must be what it was with the title set, and
+    when it is not (or the file cannot be read as it is) nothing is written and the answer says so: the research starts
+    all the same, and the title is for the user to set (review point 5). None when the title is set."""
     import json
     import re
+
+    import yaml
     path = root / CONFIG_NAME
     text = path.read_text(encoding="utf-8") if path.exists() else ""
+    here = f"the title was not set in {CONFIG_NAME}"
+    try:
+        before = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        return f"{here}: the file cannot be read as it is ({' '.join(str(exc).split())[:150]}); set `title:` by hand"
+    if not isinstance(before, dict):
+        return f"{here}: it is not a mapping; set `title:` by hand"
     line = f"title: {json.dumps(title, ensure_ascii=False)}"
-    found = re.subn(r"(?m)^title:.*$", lambda _: line, text, count=1)
-    atomic_write(path, (found[0] if found[1] else text.rstrip("\n") + ("\n" if text else "") + line + "\n").encode("utf-8"),
-                 shared=True)
+    lines = text.split("\n")
+    first = next((i for i, x in enumerate(lines) if re.match(r"title\s*:", x)), None)
+    if first is not None:
+        last = first + 1  # the lines of its value: indented, or empty, up to the next entry, comment or marker
+        while last < len(lines) and (lines[last] == "" or lines[last][:1] in (" ", "\t")):
+            last += 1
+        while last > first + 1 and lines[last - 1] == "":
+            last -= 1
+        new = lines[:first] + [line] + lines[last:]
+    else:
+        end = next((i for i, x in enumerate(lines) if re.fullmatch(r"\.\.\.\s*", x)), None)
+        if end is not None:
+            new = lines[:end] + [line] + lines[end:]
+        else:
+            body = text.rstrip("\n")
+            new = ([*body.split("\n"), line] if body else [line]) + [""]
+    candidate = "\n".join(new)
+    try:
+        after = yaml.safe_load(candidate) or {}
+    except yaml.YAMLError:
+        after = None
+    if after != {**before, "title": title}:
+        return f"{here}: the file could not be changed safely; set `title:` by hand"
+    atomic_write(path, candidate.encode("utf-8"), shared=True)
+    return None
 
 
 def start_project(project: Project, plan: str | None = None, title: str | None = None) -> dict:
@@ -100,9 +135,11 @@ def start_project(project: Project, plan: str | None = None, title: str | None =
     A new project starts from its plan; a started one keeps the plan it holds (a different one is refused)."""
     root = project.root
     ensure_layout(project)
+    title_warning = None
     if title and title.strip() and project.config.get("title") != title.strip():  # asked for: kept in the configuration
-        set_title(root, title.strip())
-        project.config["title"] = title.strip()
+        title_warning = set_title(root, title.strip())
+        if title_warning is None:
+            project.config["title"] = title.strip()
     created = not project.db_path.exists()
     if created and not plan:
         raise RLError("INVALID", "a new project starts from its plan: rl start --plan <plan.md>")
@@ -153,6 +190,7 @@ def start_project(project: Project, plan: str | None = None, title: str | None =
         tx.event("project.init" if created else "project.reinit", None, f"plan {plan_ref}; {env_line}")
     warn = [] if not plan or str(plan).lower().endswith((".md", ".markdown")) else \
         [f"{plan} is not a Markdown file: it was sealed as it is"]
+    warn += [title_warning] if title_warning else []
     return {"project": str(root), "created": created, "plan_ref": plan_ref, "warnings": project.warnings + warn,
             "summary": (f"{'started' if created else 'already started'} {root}"
                         + (f"; plan {plan_ref} ({project.rel(project.plan_path)})" if plan_ref else "; no plan yet")

@@ -30,11 +30,18 @@ def test_a_param_that_is_not_name_value_is_a_usage_error_before_anything_runs(pr
     assert spec["params"] == {"a": "b=c", "x": " y "}  # the value is what follows the first =
 
 
-def test_a_reader_that_closes_the_pipe_is_no_error(project):
-    code = "import sys\nfrom smooth_research.cli import main\nsys.exit(main(['status']))\n"
-    done = subprocess.run(f"{sys.executable} -c \"{code}\" | true", shell=True, cwd=project.project.root,
-                          capture_output=True, text=True, timeout=60)
-    assert "Traceback" not in done.stderr and "unexpected error" not in done.stderr, done.stderr
+def test_a_reader_that_closes_the_pipe_is_no_error_and_the_command_that_wrote_exits_0(project):
+    """The writer's own exit code, as a script with pipefail reads it (a command that succeeded is not run again because
+    its reader left): for a long output and for one short enough to be written only when it is flushed."""
+    for argv, writes in (("['status']", False), ("['upgrade', '--note', 'pipe probe']", True)):
+        code = f"import sys\nfrom smooth_research.cli import main\nsys.exit(main({argv}))\n"
+        done = subprocess.run(["bash", "-c", f"set -o pipefail; {sys.executable} -c \"{code}\" | head -n 0; "
+                                             "echo \"writer=${PIPESTATUS[0]}\""],
+                              cwd=project.project.root, capture_output=True, text=True, timeout=60)
+        assert "writer=0" in done.stdout, (argv, done.stdout, done.stderr)
+        assert "Traceback" not in done.stderr and "unexpected error" not in done.stderr and "Exception ignored" not in done.stderr, done.stderr
+    with project.read() as tx:
+        assert len([e for e in tx.events("project.adjusted") if "pipe probe" in (e.get("summary") or "")]) == 1  # once
 
 
 @pytest.fixture

@@ -10,7 +10,8 @@ as {{rl}} in skills and agents are filled per host. Only the standard library is
 Every build lives in a directory of its own, dist/.builds/<host>-<build id>/, that is never changed once made, and
 dist/<host> is a symbolic link to the current one, replaced atomically: a project's pin (research/state/rl) names
 the build itself, not a path whose content changes under it. Old builds are not deleted (a project may still use
-one, a rollback may need it, a printed job script may name it).
+one, a rollback may need it, a printed job script may name it); the directory of the earlier layout is moved there
+itself, not copied, so that whoever has it open or as a working directory goes on working.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ REPO = Path(__file__).resolve().parents[1]
 NAME = "smooth-research"
 HOSTS = {"claude": ".claude-plugin/plugin.json", "codex": ".codex-plugin/plugin.json"}
 CATALOGS = {"claude": ".claude-plugin/marketplace.json", "codex": ".agents/plugins/marketplace.json"}
-PACKAGE_FILES = ("pyproject.toml", "uv.lock", ".python-version", "README.md")
+PACKAGE_FILES = ("pyproject.toml", "uv.lock", ".python-version", "README.md", "docs/configuration.md")
 IGNORED = {"__pycache__", ".venv", ".DS_Store", ".pytest_cache"}
 PLACEHOLDER = re.compile(r"\{\{[a-z_]+\}\}")
 
@@ -187,8 +188,9 @@ def _link(output: Path, target: str, build_dir: Path) -> None:
     temp.symlink_to(os.path.relpath(build_dir, output))
     try:
         if link.exists() and not link.is_symlink():  # the earlier layout
+            kept = _kept_name(output, target, link)  # (read while it is still the entry)
             if _exchange(temp, link):
-                shutil.rmtree(temp)  # the earlier directory, now at the temporary name
+                _keep(temp, kept)  # the earlier directory, now at the temporary name
                 return
             aside = output / f".{target}.earlier-{os.getpid()}"
             os.rename(link, aside)
@@ -197,12 +199,43 @@ def _link(output: Path, target: str, build_dir: Path) -> None:
             except OSError:
                 os.rename(aside, link)  # the entry is back as it was
                 raise
-            shutil.rmtree(aside)
+            _keep(aside, kept)
             return
         os.replace(temp, link)
     except BaseException:
         temp.unlink(missing_ok=True)
         raise
+
+
+def _kept_name(output: Path, target: str, old: Path) -> Path | None:
+    """The build directory the earlier layout's directory is, by the build id its BUILD.json holds."""
+    try:
+        return output / BUILDS / f"{target}-{json.loads((old / 'BUILD.json').read_text(encoding='utf-8'))['build_id']}"
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _keep(old: Path, kept: Path | None) -> None:
+    """The earlier directory itself, not a copy of it, becomes the build directory it is: whoever has it open or as its
+    working directory (an installer, a shell in the plugin's folder) goes on working, and its files are what they
+    were. The copy that was made of it before (_adopt) is replaced by it. Without a name for it, or when that cannot
+    be done, it is removed, as a copy of it is kept."""
+    if kept is None:
+        shutil.rmtree(old, ignore_errors=True)
+        return
+    copy = None
+    try:
+        if kept.exists():
+            copy = kept.with_name(f".{kept.name}.copy-{os.getpid()}")
+            os.rename(kept, copy)
+        os.rename(old, kept)
+    except OSError:
+        if copy is not None and not kept.exists():
+            os.rename(copy, kept)  # the copy is back where it was
+            copy = None
+        shutil.rmtree(old, ignore_errors=True)
+    if copy is not None:
+        shutil.rmtree(copy, ignore_errors=True)
 
 
 def _adopt(output: Path, target: str) -> None:

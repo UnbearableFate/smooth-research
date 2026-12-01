@@ -1338,7 +1338,11 @@ def main(argv: list[str] | None = None) -> int:
     launch.take_arrived()  # the bin/rl that forwarded here: read once, inherited by no child process
     args = build_parser().parse_args(argv)
     try:
-        return _main(args)
+        code = _main(args)
+        # a short output is written when it is flushed, not when it is printed: a reader that went away is met here, where it
+        # is no error, and not at the interpreter's exit, which would turn a command that succeeded into exit 120
+        sys.stdout.flush()
+        return code
     except BrokenPipeError:  # whoever reads our output went away (rl status | head): what was written stays written
         try:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # (the flush at exit would meet it again)
