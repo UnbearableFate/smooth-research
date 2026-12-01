@@ -229,7 +229,7 @@ def test_a_switch_killed_at_any_step_goes_on_from_the_same_backup_and_original_p
         if die in ("after-pin", "before-commit"):
             assert (state / "rl").read_text().strip() == first  # the pin already names the new build
         if die == "after-record":
-            assert (root / named_before).is_dir() and not (root / named_before / "backup.json").exists()  # reserved
+            assert not (root / named_before).exists()  # named by the record, not made yet: the record is the first step
     if die == "before-marker":  # committed: the records are 9, the record waits for its last step
         assert (state / "switch.json").exists() and not (state / "rl-format").exists()
     # the next command, run by another build, completes it
@@ -547,3 +547,113 @@ def test_two_first_starts_make_one_project_and_the_second_goes_on_with_it(tmp_pa
     done = research.start_project(project, str(root / "plan.md"), "mine")
     assert done["created"] is False and "already started" in done["summary"]
     assert meta(root)["title"] == "the other" and len(events(root, "project.reinit")) == 1
+
+
+def test_two_starts_with_different_plans_one_wins_and_the_other_is_refused_before_it_records_its_own(tmp_path, monkeypatch):
+    """Review 1 round 2: the plan is checked where it is registered, under the lock, against the start's own file; the
+    loser must not leave its source on a plan it did not seal."""
+    from smooth_research import documents, research
+    from smooth_research.project import Project, load_config
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.md").write_text("# plan A\n")
+    (root / "b.md").write_text("# plan B\n")
+    research.init_config(root)
+    project = Project(root.resolve(), load_config(root.resolve()))
+    real_prepare = documents.prepare
+    state = {"first": True}
+
+    def prepare_after_the_other_start_finished(project_, path, doc_type):
+        if state.pop("first", None):  # this start copied its plan to docs/plan.md; the other one then copied its own over it,
+            (root / "docs").mkdir(exist_ok=True)  # and sealed it and recorded it, before this one went on
+            (root / "docs" / "plan.md").write_text("# plan A\n")
+            research.start_project(project, str(root / "a.md"), "p")
+        return real_prepare(project_, path, doc_type)  # this one now reads the shared snapshot, which is plan A
+    monkeypatch.setattr(documents, "prepare", prepare_after_the_other_start_finished)
+    with pytest.raises(RLError) as exc:
+        research.start_project(project, str(root / "b.md"), "p")
+    assert exc.value.code == "CONFLICT" and "already holds a different plan" in exc.value.message
+    m = meta(root)
+    assert m["plan_source"].endswith("a.md")  # the winner's file is the recorded source, with the winner's content sealed
+    with Store(find_project(str(root)), "test").read() as tx:
+        assert (root / tx.require(m["plan_ref"], "DocRevision")["object_path"]).read_text() == "# plan A\n"
+
+
+def test_a_choice_of_the_rl_interrupted_by_ctrl_c_leaves_the_pin_as_written(tmp_path, monkeypatch):
+    from latticedb import Transaction
+    root = tmp_path / "restored"
+    snapshot.restore(str(FIXTURES / "projects/schema-9"), str(root))
+    project = find_project(str(root))
+    a, b = plugin(tmp_path / "a", "aaaa-1"), plugin(tmp_path / "b", "bbbb-1")
+    launch.write_pin(project, a)
+    store = Store(project, "test")
+    real = Transaction.commit
+
+    def committed_then_interrupted(self):
+        real(self)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(Transaction, "commit", committed_then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        launch.choose(store, b, "chosen by a test")
+    monkeypatch.setattr(Transaction, "commit", real)
+    assert launch.read_pin(project) == (b, None)  # recorded and standing: not put back to a
+    assert [e["summary"] for e in events(root, "project.rl")][-1].startswith(f"the project runs on {b}")
+
+
+def test_a_pin_another_command_replaced_with_the_same_line_is_not_put_back(tmp_path, monkeypatch):
+    root = tmp_path / "restored"
+    snapshot.restore(str(FIXTURES / "projects/schema-9"), str(root))
+    project = find_project(str(root))
+    a, b = plugin(tmp_path / "a", "aaaa-1"), plugin(tmp_path / "b", "bbbb-1")
+    launch.write_pin(project, a)
+    store = Store(project, "test")
+    real_event = type(store).write
+
+    def fails_after_another_wrote_the_same_pin(self, timeout=None):
+        class Ctx:
+            def __enter__(inner):
+                inner.cm = real_event(self, timeout)
+                inner.tx = inner.cm.__enter__()
+                real_tx_event = inner.tx.event
+
+                def event(*args, **kwargs):
+                    launch.write_pin(project, b)  # the other command writes the very same line, a new file
+                    raise OSError(28, "No space left on device")
+                inner.tx.event = event
+                return inner.tx
+
+            def __exit__(inner, *exc):
+                return inner.cm.__exit__(*exc)
+        return Ctx()
+    monkeypatch.setattr(type(store), "write", fails_after_another_wrote_the_same_pin)
+    with pytest.raises(OSError):
+        launch.choose(store, b, "chosen by a test")
+    assert launch.read_pin(project) == (b, None)  # the other command's pin is not undone
+
+
+def test_a_hook_says_why_the_records_cannot_be_used_when_the_library_is_not_the_locked_one(project, monkeypatch):
+    """Review 1 round 2: a hook that met an ENGINE error used to end with {} or the plain welcome, so a session that was
+    never bound or handed anything left no trace of why. It stays exit 0 and never blocks, and says it."""
+    import latticedb
+    from smooth_research import hooks
+    monkeypatch.setenv("SMOOTH_RESEARCH_SESSION", "coordinator")
+    monkeypatch.setattr(switch, "_engine_ok", False)
+    monkeypatch.setattr(latticedb, "version", lambda: "0.15.0")
+    event = json.dumps({"cwd": str(project.project.root), "session_id": "host-1", "prompt": "hello"})
+    for handler in (hooks.stop, hooks.user_prompt):
+        out = handler("claude", event)
+        assert "systemMessage" in out and "loaded LatticeDB 0.15.0" in out["systemMessage"] and "decision" not in out
+    start = hooks.session_start("claude", event)["hookSpecificOutput"]["additionalContext"]
+    assert "loaded LatticeDB 0.15.0" in start and "You are the session coordinator" in start
+
+
+def test_the_project_option_of_a_hook_is_the_project_the_handler_works_on(tmp_path, monkeypatch, capsys):
+    """Review 1 round 2: bin/rl chose the pin and the environment for --project; the handler used the event's folder."""
+    import io
+    a, b = tmp_path / "a", tmp_path / "b"
+    for root in (a, b):
+        snapshot.restore(str(FIXTURES / "projects/schema-9"), str(root))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": str(a)})))
+    assert main(["--project", str(b), "hook", "session-start", "--host", "codex"]) == 0
+    said = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert f"Smooth Research project at {b.resolve()}" in said and str(a.resolve()) not in said

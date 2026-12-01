@@ -122,8 +122,15 @@ def start_project(project: Project, plan: str | None = None, title: str | None =
             shutil.copyfile(source, snapshot)
         prep = documents.prepare(project, snapshot, "plan")
     with store.write() as tx:
-        plan_ref = documents.register(tx, prep, documents.PROJECT) if prep else tx.meta().get("plan_ref")
-        if prep:
+        held = tx.meta().get("plan_ref")  # the project may hold a plan by now (another start made the records meanwhile)
+        if prep and held:
+            sealed = tx.require(held, "DocRevision")["digest"]
+            if sealed != digest_file(source):  # this start's own file, not what the shared snapshot holds now
+                raise RLError("CONFLICT", f"the project already holds a different plan ({held}); a new direction comes "
+                                          "as another document: rl tree prompt --from <document>")
+        plan_ref = held if prep and held else documents.register(tx, prep, documents.PROJECT) if prep else \
+            tx.meta().get("plan_ref")
+        if prep and not held:
             tx.set_meta(plan_ref=plan_ref, plan_source=str(Path(plan).expanduser().resolve()))
         tx.event("project.init" if created else "project.reinit", None, f"plan {plan_ref}; {env_line}")
     warn = [] if not plan or str(plan).lower().endswith((".md", ".markdown")) else \

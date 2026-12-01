@@ -23,6 +23,7 @@ from importlib import resources
 from . import gitops, inbox, tree
 from .project import agents_value
 from .research import children, parent_of
+from .runs import executing
 from .schema import TASK_DONE
 from .store import Store, Tx
 from .usage_view import task_usage_short
@@ -65,7 +66,7 @@ def _step(tx: Tx, t: dict, decisions: dict[str, list[dict]]) -> str:
         return "设计中"
     atts = [a for r in tx.all("Run", task_id=k["id"]) for a in tx.all("Attempt", run_id=r["id"])]
     ended = [a for a in atts if a["execution_state"] == "ended"]
-    running = [a for a in atts if a["execution_state"] != "ended"]
+    running = [a for a in atts if executing(a)]
     if running:
         end = max((a.get("expected_end") or "" for a in running), default="")
         return f"运行 {len(ended)}/{len(atts)}" + (f"，预计 {end[11:16]} UTC 结束" if end else "")
@@ -241,11 +242,10 @@ def render(store: Store) -> str:
         if t["kind"] != "hypothesis" or t["state"] in TASK_DONE:
             continue
         target = ", ".join(c["targets"][t["id"]])
-        kid_items = [i for i in c["items"] if i.subject == t["id"] or c["part"].get(i.subject) == t["id"]]
-        who = kid_items[0] if kid_items else None
-        overdue = any(i.type == "timeout" and i.subject == t["id"] for i in c["items"])
+        kid_items = [i for i in inbox.work(c["items"]) if i.subject == t["id"] or c["part"].get(i.subject) == t["id"]]
+        who = kid_items[0] if kid_items else None  # an item that only reports (a worktree to clean up) is nobody's turn
         now_rows.append(
-            f"<tr{' class=\"late\"' if overdue else ''}><td class=\"mono\">{esc(t['id'])}</td><td>{esc(target)}</td>"
+            f"<tr><td class=\"mono\">{esc(t['id'])}</td><td>{esc(target)}</td>"
             f"<td>{esc(c['steps'].get(t['id']))}</td><td>{esc(who.to if who else '等别人或外部事件')}</td>"
             f"<td class=\"since\" data-since=\"{esc(_iso_ms(who.since if who else t.get('released_at')))}\"></td>"
             f"<td>{esc(c['usage'].get(t['id']))}</td></tr>")

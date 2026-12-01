@@ -638,9 +638,9 @@ def _wake(store: Store, name: str, open_it: bool) -> str:
             return f"{name}: being started by another command; it reads its pack when it is up"
         if s is None:
             with store.read() as tx:
-                items = inbox.work(inbox.for_recipient(tx, store.project.config, name))
+                items = inbox.has_work(inbox.for_recipient(tx, store.project.config, name))
             if not items:
-                return f"{name}: no work waits on it"
+                return f"{name}: no work waits on it"  # (a notice to stop is for a session that lives: C4)
             if not open_it:
                 return f"{name}: has work but no open session (rl session open {name})"
             return open_session(store, name, items)
@@ -712,7 +712,7 @@ def undelivered(tx: Tx, config: dict, name: str) -> list[inbox.Item]:
     told nothing that counts: a conversation that is not there took none of it up, so everything that waits is
     undelivered (design 2026-12-01, B1)."""
     told = {} if agent_gone_last(tx, name) else (latest_row(tx, name) or {}).get("told") or {}
-    return [i for i in inbox.work(inbox.for_recipient(tx, config, name)) if i.key() not in told]
+    return [i for i in inbox.has_work(inbox.for_recipient(tx, config, name)) if i.key() not in told]
 
 
 def open_session(store: Store, name: str, items: list[inbox.Item] | None = None,
@@ -961,6 +961,6 @@ def rows(store: Store) -> list[str]:
             lines.append(f"{s['name']} {s['entry']} {where} since "
                          f"{(s.get('created_at') or '')[:16]}{on}{todo}{ask}{done}")
         names = {s["name"] for s in opened}
-        idle = sorted({i.to for i in items if i.to not in names and i.to != "user"})
+        idle = sorted({i.to for i in inbox.has_work(items) if i.to not in names and i.to != "user"})
     lines += [f"{n}: has work, no open session (rl session open {n})" for n in idle]
     return lines or ["no sessions"]

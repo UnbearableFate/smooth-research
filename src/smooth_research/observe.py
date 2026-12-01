@@ -94,6 +94,11 @@ def limits(store: Store, opened: list[dict], by_to: dict[str, list[inbox.Item]])
             out.append(said)
         if name in state:
             stopped.add(name)
+    live = {s["name"] for s in opened}
+    for name in [n for n in state if n not in live]:  # a session closed while it was limited: its state is of that one
+        state.pop(name)  # (a new session of the name starts with none; it would show as unknown once it went stale)
+    for name in [n for n in recovered if n not in live]:
+        recovered.pop(name)
     _save(store, LIMITS, {**state, **({RECOVERED: recovered} if recovered else {})})
     return out, stopped
 
@@ -244,10 +249,19 @@ def health(store: Store, opened: list[dict], by_to: dict[str, list[inbox.Item]],
         load = os.getloadavg()[0]
     except OSError:
         load = None
-    before = old.get("bands") or {}
+    reminded = {k: int(v) for k, v in (old.get("reminded") or old.get("bands") or {}).items()}  # the band each was told of
     bands = {d["device"]: d["band"] for d in found}
-    worse = [d for d in found if d["band"] > int(before.get(d["device"], 0))]
-    _save(store, HEALTH, {"at": now_utc(), "disks": found, "load": load, "cores": os.cpu_count(), "bands": bands})
+    config = store.project.config
+    min_gb, min_percent = agents_value(config, "disk_min_gb"), agents_value(config, "disk_min_percent")
+    worse = [d for d in found if d["band"] > reminded.get(d["device"], 0)]
+    for d in found:  # told of a band again only after the space is back above the line by a margin (a device that
+        # moves up and down across it is not told at every step): both the space and the share, 10% over the minimum
+        if d["band"] == 0 and d["free_gb"] > 1.1 * min_gb and d["percent"] > 1.1 * min_percent:
+            reminded.pop(d["device"], None)
+    for d in worse:
+        reminded[d["device"]] = d["band"]
+    _save(store, HEALTH, {"at": now_utc(), "disks": found, "load": load, "cores": os.cpu_count(), "bands": bands,
+                          "reminded": reminded})
     if not worse:
         return []
     line = "low disk: " + "; ".join(_disk(d) for d in worse)

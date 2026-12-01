@@ -1,7 +1,8 @@
 """Sessions and the observer against a fake herdr (design 2026-11-27, 3.2, 3.3): a session's record follows its
 agent (bound again when herdr renumbered it, ended when its agent is gone, opened again by the next command that has
 work for it); nothing is done to a pane or tab another agent holds; the observer notes dialogs and redraws the page,
-and opens, claims and closes nothing. The FakeHerdr here is shared with test_handoff.py."""
+opens the session of a recipient whose work did not reach it (test_observer_opens.py), and claims and closes nothing. The
+FakeHerdr here is shared with test_handoff.py."""
 
 import json
 import re
@@ -115,7 +116,7 @@ def test_a_gone_agent_ends_its_record_and_the_next_command_for_it_opens_it_again
     flow.approved(project, rl)  # release opened the scientist
     first = opened(project)[S]
     del fake.agents[first["herdr_pane"]]
-    watch.beat(project)  # the observer opens nothing
+    watch.beat(project)  # the item is not two beats old yet: the observer opens nothing so soon
     assert not [c for c in fake.calls if c[:2] == ("agent", "start")][1:]
     flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "which arm first?", who="coordinator"))
     again = opened(project)[S]

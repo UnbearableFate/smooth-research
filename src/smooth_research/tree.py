@@ -703,9 +703,19 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
                    "the main hypothesis calls for them")
     if not words:
         nxt.append("the user has not approved it (flagged unapproved): show them the tree (rl view) before releasing")
-    if actor.role == "tree":  # the coordinator schedules: it is told (its item tree-recorded)
-        nxt = ["tell the user the tree is recorded and the coordinator schedules its hypotheses now; your work is "
-               "done: end your turn (the coordinator closes this session once the user is done with it)"]
+    if actor.role == "tree":  # the coordinator schedules what is active (its item tree-recorded) or has candidates to choose
+        active = any(starts_active(h) for _, _, h in made)
+        if active:
+            what = "the coordinator schedules its hypotheses now"
+        elif doubted:
+            what = (f"no hypothesis is active: {', '.join(f'{h} ({lack})' for h, lack in doubted)} wait for the user's "
+                    "decision on the doubt (the user is asked; the coordinator records what they say); nothing is "
+                    "scheduled before that")
+        else:
+            what = ("no hypothesis is active: the coordinator chooses which candidate to test (it has an item for each) "
+                    "and makes its task")
+        nxt = [f"tell the user the tree is recorded and {what}; your work is done: end your turn (the coordinator "
+               "closes this session once the user is done with it)"]
         if not words:
             nxt.insert(0, "the user has not approved it (flagged unapproved): show them the tree (rl view)")
     return {"id": dec, "approval": rq, "hypotheses": [hid for _, hid, _ in made], "wake": ["coordinator"],

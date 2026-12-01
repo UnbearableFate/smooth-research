@@ -202,15 +202,21 @@ def _earlier(project) -> bytes | None:
         return None
 
 
-def put_back(project, earlier: bytes | None, wrote: bytes) -> None:
-    """The pin as it was (no file if there was none), after a transaction that should have recorded its change did not
-    commit: only when it still is what this call wrote. A call that never wrote it (the store stayed busy: another
-    command holds the lock and chooses meanwhile) puts nothing back, and does not undo the one that succeeded."""
-    from .util import atomic_write
+def _identity(project) -> tuple[int, int] | None:
+    """Which file the pin is, not what it holds: two commands that write the same line write two files."""
     try:
-        if pin_path(project).read_bytes() != wrote:
-            return
+        st = pin_path(project).stat()
     except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns
+
+
+def put_back(project, earlier: bytes | None, wrote: tuple[int, int] | None) -> None:
+    """The pin as it was (no file if there was none), after a transaction that should have recorded its change failed:
+    only while the pin is still the very file this call wrote. A call that never wrote it (the store stayed busy), or one
+    whose pin another command replaced meanwhile (even with the same line), puts nothing back."""
+    from .util import atomic_write
+    if wrote is None or _identity(project) != wrote:
         return
     if earlier is None:
         pin_path(project).unlink(missing_ok=True)
@@ -220,10 +226,13 @@ def put_back(project, earlier: bytes | None, wrote: bytes) -> None:
 
 def choose(store, rl: str, because: str, only_unusable: bool = False) -> str | None:
     """The project runs on rl from now on: the pin and a project.rl event in one write transaction, so a pin
-    change is always recorded, and put back when the transaction does not commit. only_unusable: only when there is no
-    usable choice (read again under the lock). Returns what the event said, None when nothing was changed."""
+    change is always recorded, and put back when the transaction fails. Only an error (an Exception) puts it back: an
+    interrupt (Ctrl-C) may have come after the commit, when the choice is recorded and standing: then the pin stays as
+    written (at worst an event is missing, which is a record lacking, not a pin that contradicts the record).
+    only_unusable: only when there is no usable choice (read again under the lock). Returns what the event said, None
+    when nothing was changed."""
     project = store.project
-    wrote: list[bytes] = []
+    wrote: list[tuple[int, int] | None] = []
     earlier = _earlier(project)
     try:
         with store.write() as tx:
@@ -235,9 +244,9 @@ def choose(store, rl: str, because: str, only_unusable: bool = False) -> str | N
                     + (f"; before: {before}" if before and before != rl else "")
                     + (f"; its earlier choice was not usable: {why}" if why else ""))
             write_pin(project, rl)
-            wrote.append((rl + "\n").encode())
+            wrote.append(_identity(project))
             tx.event("project.rl", None, note)
-    except BaseException:
+    except Exception:
         if wrote:
             put_back(project, earlier, wrote[0])
         raise

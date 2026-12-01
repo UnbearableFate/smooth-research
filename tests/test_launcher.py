@@ -349,7 +349,7 @@ def test_a_plugin_reached_through_a_link_names_the_build_itself_not_the_link(lab
 def old_launcher(lab, name: str, build: str) -> str:
     """A plugin of 0.7.0's kind: its launcher declares no storage format (format 1)."""
     rl = lab.plugin(name, build)
-    Path(rl).write_text(Path(rl).read_text().replace("records_format=2", "# no declaration: 0.7.0"))
+    Path(rl).write_text(Path(rl).read_text().replace("records_format=2", "records_format=1"))  # (0.7.0 declared none: 1)
     return rl
 
 
@@ -362,8 +362,10 @@ def test_a_switch_under_way_is_not_forwarded_to_the_old_pin_and_no_project_envir
     lab.records()  # format 1: no marker
     lab.pin(old)
     lab.own_env(engine="0.15.0")
-    (lab.project / "research/state/switch.json").write_text("{}")
-    _, [ran] = lab.run(this, "status")
+    journal = lab.project / "research/state/switch.json"
+    journal.write_text(json.dumps({"backup": "research/state/backups/x", "pin": old, "target": this,
+                                   "target_build": "aaaa-1"}, indent=1, sort_keys=True))
+    _, [ran] = lab.run(this, "status")  # the switch is this plugin's own: it goes on with it, here
     assert ran["rl"] == this and ran["arrived"] == "" and ran["env"] == "plugin"
     assert lab.uv_calls() == []
     lab.records(marker=2)  # the marker is written, the record is not deleted yet
@@ -371,7 +373,7 @@ def test_a_switch_under_way_is_not_forwarded_to_the_old_pin_and_no_project_envir
     lab.own_env()
     _, [ran] = lab.run(this, "status")
     assert ran["env"] == "plugin" and lab.uv_calls() == []
-    (lab.project / "research/state/switch.json").unlink()  # finished: the project's environment serves again
+    journal.unlink()  # finished: the project's environment serves again
     _, [ran] = lab.run(this, "status")
     assert ran["env"] == "project"
 
@@ -425,6 +427,8 @@ def test_the_first_hook_after_a_switch_runs_on_the_plugin_environment_while_the_
     while time.monotonic() < deadline and not any(c[0] == "add" for c in lab.uv_calls()):
         time.sleep(0.05)
     assert any(c[0] == "add" for c in lab.uv_calls())  # and the update goes on in the background
+    while time.monotonic() < deadline and not (lab.project / ".venv/.smooth-research-deps").exists():
+        time.sleep(0.05)  # (it has finished when it has stamped the environment)
     # with no plugin environment either, the host gets the notice and the exit 0 it always got
     shutil.rmtree(lab.home / "env-aaaa-1")
     shutil.rmtree(lab.project / ".venv")
@@ -454,3 +458,86 @@ def test_without_uv_a_command_that_needs_the_project_environment_updated_runs_on
     done, lines = lab.run(this, "status", PATH=str(bin_dir))
     assert done.returncode == 0 and where(lines) == "plugin"
     assert "needs uv" in done.stderr and "runs on the plugin's environment" in done.stderr
+
+
+def test_a_switch_under_way_goes_to_the_rl_that_started_it_from_every_launcher_and_the_path_link(lab, tmp_path):
+    """Review 1 round 2, high 1: with a switch record, the pin is not the answer and the host's installed plugin is not
+    either (an old one would write the records after the backup): the record's target is."""
+    starter, other, old = lab.plugin("starter", "ssss-1"), lab.plugin("other", "oooo-2"), old_launcher(lab, "old", "oooo-1")
+    lab.records()
+    lab.pin(old)
+    (lab.project / "research/state/switch.json").write_text(json.dumps(
+        {"backup": "x", "pin": old, "target": starter, "target_build": "ssss-1"}, indent=1, sort_keys=True))
+    _, [ran] = lab.run(other, "status")
+    assert ran["rl"] == starter and ran["arrived"] == other  # forwarded to the one that goes on with it
+    bin_dir = tmp_path / "bin"
+    env = {"SMOOTH_RESEARCH_BIN": str(bin_dir)}
+    assert lab.run(old, "setup", "--link", **env)[0].returncode == 0  # a link whose "installed plugin" is the old one
+    _, [ran] = lab.run(str(bin_dir / "rl"), "status", **env)
+    assert ran["rl"] == starter  # the link too: not the old plugin the host has installed
+
+
+def test_the_path_a_user_writes_with_a_tilde_and_an_empty_project_option_mean_what_the_cli_means_by_them(lab, tmp_path):
+    a, b = lab.plugin("a", "aaaa-1"), lab.plugin("b", "bbbb-1")
+    home_project = tmp_path / "A"  # HOME is tmp_path in the lab
+    lab.records(project=home_project)
+    (home_project / "smooth-research.yaml").write_text("{}\n")
+    (home_project / "research/state/rl").write_text(b + "\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _, [ran] = lab.run(a, "--project", "~/A", "status", cwd=elsewhere)  # not expanded by any shell: the CLI expands it
+    assert ran["rl"] == b and ran["arrived"] == a  # and so the launcher found A's choice
+    _, [ran] = lab.run(a, "--project=~/A", "status", cwd=elsewhere)
+    assert ran["rl"] == b
+    lab.pin(a)  # the project the command runs in chose a; an empty --project is no project: the working directory's is
+    _, [ran] = lab.run(b, "--project=", "status")
+    assert ran["rl"] == a and ran["arrived"] == b
+
+
+def test_init_hook_and_usage_reach_an_older_launcher_with_the_command_word_first(lab):
+    this, old = lab.plugin("this", "nnnn-1"), old_launcher(lab, "old", "oooo-1")
+    lab.fake_uv()
+    lab.records()
+    lab.pin(old)
+    for args in (["--json", "init", "--dir", str(lab.project)], ["--project", str(lab.project), "hook", "stop",
+                                                                 "--host", "claude"]):
+        _, [ran] = lab.run(this, *args)
+        word = "init" if "init" in args else "hook"
+        assert ran["rl"] == old and ran["args"][0] == word  # the old launcher reads it by its first argument
+        assert sorted(ran["args"][1:]) == sorted(a for a in args if a != word)  # the rest as it was, in its own order
+    _, [ran] = lab.run(this, "--json", "usage", "statusline")
+    assert ran["args"][:2] == ["usage", "--json"] or ran["args"][0] == "usage"
+
+
+def test_a_read_only_hook_changes_nothing_and_a_usage_statusline_is_found_behind_its_options(lab):
+    this = lab.plugin("this", "aaaa-1")
+    lab.fake_uv()
+    lab.records(marker=2)
+    lab.pin(this)
+    lab.own_env(stamped=False)  # needs an update: a plain hook would start one
+    done, lines = lab.run(this, "--read-only", "hook", "stop", "--host", "claude", stdin="{}")
+    assert where(lines) == "plugin"
+    time.sleep(0.5)
+    assert lab.uv_calls() == []  # nothing was added to the project, now or in the background
+    shutil.rmtree(lab.home / "env-aaaa-1")  # and with no environment at all the status line shows nothing and waits for none
+    for args in (["--json", "usage", "statusline"], ["usage", "--json", "statusline"], ["usage", "statusline", "--json"]):
+        done, lines = lab.run(this, *args)
+        assert done.returncode == 0 and lines == [] and lab.uv_calls() == [], args
+
+
+def test_a_hook_runs_on_the_other_hosts_environment_of_the_same_source_while_its_own_is_built(lab):
+    """Review 1 round 2, high 4: the Claude plugin's first hook after a switch made with the Codex plugin: its own
+    environment is not built, the project's needs an update; another build of the same source has a ready one."""
+    claude, codex = lab.plugin("claude", "ffff-claude"), lab.plugin("codex", "ffff-codex")
+    lab.fake_uv()
+    shutil.rmtree(lab.home / "env-ffff-claude")  # the Claude plugin has built no environment yet
+    lab.records(marker=2)
+    lab.pin(codex)  # the switch was made with the other host's plugin: the same source, so not forwarded
+    lab.own_env(stamped=False)
+    event = json.dumps({"cwd": str(lab.project), "session_id": "conv-cross"})
+    done, lines = lab.run(claude, "hook", "session-start", "--host", "claude", stdin=event)
+    assert done.returncode == 0 and where(lines) == "plugin" and lines[0]["stdin"] == event  # it ran: on the Codex one's
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (lab.home / "env-ffff-claude" / ".ready").exists():
+        time.sleep(0.05)
+    assert (lab.home / "env-ffff-claude" / ".ready").exists()  # and its own is being built in the background

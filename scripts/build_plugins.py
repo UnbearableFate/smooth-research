@@ -157,31 +157,52 @@ BUILDS = ".builds"
 
 
 def _exchange(a: Path, b: Path) -> bool:
-    """Swap two paths in one step (renameat2 with RENAME_EXCHANGE); False where the system has no such call."""
+    """Swap two paths in one step (renameat2 with RENAME_EXCHANGE). False only where the system has no such call or the
+    file system does not do it (ENOSYS, EINVAL, ENOTSUP); any other failure (a full disk, a permission) is raised: the
+    earlier directory is not touched then."""
     import ctypes
+    import errno
     try:
         fn = ctypes.CDLL(None, use_errno=True).renameat2
     except (OSError, AttributeError):
         return False
     fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    return fn(-100, os.fsencode(a), -100, os.fsencode(b), 2) == 0  # AT_FDCWD, RENAME_EXCHANGE
+    if fn(-100, os.fsencode(a), -100, os.fsencode(b), 2) == 0:  # AT_FDCWD, RENAME_EXCHANGE
+        return True
+    code = ctypes.get_errno()
+    if code in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+        return False
+    raise OSError(code, os.strerror(code), str(b))
 
 
 def _link(output: Path, target: str, build_dir: Path) -> None:
     """dist/<target> as a relative symbolic link to build_dir, put in place by renaming a new link over the old
     one, so a reader sees the old build or the new one. Where the earlier layout left a directory there, the link
     and the directory are swapped in one step (it is kept under .builds first: _adopt), so the entry a pin names never
-    stops existing; without that call the directory is removed and the link renamed in, a gap of a moment."""
+    stops existing; without that call the directory is moved aside, the link renamed in, and the directory put back if
+    that fails."""
     link = output / target
     temp = output / f".{target}.link-{os.getpid()}"
     temp.unlink(missing_ok=True)
     temp.symlink_to(os.path.relpath(build_dir, output))
-    if link.exists() and not link.is_symlink():  # the earlier layout
-        if _exchange(temp, link):
-            shutil.rmtree(temp)  # the earlier directory, now at the temporary name
+    try:
+        if link.exists() and not link.is_symlink():  # the earlier layout
+            if _exchange(temp, link):
+                shutil.rmtree(temp)  # the earlier directory, now at the temporary name
+                return
+            aside = output / f".{target}.earlier-{os.getpid()}"
+            os.rename(link, aside)
+            try:
+                os.replace(temp, link)
+            except OSError:
+                os.rename(aside, link)  # the entry is back as it was
+                raise
+            shutil.rmtree(aside)
             return
-        shutil.rmtree(link)  # (its content is kept under .builds)
-    os.replace(temp, link)
+        os.replace(temp, link)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 def _adopt(output: Path, target: str) -> None:

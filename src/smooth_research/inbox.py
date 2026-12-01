@@ -26,6 +26,7 @@ from .project import limit, reviews_per_round
 from .research import parent_of
 from .reviews import ENDED, ended, open_findings, pass_key, target_text
 from .roles import scientist_of, session_name, task_of
+from .runs import executing, hears, settled
 from .schema import TASK_DONE
 from .store import Tx
 from .util import RLError, now_utc, parse_time
@@ -46,7 +47,11 @@ class Item:
     def key(self) -> str:
         """The item's identity for the sessions' told record; a review item carries its pass, so a recheck on the
         same ticket is news to the reviewer and its verdict to the author; an item about a task its revision, so a
-        task delivered again or returned again is news to the one it goes to."""
+        task delivered again or returned again is news to the one it goes to.
+
+        The rule for every key (design 2026-12-01, C1): two causes of the same topic are two items, so the key carries
+        the instance of the cause (the event, decision, revision or pass that made it), and one cause is one key,
+        whatever is booked meanwhile (more usage on a line already crossed, a reminder, a notice, a redrawn dialog)."""
         base = f"{self.type}:{self.subject}:{self.to}"
         if "pass" in self.extra:
             return f"{base}#{self.extra['pass']}"
@@ -127,8 +132,8 @@ class Rules:
         return task["creator"]
 
     def task_jobs(self, tid: str) -> list[dict]:
-        """The jobs of a task's runs before their expected end."""
-        return [a for a in self.attempts if a["execution_state"] != "ended" and a.get("expected_end")
+        """The jobs of a task's runs with an executor (runs.executing: queued, running, unknown) before their expected end."""
+        return [a for a in self.attempts if executing(a) and a.get("expected_end")
                 and _ts(a["expected_end"]) > self.now and (self.runs.get(a.get("run_id")) or {}).get("task_id") == tid]
 
     def elsewhere(self, who: str, task: dict, note: str | None) -> str | None:
@@ -147,7 +152,7 @@ class Rules:
     def running_jobs(self, submitter: str) -> list[dict]:
         out = []
         for a in self.attempts:
-            if a.get("submitted_by") != submitter or a["execution_state"] == "ended":
+            if a.get("submitted_by") != submitter or not executing(a):
                 continue
             if a.get("expected_end") and _ts(a["expected_end"]) > self.now:
                 out.append(a)
@@ -173,6 +178,10 @@ class Rules:
         waiting = self.unfinished_deps(task)
         if waiting:
             return f"its prerequisites: {', '.join(d['id'] for d in waiting)}"
+        held = [k for k in kids if k["state"] in ("open", "active") and k.get("holder") == holder
+                and self.unfinished_deps(k)]  # a task of its own that waits on tasks outside the hypothesis (C7)
+        if held:
+            return f"prerequisites of {held[0]['id']}: {', '.join(d['id'] for d in self.unfinished_deps(held[0]))}"
         mine = [task["id"]] + [k["id"] for k in kids]
         with_researchers = [k["id"] for k in kids if k["state"] in ("active",) and k.get("holder", "").startswith(
             "researcher-")]
@@ -484,7 +493,8 @@ class Rules:
                     note = f"moved from {target_text(moved)} to {at} by {moved.get('by')}: {diff}" + (
                         f" · {note}" if note else "")
                 self.add(type="review-request", to=reviewer, subject=r["id"],
-                         ask=f"{'recheck' if n > 1 else 'review'} {r.get('target_id')} at {at} (review {n} of 2)",
+                         ask=f"{'recheck' if n > 1 else 'review'} {r.get('target_id')} at {at} (review {n} of "
+                             f"{reviews_per_round(self.config)})",
                          cmd=f"rl review answer {r['id']} --at {at} --verdict pass|fail ..",
                          since=p.get("retargeted_at") or p.get("requested_at") or r["created_at"],
                          frm=p.get("requested_by"), note=self.with_flags(r, note), extra={"pass": pass_key(r)})
@@ -596,15 +606,11 @@ class Rules:
     def jobs(self) -> None:
         for a in self.attempts:
             run = self.runs.get(a["run_id"]) or {}
-            who = a.get("submitted_by")
+            who = hears(a, run, self.by_id.get(run.get("task_id")))
             if not who:
                 continue
-            if run.get("ticket_id"):
-                who = session_name("reviewer", run["ticket_id"])
             if a["execution_state"] == "ended":  # an older merge-test job too: it decides nothing now (1.5)
-                newer = run.get("attempt_count", 1) > a["index"]
-                from .runs import disposed
-                if not disposed(a, self.test_attempts) and not newer:
+                if not settled(a, self.test_attempts, run):
                     # each end is its own item: one after a correction is news again, told or handled before
                     again = {"rev": a["last_record_id"]} if a.get("last_record_id") else {}
                     self.add(type="test-job-ended" if run.get("ticket_id") else "job-ended", to=who,
@@ -746,13 +752,25 @@ class Rules:
                             self.add(type="upstream-changed", to=t["holder"], subject=t["id"],
                                      ask=f"{e['id']} changed ({d['id']}): continue, change the design or stop",
                                      cmd="rl decide --kind route|stop ..", since=d.get("final_at") or now_utc(),
-                                     frm="cli", note=f"{h['id']} assumes {e['id']}")
+                                     frm="cli", note=f"{h['id']} assumes {e['id']}",
+                                     extra={"rev": d["id"]})  # each decision that changed it is news (C1)
 
     def usage(self) -> None:
-        from .usage_view import _task_of, lines_crossed, task_ids
+        """Envelope lines (design 2026-12-01, C1): the item is about one crossing of a line, the instance being the
+        usage event that brought the usage to it from below, after the latest change of the envelope; more usage on a
+        line already crossed is the same item, a usage record revised back below the line and up again, or an envelope
+        changed and reached again, a new one. Order is that of the event log (ids), never of the clock: two events of
+        one second keep theirs."""
+        from .usage_view import _task_of, envelope, lines_crossed, on_this_machine, task_ids, unit_key
         shares = limit(self.config, "envelope_lines")
-        charges = [(e["created_at"], {_task_of(self.tx, c["id"]) for c in self.tx.out(e["entity_id"], "covers")})
-                   for e in self.tx.events("run.usage")]
+        made: dict[str, int] = {}  # a decision -> where in the log it was made
+        for kind in ("decision.draft", "decision"):
+            for e in self.tx.events(kind):
+                made[e["entity_id"]] = min(made.get(e["entity_id"], e["seq"]), e["seq"])
+        by_task: dict[str, list[int]] = {}  # a hypothesis task -> where in the log its decisions were made
+        for d in self.decisions:
+            if d.get("task_id") and d["id"] in made:
+                by_task.setdefault(d["task_id"], []).append(made[d["id"]])
         for t in self.tasks:
             if t["kind"] != "hypothesis" or t["state"] not in ("active", "delivered") or not t.get("envelope"):
                 continue
@@ -760,20 +778,54 @@ class Rules:
             if not crossed:
                 continue
             top = max(s for s, _ in crossed)
+            units = [unit for share, unit in crossed if share == top]
             mine = set(task_ids(self.tx, t))  # charges of this hypothesis's work only: another task's charge
-            usage_times = [at for at, tasks in charges if tasks & mine]  # does not reopen a handled warning
-            last_usage = max(usage_times) if usage_times else t["created_at"]
-            line = {"rev": f"{top:g}"}  # the line crossed: a higher one is news to whoever was told of a lower
-            later = [d for d in self.decisions if d.get("task_id") == t["id"] and d["created_at"] >= last_usage]
-            env_changed = [e for e in self.tx.events("task.envelope", t["id"]) if e["created_at"] >= last_usage]
-            if not later and not env_changed and t["state"] == "active":
+            envelopes = self.tx.events("task.envelope", t["id"])  # does not reopen a handled warning
+            reset = envelopes[-1]["seq"] if envelopes else 0
+            began, seen = self._crossing(t, mine, top, units, reset, envelope(t["envelope"]), unit_key,
+                                         _task_of, on_this_machine)
+            last_usage = max((e["seq"] for e in self.tx.events("run.usage") if e["seq"] in seen), default=0)
+            instance = began or (envelopes[-1] if envelopes else None)
+            line = {"rev": f"{top:g}" + (f":{instance['id']}" if instance else "")}  # a higher line, or the next crossing
+            since = (instance or {}).get("created_at") or t["created_at"]
+            made_after = any(seq > (instance["seq"] if instance else last_usage) for seq in by_task.get(t["id"], ()))
+            env_changed = bool(envelopes) and envelopes[-1]["seq"] > last_usage
+            if not made_after and not env_changed and t["state"] == "active":
                 self.add(type="usage-line", to=t["holder"], subject=t["id"], ask="adjust the plan, or make a "
-                         "decision request", cmd="rl decide --kind route .. | rl request ..", since=last_usage,
+                         "decision request", cmd="rl decide --kind route .. | rl request ..", since=since,
                          frm="cli", note=f"past {top:.0%} of the envelope", extra=line)
             if top >= shares[-1] and not env_changed:
                 self.add(type="usage-line", to="coordinator", subject=t["id"], ask="look at the envelope",
-                         cmd=f"rl task set {t['id']} --envelope ..", since=last_usage, frm="cli",
+                         cmd=f"rl task set {t['id']} --envelope ..", since=since, frm="cli",
                          note=f"past {top:.0%} of the envelope", extra=line)
+
+    def _crossing(self, t, mine, top, units, reset, caps, unit_key, task_of, on_this_machine):
+        """(the usage event that brought the usage to the line top of the units from below, after the envelope event
+        numbered `reset`; every usage event of this task's work, as its set of seqs). The records are replayed in log
+        order: a record revised later replaces the one before it (same accounting reference), as the amount used does."""
+        active: dict[str, tuple[str, float]] = {}  # accounting reference -> (unit, quantity) as of the event
+        above: dict[str, bool] = {u: False for u in units}
+        began: dict[str, dict | None] = {u: None for u in units}
+        seen: set[int] = set()
+        for e in self.tx.events("run.usage"):
+            u = self.tx.get(e["entity_id"], "Usage")
+            if u is None:
+                continue
+            covered = [a for a in (c["id"] for c in self.tx.out(u["id"], "covers")) if task_of(self.tx, a) in mine]
+            if not covered or all(on_this_machine(self.tx, self.tx.require(a, "Attempt")) for a in covered):
+                continue  # not this hypothesis's work, or work on this machine, which counts no usage
+            seen.add(e["seq"])
+            active[u["accounting_ref"]] = (unit_key(u["unit"]), u["quantity"])
+            for unit in units:
+                spent = sum(q for un, q in active.values() if un == unit)
+                now = e["seq"] > reset and caps.get(unit, 0) > 0 and spent >= top * caps[unit]
+                if now and not above[unit]:
+                    began[unit] = e
+                elif not now:
+                    began[unit] = None  # back below the line (or before the envelope's change): the next time is new
+                above[unit] = now
+        found = [e for e in began.values() if e is not None]
+        return (max(found, key=lambda e: e["seq"]) if found else None), seen
 
     def dialogue(self) -> None:
         """Questions, review discussion and consultations: an entry waits for its addressee's reply (8.7); an answer
@@ -856,6 +908,9 @@ class Rules:
                                     "records it once they approve",
                      cmd="rl tree open [--from <document>...] [--note \"<the user's words>\"]", note=note)
             return
+        if not any(t["kind"] == "hypothesis" for t in self.tasks) and not any(
+                h["disposition"] == "active" and h["evidence_status"] == "untested" for h in hypotheses):
+            self.candidates(hypotheses)  # nothing is active: who has to decide what would start (C3)
         if not any(t["kind"] == "hypothesis" for t in self.tasks) and any(
                 h["disposition"] == "active" and h["evidence_status"] == "untested" for h in hypotheses):
             self.add(type="tree-recorded", to="coordinator", subject=(req or {}).get("recorded") or "tree",
@@ -865,6 +920,32 @@ class Rules:
                          "its tier's ceiling unless --envelope is given); rl task release T-x",
                      note="close the tree builder once the user is done with it: rl session close tree-builder"
                      if req else None)
+
+    def candidates(self, hypotheses: list[dict]) -> None:
+        """A tree is recorded, no hypothesis task exists and no hypothesis is active: nothing would start, and the builder
+        was told the coordinator schedules (design 2026-12-01, C3). Each candidate is the item of whoever handles it:
+        the user for a doubt of novelty or feasibility that is still open (the coordinator records what they say with
+        rl hypothesis keep|drop, which only settles a doubt), the coordinator for a candidate nobody doubts (a competing
+        explanation): make and release a task for the one to test, or defer the ones not now. A candidate deferred, or
+        left out, is nobody's."""
+        for h in hypotheses:
+            if h["disposition"] != "candidate" or h["evidence_status"] != "untested" or h.get("defer_reason"):
+                continue
+            doubt = h.get("flag")
+            if doubt and not doubt.get("settled"):
+                self.add(type="candidate-doubt", to="user", subject=h["id"], frm=doubt.get("by") or "cli",
+                         ask=f"decide on the {doubt.get('lack')} doubt of {h['id']} ({h.get('title')}): test it anyway, "
+                             "or leave it out", since=self.since([h["id"]], h.get("created_at")),
+                         cmd=f"tell the coordinator (it records your words: rl hypothesis keep|drop {h['id']} "
+                             "--answer \"<your words>\")", note=f"{doubt.get('basis')} · options: {doubt.get('options')}")
+            else:
+                self.add(type="candidate-ready", to="coordinator", subject=h["id"], frm="cli",
+                         ask=f"{h['id']} ({h.get('title')}) is a candidate and no hypothesis is being tested: make and "
+                             f"release a task for the one to test, or defer the ones not now",
+                         since=self.since([h["id"]], h.get("created_at")),
+                         cmd=f"rl task create --kind hypothesis --targets {h['id']} --priority 1 --reason .. ; "
+                             f"rl task release T-x | rl hypothesis defer {h['id']} --reason ..",
+                         note=f"tier {h.get('tier') or 'undecided'}" + (f" · {h['cost']}" if h.get("cost") else ""))
 
     def stopped(self) -> None:
         """A session still open on a task cancelled, or taken from it (3.2): told once to stop working on it; the
@@ -912,8 +993,21 @@ class Rules:
 REPORT_TYPES = frozenset({"cleanup-worktree"})
 
 
+# Items that tell a session to stop (design 2026-12-01, C4): handed to a session that lives, once (its Stop hook, a notice),
+# but no work: they open no session, are not "work but no open session", and a session that has only them has finished.
+STOP_TYPES = frozenset({"task-cancelled", "task-taken"})
+# Items that wait on the user, not on the session they are for: the observer does not remind that session of them (C7).
+WAIT_ON_USER = frozenset({"tree-draft"})
+
+
 def work(items: list[Item]) -> list[Item]:
+    """What is typed to a session and handed at its Stop hook: everything but what only reports."""
     return [i for i in items if i.type not in REPORT_TYPES]
+
+
+def has_work(items: list[Item]) -> list[Item]:
+    """What makes a session need to exist: the work, not the notices that tell one to stop."""
+    return [i for i in work(items) if i.type not in STOP_TYPES]
 
 
 _TODO: dict[tuple, list[Item]] = {}  # (project, data_version, epoch) -> the complete computation made in this epoch
@@ -1080,9 +1174,10 @@ def leftovers(tx: Tx, config: dict) -> list[str]:
             rec = None
         if rec is None:
             continue
+        normal = i.type == "advice" and rec["_label"] == "Ticket" and bool(rec.get("answer_ref"))  # a consultation that
         ended = (rec["_label"] == "Task" and rec["state"] in TASK_DONE) or \
-            (rec["_label"] == "Ticket" and rec["status"] in ("passed", "closed")) or \
-            (rec["_label"] == "Ask" and rec["state"] in ("answered", "closed") and i.type != "request-answered")
+            (rec["_label"] == "Ticket" and rec["status"] in ("passed", "closed") and not normal) or \
+            (rec["_label"] == "Ask" and rec["state"] in ("answered", "closed") and i.type != "request-answered")  # was answered
         if ended:
             out.append(f"{i.type} for {i.to} on {i.subject}, which is {rec.get('state') or rec.get('status')}")
     return out

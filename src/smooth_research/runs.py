@@ -300,8 +300,39 @@ def _to_tell(store: Store, attempts: list[str]) -> dict:
         for a in attempts:
             att = tx.require(a, "Attempt")
             run = tx.require(att["run_id"], "Run")
-            names.append(f"reviewer-{run['ticket_id']}" if run.get("ticket_id") else att.get("submitted_by"))
+            names.append(hears(att, run, tx.get(run["task_id"], "Task")))
     return {"wake": [n for n in names if n]}
+
+
+EXECUTING = ("queued", "running", "unknown")  # what an attempt waits on an executor for: a prepared one was registered and
+# rl has seen no submission (it may have been submitted: submitting and observing are two steps), so it holds nobody
+
+
+def executing(att: dict) -> bool:
+    """The attempt is with an executor as far as the records know (design 2026-12-01, C2): the one definition of a wait on
+    a job, for the rules, the doctor's check, rl status and the page."""
+    return att["execution_state"] in EXECUTING
+
+
+def settled(att: dict, recorded: set | frozenset = frozenset(), run: dict | None = None) -> bool:
+    """An ended attempt that needs nothing more from anyone (C2): its end is disposed of (a result imported, a test
+    record took it, rl run handled), or a newer attempt of the same run replaced it. The one definition behind the
+    to-do item of an ended job, what a task's worktree waits for, and what keeps a staged source."""
+    if att["execution_state"] != "ended":
+        return False
+    return disposed(att, recorded) or bool(run and run.get("attempt_count", 1) > att["index"])
+
+
+def hears(att: dict, run: dict, task: dict | None) -> str | None:
+    """Who the end of an attempt is news to (design 2026-12-01, C4): the reviewer of the round a test job belongs to;
+    its submitter; and for a task that was cancelled, whoever took its place, the one who decides it (its scientist, the
+    coordinator for a public preparation task): its researcher was stopped, and its session is closed."""
+    if run.get("ticket_id"):
+        return f"reviewer-{run['ticket_id']}"
+    if task and task.get("state") == "cancelled":
+        from .tasks import decider
+        return decider(task)
+    return att.get("submitted_by")
 
 
 def disposed(att: dict, recorded: set | frozenset = frozenset()) -> bool:
@@ -344,7 +375,12 @@ def handled(store: Store, actor: Actor, attempts: list[str], note: str, minutes:
     parts = ([f"handled: {', '.join(done)}"] if done else []) + \
         ([f"checked, still running: {', '.join(moved)}"] if moved else []) + \
         ([f"not ended and no expected duration (give --minutes to expect it later): {', '.join(kept)}"] if kept else [])
-    return {"summary": "\n".join(["; ".join(parts) or "nothing handled", *tidy])}
+    with store.read() as tx:
+        unsent = [a for a in attempts if tx.require(a, "Attempt")["execution_state"] == "prepared"]
+    hint = [f"{a} is only prepared: rl has seen no submission of it (submitting and observing are two steps). If it was "
+            f"never submitted, record that and then dispose of its end: rl run record --attempt {a} --state ended "
+            f"--outcome cancelled --note \"never submitted\"; rl run handled {a} --note \"never submitted\"" for a in unsent]
+    return {"summary": "\n".join(["; ".join(parts) or "nothing handled", *tidy, *hint])}
 
 
 # -- record ---------------------------------------------------------------------------------------------------

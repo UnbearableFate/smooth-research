@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
 
 from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, observe, pack, page, refs,
                research, reviews, runs, sessions, snapshot, tasks, upgrade, usage, verify, watch)
-from .project import constraint_tiers, find_project
+from .project import ENV_PROJECT, constraint_tiers, find_project
 from .roles import Actor, current, need
 from . import schema
 from .schema import ENUMS, LINKABLE, PAPER_ASSESSMENTS, TASK_DONE
@@ -143,7 +144,7 @@ def _run_on(store: Store, focus: bool = False) -> list[str]:
         if not problem:
             with store.read() as tx:
                 items = inbox.all_items(tx, store.project.config)
-            done += [w for w in sessions.wake_all(store, sorted({i.to for i in inbox.work(items) if i.to != "user"}))
+            done += [w for w in sessions.wake_all(store, sorted({i.to for i in inbox.has_work(items) if i.to != "user"}))
                      if not w.endswith(": told already")]
     done.append(watch.start(store))
     return done
@@ -294,7 +295,7 @@ def status_lines(store: Store) -> list[str]:
             later = sorted({rec["id"] for rec, f in every if not any(f is g for _, g in flagged)})
             lines.append(f"  {len(every) - len(flagged)} settled later: rl show {' '.join(later[:6])}")
         opened = {x["name"]: x for x in tx.all("Session") if x["status"] == "open"}
-        idle = sorted({i.to for i in inbox.work(items) if i.to not in opened and i.to != "user"})
+        idle = sorted({i.to for i in inbox.has_work(items) if i.to not in opened and i.to != "user"})
         lines.append(f"work but no open session ({len(idle)}):")
         lines += [f"  {n}: rl session open {n} (or rl resume)" for n in idle]
         away = sorted(n for n, st in states.items() if st == "gone" and n in opened)
@@ -305,7 +306,7 @@ def status_lines(store: Store) -> list[str]:
         unsure = sorted(n for n, st in states.items() if st == "unknown" and n in opened)
         if unsure and not herdr.problem():
             lines.append(f"agent not checked ({len(unsure)}): " + ", ".join(unsure) + " (herdr did not answer)")
-        over = sorted(n for n in opened if n not in {i.to for i in inbox.work(items)} and sessions.finished(tx, n))
+        over = sorted(n for n in opened if n not in {i.to for i in inbox.has_work(items)} and sessions.finished(tx, n))
         lines.append(f"work ended, session still open ({len(over)}):")
         lines += [f"  {n}: rl session close {n}" for n in over]
         missed = {n: c for n, c in sessions.not_taken_up_all(tx).items() if n in opened}
@@ -490,6 +491,8 @@ def cmd_watch(args):
 
 
 def cmd_hook(args):
+    if args.project:  # the project bin/rl chose the environment and the pin for: the handler works on the same one
+        os.environ[ENV_PROJECT] = str(Path(args.project).expanduser())
     raw = sys.stdin.read() if not sys.stdin.isatty() else ""
     handler = {"session-start": hooks.session_start, "stop": hooks.stop, "user-prompt": hooks.user_prompt}
     return handler[args.event](args.host, raw)

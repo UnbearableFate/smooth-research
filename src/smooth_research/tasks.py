@@ -800,11 +800,6 @@ def _after_accept(store: Store, tid: str) -> dict:
 # -- the worktree after acceptance (009 design 2.3: guided, never removed by rl) ------------------------------
 
 
-def runs_disposed(att: dict, recorded: set) -> bool:
-    from .runs import disposed
-    return disposed(att, recorded)
-
-
 def cleanup_waits(tx: Tx, project, task: dict) -> list[str]:
     """What the records still have to do in an accepted task's worktree: its merge check, tasks under it not ended
     or with a merge check open, jobs not ended, ended jobs whose results are not imported (a test job whose result
@@ -823,12 +818,13 @@ def cleanup_waits(tx: Tx, project, task: dict) -> list[str]:
             ks = merge_state(tx, project, kid)
             if ks and ks.outcome != "pass":
                 waits.append(f"the merge check of {kid['id']}")
+    from .runs import settled
     recorded = {t.get("attempt") for t in task.get("tests") or [] if t.get("attempt")}
     for r in tx.all("Run", task_id=task["id"]):
         for a in tx.all("Attempt", run_id=r["id"]):
             if a["execution_state"] != "ended":
                 waits.append(f"job {a['id']} ({a['execution_state']})")
-            elif not runs_disposed(a, recorded) and r.get("attempt_count", 1) <= a["index"]:
+            elif not settled(a, recorded, r):
                 waits.append(f"the results of {a['id']} (rl run import-result, or rl run handled)")
     return waits
 

@@ -138,3 +138,58 @@ def test_a_worktree_a_result_was_read_from_gets_no_report(project, rl, monkeypat
     flow.concluded(project, rl)
     monkeypatch.setattr(tasks, "_results_in", lambda tx, p, t, path, *more: (["out.json abc (RES-0001)"], []))
     assert "cleanup-worktree" not in flow.types(project, "coordinator", reports=True)
+
+
+# -- design 2026-12-01, C5, C6 ---------------------------------------------------------------------------------------------
+
+
+def test_the_limit_state_of_a_session_closed_while_it_was_limited_does_not_stay(project, rl, fake, screen):
+    flow.approved(project, rl)
+    screen["text"] = LIMIT
+    watch.beat(project)
+    path = project.project.state_dir / observe.LIMITS
+    assert S in json.loads(path.read_text())
+    ok(rl("session", "close", S, "--force"))  # closed while limited
+    watch.beat(project)
+    assert S not in json.loads(path.read_text())  # nothing left to turn into "unknown" when it goes stale
+    assert "stopped by a usage limit" not in ok(rl("status"))
+
+
+def _disks(monkeypatch, free_gb: float, total_gb: float = 1000.0):
+    usage_t = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage_t(total_gb * 1e9, (total_gb - free_gb) * 1e9, free_gb * 1e9))
+
+
+def _sample_again(project):
+    path = project.project.state_dir / observe.HEALTH
+    path.write_text(json.dumps({**json.loads(path.read_text()), "at": "2000-01-01T00:00:00+00:00"}))
+
+
+def test_a_disk_that_moves_across_the_line_is_told_once_until_it_is_clearly_back_over_it(project, rl, fake, screen,
+                                                                                         monkeypatch):
+    """min 20 GB and 5%: below that is band 1. A device that crosses it and back by a little is not told at each step; it is
+    told again after the space is more than 10% above the line (and the share too)."""
+    from test_watch import _live_coordinator
+    flow.approved(project, rl)
+    _live_coordinator(project, fake)
+    ok(rl("session", "open", "coordinator", "--print"))
+
+    def told() -> bool:
+        return any(o.startswith("low disk:") for o in watch.beat(project)["actions"])
+    _disks(monkeypatch, 500.0)
+    watch.beat(project)  # a first sample: fine
+    _disks(monkeypatch, 19.0, total_gb=1000.0)  # 1.9%: below both
+    _sample_again(project)
+    assert told()
+    for free in (21.0, 19.5, 21.5, 19.0):  # up and down across the line, never clearly over it
+        _disks(monkeypatch, free, total_gb=100.0 if free > 20 else 1000.0)
+        _sample_again(project)
+        assert not told(), free
+    _disks(monkeypatch, 40.0, total_gb=100.0)  # 40 GB and 40%: clearly over: the memory of the reminder goes
+    _sample_again(project)
+    assert not told()
+    health = json.loads((project.project.state_dir / observe.HEALTH).read_text())
+    assert not health["reminded"]
+    _disks(monkeypatch, 19.0, total_gb=1000.0)
+    _sample_again(project)
+    assert told()  # and a new fall is told again

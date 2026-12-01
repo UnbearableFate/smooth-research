@@ -30,6 +30,15 @@ HOOK_BUDGET_S = 20.0  # a hook notes what it handed over within this, well insid
 SHOWN = 4  # items handed over at once (13: at most four, one line each); the rest are in rl inbox
 
 
+# What a hook says when the records cannot be used for a reason the user must act on (a library that is not the locked
+# one, records another plugin has to open): a message the host shows, never a block. A busy store or no project is nothing to say.
+SAY = ("ENGINE", "OPEN_FAILED", "UPGRADE_NEEDED", "SWITCH_FAILED", "UNSUPPORTED")
+
+
+def _refused(exc: RLError) -> dict:
+    return {"systemMessage": f"smooth-research hook: {exc.message}"} if exc.code in SAY else {}
+
+
 def _event(raw: str) -> dict:
     try:
         event = json.loads(raw) if raw.strip() else {}
@@ -107,8 +116,8 @@ def _note_host_session(project, name: str, event: dict) -> str:
         if s and not s.get("host_session_id"):
             with store.write(timeout=_left(deadline)) as tx:
                 tx.update(s["id"], {"host_session_id": str(sid)})
-    except RLError:
-        return ""
+    except RLError as exc:
+        return f" ({exc.message})" if exc.code in SAY else ""
     except Exception:  # a hook never fails: it says what went wrong instead
         import traceback
         from .cli import unexpected_hint
@@ -173,8 +182,8 @@ def stop(host: str, raw: str) -> dict:
         return {"decision": "block",
                 "reason": f"{NOTICE} New since you last looked (rl inbox lists all):\n{_lines(items)}\n"
                           "Handle these, then end your turn."}
-    except RLError:  # a refusal rl explains elsewhere (a busy store, no project): the turn ends as it would
-        return {}
+    except RLError as exc:  # a refusal rl explains elsewhere (a busy store, no project): the turn ends as it would
+        return _refused(exc)
     except Exception:  # a hook lets the turn end as it would, saying where a plugin problem is recorded
         return _trouble(event)
 
@@ -209,8 +218,8 @@ def user_prompt(host: str, raw: str) -> dict:
         mark_told(store, s["id"], items, "added to the user's prompt", budget=_left(deadline))
         return _out("UserPromptSubmit", f"{NOTICE} Also new for you since you last looked (rl inbox lists all):\n"
                                         f"{_lines(items)}")
-    except RLError:
-        return {}
+    except RLError as exc:
+        return _refused(exc)
     except Exception:
         return _trouble(event)
 

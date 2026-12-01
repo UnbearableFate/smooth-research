@@ -175,3 +175,39 @@ def test_a_failed_build_leaves_the_current_link_alone(tmp_path):
         build_plugins.build(["claude"], out, repo)
     assert (out / "claude").resolve().name == f"claude-{good['build_id']}"
     assert not any(p.name.startswith(".build-") for p in out.iterdir())
+
+
+def test_a_failure_to_swap_that_is_not_about_support_keeps_the_earlier_directory(tmp_path, monkeypatch):
+    """Review 1 round 2: only ENOSYS, EINVAL and ENOTSUP mean the swap is unavailable; a full disk is raised with the earlier
+    directory untouched, and the fallback moves it aside and puts it back if the link cannot be made."""
+    import errno
+    repo, out = copy_sources(tmp_path), tmp_path / "dist"
+    [old] = build_plugins.build(["claude"], out, repo)
+    kept = out / ".builds" / f"claude-{old['build_id']}"
+    (out / "claude").unlink()
+    kept.rename(out / "claude")
+    (out / ".builds").rmdir()
+    entry = out / "claude/plugins/smooth-research/bin/rl"
+    (repo / "src/smooth_research/store.py").write_text((repo / "src/smooth_research/store.py").read_text() + "\n")
+
+    def full_disk(a, b):
+        raise OSError(errno.ENOSPC, "No space left on device", str(b))
+    monkeypatch.setattr(build_plugins, "_exchange", full_disk)
+    with pytest.raises(OSError):
+        build_plugins.build(["claude"], out, repo)
+    assert entry.is_file() and not (out / "claude").is_symlink()  # the earlier directory was not removed
+    # no swap here (ENOSYS): the directory is moved aside, and put back when the link cannot be put in place
+    monkeypatch.setattr(build_plugins, "_exchange", lambda a, b: False)
+    real_replace = build_plugins.os.replace
+
+    def replace_fails(src, dst):
+        if str(dst).endswith("/claude"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_replace(src, dst)
+    monkeypatch.setattr(build_plugins.os, "replace", replace_fails)
+    with pytest.raises(OSError):
+        build_plugins.build(["claude"], out, repo)
+    assert entry.is_file() and not [p for p in out.iterdir() if p.name.startswith(".claude")]
+    monkeypatch.undo()
+    [new] = build_plugins.build(["claude"], out, repo)
+    assert (out / "claude").resolve().name == f"claude-{new['build_id']}" and entry.is_file()

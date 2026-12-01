@@ -273,7 +273,7 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     with store.read() as tx:  # what was typed TYPE_TRIES times and not taken up is typed no more (bugfix design 2)
         items = sessions.still_typed(tx, name, items)
     new = [i for i in items if i.key() not in told]
-    late = [i for i in items if i.key() in told and i.key() not in reminded
+    late = [i for i in items if i.key() in told and i.key() not in reminded and i.type not in inbox.WAIT_ON_USER
             and sessions._minutes(i.since) >= deadline_minutes(config, i.type)]
     with sessions.handoff():  # one deadline for the writes of this session's delivery, not one per write
         return _deliver(store, s, pane, name, new, late)
@@ -365,6 +365,7 @@ def beat(store: Store) -> dict:
         for it in inbox.work(items):  # what only reports is not typed (2.5)
             if it.to != "user":
                 by_to.setdefault(it.to, []).append(it)
+        needing = {n: [i for i in its if i.type not in inbox.STOP_TYPES] for n, its in by_to.items()}  # (opens, C4)
         opened.sort(key=lambda s: s["name"] == "coordinator")  # what the others hear may be news to it
         try:
             seen, stopped = observe.limits(store, opened, by_to)
@@ -380,7 +381,7 @@ def beat(store: Store) -> dict:
                 out = f"{s['name']}: {exc.message}"
             if out:
                 done.append(out)
-        done += reopen(store, by_to)
+        done += reopen(store, {n: its for n, its in needing.items() if its})
     try:
         done += observe.health(store, opened, by_to, stopped)
     except RLError as exc:

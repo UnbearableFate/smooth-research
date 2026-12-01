@@ -94,6 +94,14 @@ flag() {  # option $1 is among the remaining arguments
   return 1
 }
 
+tilde() {  # a path with a leading ~ as the CLI's expanduser reads it
+  case $1 in
+    "~") printf '%s\n' "$HOME" ;;
+    "~/"*) printf '%s\n' "$HOME/${1#"~/"}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
 find_project() {  # the research project of this command: for rl init the directory it makes the project of (--dir,
   # else the working directory: a --project or $SMOOTH_RESEARCH_PROJECT that names another is not it; resolved before
   # anything is forwarded); else --project, $SMOOTH_RESEARCH_PROJECT, else the nearest
@@ -101,10 +109,13 @@ find_project() {  # the research project of this command: for rl init the direct
   # working directory is in a linked git worktree (a researcher's)
   if [ "$(subcommand "$@" || true)" = init ]; then
     p=$(option --dir "$@") || p=.
-    (CDPATH= cd -- "$p" 2>/dev/null && pwd -P); return
+    (CDPATH= cd -- "$(tilde "$p")" 2>/dev/null && pwd -P); return
   fi
-  if p=$(option --project "$@"); then (CDPATH= cd -- "$p" 2>/dev/null && pwd -P); return; fi
-  if [ -n "${SMOOTH_RESEARCH_PROJECT-}" ]; then (CDPATH= cd -- "$SMOOTH_RESEARCH_PROJECT" 2>/dev/null && pwd -P); return; fi
+  # a path as the CLI reads it: ~ is the home directory, and an empty --project names no project
+  if p=$(option --project "$@") && [ -n "$p" ]; then (CDPATH= cd -- "$(tilde "$p")" 2>/dev/null && pwd -P); return; fi
+  if [ -n "${SMOOTH_RESEARCH_PROJECT-}" ]; then
+    (CDPATH= cd -- "$(tilde "$SMOOTH_RESEARCH_PROJECT")" 2>/dev/null && pwd -P); return
+  fi
   d=$(pwd -P)
   g=$d
   while [ "$g" != / ] && [ ! -e "$g/.git" ]; do g=$(dirname -- "$g"); done
@@ -131,18 +142,41 @@ subcommand() {  # the command word among the arguments (global options may come 
   return 1
 }
 
-after_command() {  # the argument right after the command word (rl hook session-start, rl usage statusline)
+after_command() {  # the first word after the command word that is not an option (rl hook session-start, rl usage
+  # statusline), however global options and --host are placed
   seen=0
   while [ "$#" -gt 0 ]; do
-    if [ "$seen" = 1 ]; then printf '%s\n' "$1"; return 0; fi
     case $1 in
-      --project|--as) shift ;;
+      --project|--as|--host) shift ;;
       -*) ;;
-      *) seen=1 ;;
+      *) if [ "$seen" = 1 ]; then printf '%s\n' "$1"; return 0; fi; seen=1 ;;
     esac
     [ "$#" -gt 0 ] && shift
   done
   return 1
+}
+
+quoted() {  # each argument shell-quoted: eval "set -- $(quoted "$@")"
+  for q_a in "$@"; do printf "'%s' " "$(printf '%s' "$q_a" | sed "s/'/'\\\\''/g")"; done
+}
+
+command_first_args() {  # the arguments with the command word first and the rest as they were, quoted for eval: the older
+  # bin/rl (0.7.0) reads init, hook and usage by their being the first argument (rl --json init --dir X is not init to it)
+  cf_word=$(subcommand "$@") || { quoted "$@"; return; }
+  if [ "$1" = "$cf_word" ]; then quoted "$@"; return; fi
+  cf_skip=0 cf_taken=0 cf_n=$#
+  while [ "$cf_n" -gt 0 ]; do
+    cf_a=$1
+    shift
+    cf_n=$((cf_n - 1))
+    if [ "$cf_skip" = 1 ]; then cf_skip=0; set -- "$@" "$cf_a"; continue; fi
+    case $cf_a in
+      --project|--as) cf_skip=1; set -- "$@" "$cf_a" ;;
+      -*) set -- "$@" "$cf_a" ;;
+      *) if [ "$cf_taken" = 0 ]; then cf_taken=1; else set -- "$@" "$cf_a"; fi ;;
+    esac
+  done
+  quoted "$cf_word" "$@"
 }
 
 forwardable() {  # every command goes to the rl the project chose, except the ones that choose it or make it: rl
@@ -161,8 +195,11 @@ pinned_rl() {  # the bin/rl the project of this command chose (research/state/rl
   # the one above that, as in a source checkout's plugin/), and one that writes the storage format the records are in
   # (research/state/rl-format, none: 1; the pin's records_format= line, none: 1): an older one cannot open them
   pp=$(find_project "$@") || return 1
-  [ ! -e "$pp/research/state/switch.json" ] || return 1  # a switch of the records is under way: no rl but the one that goes on with it
-  pin=$(sed -n 1p "$pp/research/state/rl" 2>/dev/null) || return 1
+  if [ -e "$pp/research/state/switch.json" ]; then  # a switch of the records is under way: the rl that goes on with it is
+    pin=$(sed -n 's/^ *"target": *"\(.*\)",\{0,1\}$/\1/p' "$pp/research/state/switch.json" 2>/dev/null | sed -n 1p)  # the one
+  else  # that started it (its target), whatever else the project or the host has
+    pin=$(sed -n 1p "$pp/research/state/rl" 2>/dev/null) || return 1
+  fi
   [ -n "$pin" ] && [ -f "$pin" ] && [ -x "$pin" ] || return 1
   pr=$(dirname -- "$(dirname -- "$pin")")
   pk=$pr
@@ -199,6 +236,7 @@ unset SMOOTH_RESEARCH_FORWARDED_FROM
 SMOOTH_RESEARCH_ARRIVED_FROM=$arrived_from
 export SMOOTH_RESEARCH_ARRIVED_FROM
 self="$here/rl"
+cmd=$(subcommand "$@" || true)  # the command word, whatever global options come before it (rl --json init, rl --project X setup)
 pin=$(pinned_rl "$@" 2>/dev/null) || pin=
 pin_is_me=0
 if [ -n "$pin" ]; then
@@ -210,6 +248,7 @@ if [ -n "$pin" ]; then
     if [ -z "$arrived_from" ] && forwardable "$@"; then
       SMOOTH_RESEARCH_FORWARDED_FROM=$self
       export SMOOTH_RESEARCH_FORWARDED_FROM
+      case $cmd in init|hook|usage) eval "set -- $(command_first_args "$@")" ;; esac
       exec "$pin" "$@"
     fi
   else
@@ -312,6 +351,15 @@ plugin_env() {  # $1 force|auto; 1 when the environment could not be made
   need_uv || exit 2  # nothing else can run an rl, here
   mkdir -p "$home"
   locked "$env_dir.building" plugin_ready build_plugin "$1"
+}
+
+sibling_env() {  # the ready environment of another build of this source (Claude's and Codex's builds of one tree differ
+  # only in the host's files): the same code on the same library
+  [ "$build" != dev ] || return 1
+  for sb in "$home"/env-"${build%%-*}"-*; do
+    [ "$sb" != "$env_dir" ] && [ -f "$sb/.ready" ] && [ -x "$sb/bin/rl" ] && { printf '%s\n' "$sb"; return 0; }
+  done
+  return 1
 }
 
 run_plugin() {  # rl on the plugin's environment
@@ -420,6 +468,7 @@ LINK
   sed -n '/^# >>> finding the project/,/^# <<< finding the project/p' "$here/rl" >> "$link.tmp.$$"
   cat >> "$link.tmp.$$" <<LINK
 if [ -z "\${SMOOTH_RESEARCH_FORWARDED_FROM-}" ] && forwardable "\$@" && pin=\$(pinned_rl "\$@"); then
+  case \$(subcommand "\$@" || true) in init|hook|usage) eval "set -- \$(command_first_args "\$@")" ;; esac
   exec "\$pin" "\$@"
 fi
 claude="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/plugins/installed_plugins.json"
@@ -455,8 +504,6 @@ LINK
 
 # -- commands ---------------------------------------------------------------------------------------------------
 
-# the command word, whatever global options come before it (rl --json init, rl --project X setup)
-cmd=$(subcommand "$@" || true)
 event=$(after_command "$@" || true)
 
 # rl setup lives here only (the Python CLI has no setup): its help is printed here and builds or writes nothing
@@ -545,12 +592,16 @@ if project_env_allowed; then
   use_plugin=
   if ! project_ready; then
     case $cmd in
-      hook)  # never block or break the host session: update the project's environment in the background; the hook itself
-        # (it binds a session to its conversation, hands over what is new) runs on the plugin's environment when that is
-        # ready, which holds the same library, and says so otherwise
-        ( project_env auto >/dev/null 2>&1 & ) >/dev/null 2>&1
+      hook)  # never block or break the host session: update the project's environment in the background (unless --read-only:
+        # that changes nothing); the hook itself (it binds a session to its conversation, hands over what is new) runs on
+        # the plugin's environment when that is ready, which holds the same library, else on another build's of this
+        # source (the other host's: the same code), and says so otherwise
+        if ! flag --read-only "$@"; then ( project_env auto >/dev/null 2>&1 & ) >/dev/null 2>&1; fi
         if plugin_ready; then
           use_plugin=1
+        elif sibling=$(sibling_env); then
+          ( plugin_env auto >/dev/null 2>&1 & ) >/dev/null 2>&1
+          exec "$sibling/bin/rl" "$@"
         else
           if [ "$event" = session-start ]; then
             printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Smooth Research plugin: the Python environment of this project (%s/.venv) is being updated for this plugin version in the background; the first %s command waits for it. Then read the session notes with %s status."}}\n' "$target" "$here/rl" "$here/rl"

@@ -694,9 +694,11 @@ def test_a_higher_envelope_line_is_news_to_whoever_was_told_of_a_lower(project, 
         return [i.key() for i in flow.items(project, "scientist-H1") if i.type == "usage-line"]
 
     charge("pbs:1", 0.85)
-    assert keys() == ["usage-line:T-0001:scientist-H1@0.8"]
+    [first] = keys()
+    assert first.startswith("usage-line:T-0001:scientist-H1@0.8:EVT-")  # the line, and the event that crossed it (C1)
     charge("pbs:2", 0.2)
-    assert keys() == ["usage-line:T-0001:scientist-H1@1"]
+    [second] = keys()
+    assert second.startswith("usage-line:T-0001:scientist-H1@1:EVT-") and second != first  # the next line is news
 
 
 def test_the_scientist_is_told_again_for_the_verdict_when_its_last_task_ends(project, rl):

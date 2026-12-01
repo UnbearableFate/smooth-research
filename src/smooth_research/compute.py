@@ -1090,13 +1090,19 @@ def _stages(tx) -> dict[tuple[str, str, str, str], list[dict]]:
     return out
 
 
-def _done(att: dict, recorded: set) -> bool:
-    from .runs import disposed
-    return att.get("execution_state") == "ended" and disposed(att, recorded)
+def _done(att: dict, recorded: set, runs: dict) -> bool:
+    """The attempt needs its staged source no more: runs.settled (design 2026-12-01, C2), the same answer as the rules and
+    the worktree's cleanup give."""
+    from .runs import settled
+    return settled(att, recorded, runs.get(att.get("run_id")))
 
 
 def _recorded_tests(tx) -> set:
     return {x["attempt"] for t in tx.all("Task") for x in t.get("tests") or [] if x.get("attempt")}
+
+
+def _runs(tx) -> dict:
+    return tx.memo("runs-by-id", lambda: {r["id"]: r for r in tx.all("Run")})
 
 
 def _removal(project: Project, rec: dict, group: list[dict], releases: bool) -> list[str]:
@@ -1136,10 +1142,10 @@ def cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
 
 
 def _cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
-    recorded = _recorded_tests(tx)
+    recorded, runs = _recorded_tests(tx), _runs(tx)
     out: list[str] = []
     for group in _stages(tx).values():
-        if not any(a["id"] in attempts for a in group) or not all(_done(a, recorded) for a in group):
+        if not any(a["id"] in attempts for a in group) or not all(_done(a, recorded, runs) for a in group):
             continue
         rec = next(a for a in group if a["id"] in attempts)["resource"]
         out += _removal(project, rec, group, releases=False)
@@ -1148,22 +1154,22 @@ def _cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
 
 def unused_stages(tx) -> list[tuple[str, str]]:
     """(resource, source) of the staged sources whose attempts are all ended and disposed of in the records."""
-    recorded = _recorded_tests(tx)
+    recorded, runs = _recorded_tests(tx), _runs(tx)
     return sorted((group[-1]["resource"].get("name") or "?", key[-1]) for key, group in _stages(tx).items()
-                  if all(_done(a, recorded) for a in group))
+                  if all(_done(a, recorded, runs) for a in group))
 
 
 def cleanup(store: Store, name: str | None = None) -> dict:
     """rl compute steps --cleanup [resource]: every staged source in the records, and how to remove the ones whose
     attempts are all ended and disposed of (read-only: it prints, the agent runs them on the host)."""
     with store.read() as tx:
-        stages, recorded = _stages(tx), _recorded_tests(tx)
+        stages, recorded, runs = _stages(tx), _recorded_tests(tx), _runs(tx)
     lines, removable = [], 0
     for key, group in sorted(stages.items()):
         src = key[-1]
         if name and not any(a["resource"].get("name") == name for a in group):  # a place two names share
             continue
-        waiting = [a for a in group if not _done(a, recorded)]
+        waiting = [a for a in group if not _done(a, recorded, runs)]
         if waiting:
             lines.append(f"{src}: in use by " + ", ".join(f"{a['id']} ({a.get('execution_state')})" for a in waiting))
             continue

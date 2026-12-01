@@ -156,39 +156,35 @@ def pin_info(project) -> dict:
     return info
 
 
-def reserve_backup(project, version: int) -> Path:
-    """A new directory research/state/backups/schema-<n>-<time>-<pid>[-k], made exclusively: the place a backup goes to,
-    named before anything is copied, so that the switch record can say which one is its own."""
+def plan_backup(project, version: int) -> Path:
+    """The directory a backup is to go to: research/state/backups/schema-<n>-<time>-<pid>[-k], a name that is free (the
+    caller holds the store's exclusive lock). Nothing is made: the switch record names it first, then make_backup makes
+    it, so the record is the first durable step and the directory never exists without it."""
     root = project.state_dir / BACKUPS
-    root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base = f"schema-{version}-{stamp}-{os.getpid()}"
     for n in range(1, 1000):
         backup = root / (base if n == 1 else f"{base}-{n}")
-        try:
-            backup.mkdir()
-        except FileExistsError:
-            continue
-        return backup
+        if not backup.exists():
+            return backup
     raise RLError("CONFLICT", f"no free backup directory name under {root}")
 
 
 def make_backup(project, version: int, extra: dict | None = None, into: Path | None = None) -> Path:
     """The backup: the whole set of database files (the main file and its write-ahead log), the project's pyproject.toml
-    and uv.lock, and the manifest, which is written last: a directory without it is not a backup. into: the
-    directory reserved for it (reserve_backup; left from an attempt that stopped, it is made empty first), else a new
-    one. extra goes into the manifest."""
-    backup = into if into is not None else reserve_backup(project, version)
+    and uv.lock, and the manifest, which is written last: a directory without it is not a backup. into: the directory
+    the switch record named (plan_backup; left from an attempt that stopped, it is made empty first), else a free one.
+    extra goes into the manifest."""
+    backup = into if into is not None else plan_backup(project, version)
     for leftover in backup.iterdir() if backup.exists() else ():
         shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
-    backup.mkdir(exist_ok=True)
+    (backup / "project").mkdir(parents=True, exist_ok=True)
     db = project.db_path
     files = {}
     for path in sorted(db.parent.glob(db.name + "*")):
         shutil.copy2(path, backup / path.name)
         files[path.name] = {"size": path.stat().st_size, "digest": digest_file(backup / path.name)}
     kept = {}
-    (backup / "project").mkdir()
     for name in PROJECT_FILES:
         source = project.root / name
         if source.is_file():
@@ -251,19 +247,17 @@ def begin(store, version: int, data_version: int | None = None) -> dict:
     build = upgrade.build()
     if record is None:
         info = pin_info(project)
-        reserved = reserve_backup(project, version)
-        record = {"started": now_utc(), "from_schema": version, "backup": project.rel(reserved), **info,
-                  "target": rl, "target_build": build}
-        write_record(project, record)
+        record = {"started": now_utc(), "from_schema": version, "backup": project.rel(plan_backup(project, version)),
+                  **info, "target": rl, "target_build": build}
+        write_record(project, record)  # the first durable step: the intention, with the name of the directory it goes to
     else:
         record = {**record, "target": rl, "target_build": build, "resumed": int(record.get("resumed") or 0) + 1}
     manifest = backup_manifest(project, record.get("backup"))
     if manifest is None or (data_version is not None and manifest.get("data_version") != data_version):
-        earlier = record.get("earlier_backups") or []
-        if manifest is not None:  # whole, but of records that have moved on: kept, and said
-            earlier = [*earlier, record["backup"]]
-            record = {**record, "backup": project.rel(reserve_backup(project, version)), "earlier_backups": earlier}
-        write_record(project, record)
+        if manifest is not None:  # whole, but of records that have moved on: kept, and said; the new copy is named first
+            record = {**record, "earlier_backups": [*(record.get("earlier_backups") or []), record["backup"]],
+                      "backup": project.rel(plan_backup(project, version))}
+            write_record(project, record)
         make_backup(project, version, {**{k: record.get(k) for k in ("pin", "pin_build", "pin_source")},
                                        "target": rl, "target_build": build, "data_version": data_version},
                     into=project.abs(record["backup"]))

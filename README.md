@@ -41,7 +41,9 @@ waits on it, it ends its turn. Sessions are closed by the command that ends thei
 The observer `rl watch` (in its own tab, started by `rl resume`) is optional and read-only: it redraws the
 research page `docs/research.html`, delivers notices that did not get through to open idle sessions, reminds once
 of an item waiting past `agents.deadlines`, and records sessions at a dialog for the coordinator to answer
-(`rl agent dialog/answer`). It opens, claims and closes nothing; without it research goes on.
+(`rl agent dialog/answer`). It opens the session of a recipient whose work did not reach it (also when its agent is
+gone: a pane closed in herdr; never the coordinator's or the user's, and not one closed with `rl session close`),
+and claims nothing, closes no session and finishes no merge; without it research goes on.
 
 The hypothesis tree holds research claims only: what it takes to test one (data, baselines, calibration, checks)
 is tasks under its hypothesis task, and one scientist owns the whole test. The coordinator has the tree drafted
