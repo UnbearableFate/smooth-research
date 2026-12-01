@@ -298,10 +298,12 @@ class Tx:
                     frontier.append((e["id"], e["label"]))
         return False
 
-    def event(self, type_: str, entity_id: str | None = None, summary: str = "") -> None:
+    def event(self, type_: str, entity_id: str | None = None, summary: str = "") -> str:
+        """Append an event to the log; returns its id (the instance a dialog, for one, is told apart by)."""
         eid = self.next_id("Event")
         self.create("Event", {"id": eid, "seq": int(eid.split("-")[1]), "type": type_, "entity_id": entity_id,
                               "actor": self.actor, "summary": summary[:500]})
+        return eid
 
     def request(self, op: str, request_id: str, digest: str) -> dict | None:
         """Return the stored result of a repeated request; refuse the same id with different content."""
@@ -456,12 +458,14 @@ class Store:
                 os.close(gate)
 
     @contextmanager
-    def _open(self, write: bool) -> Iterator[Database]:
+    def _open(self, write: bool, until: float | None = None) -> Iterator[Database]:
+        """until: the time.monotonic() by which the caller's whole wait for the records ends (the retry for a database
+        another process holds open stops there if that is sooner than OPEN_RETRY_S)."""
         if not self.path.exists():
             raise RLError("NO_PROJECT", f"no research database at {self.path}: the project has not started; "
                                         "run `rl start --plan <plan.md>` in a terminal")
         switch.engine_check()  # the library this process loaded is the locked one, before the records are opened
-        deadline = time.monotonic() + OPEN_RETRY_S
+        deadline = min(time.monotonic() + OPEN_RETRY_S, until if until is not None else float("inf"))
         while True:
             db = Database(self.path, read_only=not write)
             try:
@@ -488,12 +492,23 @@ class Store:
         finally:
             db.close()
 
-    def _ready(self, timeout: float | None = None) -> None:
+    @staticmethod
+    def _budget(timeout: float | None) -> float:
+        """The time.monotonic() by which a read or a write must have the records: its timeout (LOCK_TIMEOUT_S by default)
+        counted once for everything it waits for (the check of the format, the lock, the open), not again for each."""
+        return time.monotonic() + (LOCK_TIMEOUT_S if timeout is None else timeout)
+
+    @staticmethod
+    def _left(until: float) -> float:
+        return max(0.05, until - time.monotonic())
+
+    def _ready(self, timeout: float | None = None, until: float | None = None) -> None:
         """Once per store: an older project is upgraded in place (upgrade.migrate); a newer one is only read.
-        timeout: the caller's wait for the lock (the upgrade itself takes as long as it takes)."""
+        timeout: the caller's wait for the lock (the upgrade itself takes as long as it takes); until: the end of the
+        caller's whole wait (time.monotonic()), which the check shares with the lock and the open that follow."""
         if self._checked:
             return
-        with self._lock(exclusive=False, timeout=timeout), self._open(write=False) as db, db.read() as txn:
+        with self._lock(exclusive=False, timeout=timeout), self._open(write=False, until=until) as db, db.read() as txn:
             version = Tx(txn, False, self.actor).meta().get("schema_version")
         if not isinstance(version, int):
             raise RLError("CORRUPT", f"the research database has no schema version: {self.path}")
@@ -520,9 +535,12 @@ class Store:
 
     @contextmanager
     def read(self, timeout: float | None = None) -> Iterator[Tx]:
-        """One consistent read. timeout: how long to wait for the lock (LOCK_TIMEOUT_S by default)."""
-        self._ready(timeout)
-        with self._lock(exclusive=False, timeout=timeout), self._open(write=False) as db, db.read() as txn:
+        """One consistent read. timeout: how long to wait for the records in all (LOCK_TIMEOUT_S by default): the format
+        check, the lock and the open share it."""
+        until = self._budget(timeout)
+        self._ready(self._left(until), until)
+        with self._lock(exclusive=False, timeout=self._left(until)), self._open(write=False, until=until) as db, \
+                db.read() as txn:
             yield Tx(txn, False, self.actor, self.project)
 
     @contextmanager
@@ -532,12 +550,14 @@ class Store:
         if self.read_only:
             raise RLError("READ_ONLY", "this command records something, and --read-only writes nothing: nothing was "
                                        "written")
-        self._ready(timeout)
+        until = self._budget(timeout)
+        self._ready(self._left(until), until)
         if self.newer:
             raise RLError("UNSUPPORTED", f"this project was written by a newer smooth-research (record format "
                                          f"{self.newer}; this CLI writes {SCHEMA_VERSION}): it can still be read, "
                                          "but writes need the newer plugin. Update the plugin; nothing was written")
-        with self._lock(exclusive=True, timeout=timeout), self._open(write=True) as db, db.write() as txn:
+        with self._lock(exclusive=True, timeout=self._left(until)), self._open(write=True, until=until) as db, \
+                db.write() as txn:
             tx = Tx(txn, True, self.actor, self.project)
             meta = tx.meta()
             found = meta.get("schema_version")

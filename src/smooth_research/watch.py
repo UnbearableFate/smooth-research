@@ -256,7 +256,10 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     if info is None:
         again = sessions.rebind(store, name)  # its pane id went stale while its agent lives on in its tab
         if again is None:
-            return None  # its agent is gone: rl status lists it; the next command for it opens it again
+            # its agent is in no pane and under no name (herdr answered; a herdr that does not answer raised): the record
+            # ends, so that the session opens again for the work that waits (design 2026-12-01, B1)
+            sessions.end_gone(store, s)
+            return f"{name}: its agent is gone; its record ended"
         s = again
         pane, info = launch.bound(store, s)
         if info is None:
@@ -264,8 +267,7 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     status, s = sessions._status(store, s, pane, info)
     if status != "idle" and status != "done":
         return None
-    if name in TALKS_WITH_USER and sessions._minutes(s.get("last_user_at")) < agents_value(config,
-                                                                                          "user_quiet_minutes"):
+    if name in TALKS_WITH_USER and sessions.user_talking(store, s):
         return None
     told, reminded = s.get("told") or {}, s.get("reminded") or {}
     with store.read() as tx:  # what was typed TYPE_TRIES times and not taken up is typed no more (bugfix design 2)
@@ -330,13 +332,13 @@ def reopen(store: Store, by_to: dict[str, list[inbox.Item]]) -> list[str]:
 
 
 def _reopen_one(store: Store, name: str, its: list[inbox.Item], wait_s: float) -> str | None:
-    """The opening of one recipient, or None when it is not due."""
+    """The opening of one recipient, or None when it is not due: work waits that its last session did not take up (its
+    agent being gone counts as taking up nothing), two beats old, and nobody closed it by hand."""
     with store.read() as tx:
         if sessions.hand_closed(tx, name):
             return None
-        last = sessions.latest_row(tx, name)
-        told = (last or {}).get("told") or {}
-        late = [i for i in its if i.key() not in told and inbox.minutes_since(i.since) * 60 >= wait_s]
+        late = [i for i in sessions.undelivered(tx, store.project.config, name)
+                if inbox.minutes_since(i.since) * 60 >= wait_s]
     if not late:
         return None
     s, _, _ = sessions.live(store, name)

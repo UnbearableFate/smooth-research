@@ -802,12 +802,18 @@ class Rules:
                      note=m["text"][:300], extra={"msg": m["id"]})
 
     def sessions_blocked(self) -> None:
+        """A session at a dialog is an item for the coordinator (the user, for the coordinator's own). Each dialog is an
+        instance of its own (Session.needs_decision_id: the event that noted it), so the second dialog of the same
+        session is news, not "told already"; a dialog noted before schema 9 has no instance and keeps its old key."""
         for s in self.sessions:
             if s["status"] == "open" and s.get("needs_decision"):
                 to = "user" if s["role"] == "coordinator" else "coordinator"
+                instance = s.get("needs_decision_id")
+                noted = self.tx.get(instance, "Event") if instance else None
                 self.add(type="session-needs-decision", to=to, subject=s["name"], ask=f"answer {s['name']}'s dialog",
-                         cmd=f"rl agent answer {s['name']} \"<option>\" --reason ..", since=s.get("last_active_at")
-                         or now_utc(), frm="watch", note=s["needs_decision"][:300])
+                         cmd=f"rl agent answer {s['name']} \"<option>\" --reason ..",
+                         since=(noted or {}).get("created_at") or s.get("last_active_at") or now_utc(), frm="watch",
+                         note=s["needs_decision"][:300], extra={"rev": instance} if instance else {})
 
     def deps(self, task: dict) -> list[dict]:
         return [d for d in (self.by_id.get(e["id"]) for e in self.tx.out(task["id"], "depends_on")) if d]

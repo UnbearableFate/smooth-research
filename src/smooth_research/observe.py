@@ -159,8 +159,7 @@ def _remind(store: Store, s: dict, pane: str, status: str, screen: str, items: l
         return f"{name}: its usage limit has passed; nothing waits on it"
     if status not in ("idle", "done") or launch.unseen(s.get("host"), screen):
         return f"{name}: its usage limit has passed; not reminded (it is {status} or at a dialog)"
-    quiet = agents_value(store.project.config, "user_quiet_minutes")
-    if name in TALKS_WITH_USER and sessions._minutes(s.get("last_user_at")) < quiet:
+    if name in TALKS_WITH_USER and sessions.user_talking(store, s):
         return f"{name}: its usage limit has passed; not reminded (the user talks to it)"
     text = sessions.notice_text(items, " — your usage limit has passed: these still wait on you.")
     why = sessions.type_items(store, s, pane, items, text, tell=False, count=False)
@@ -258,9 +257,9 @@ def health(store: Store, opened: list[dict], by_to: dict[str, list[inbox.Item]],
     pane, info = launch.bound(store, coord)
     if info is None or (info.get("agent_status") or "") not in ("idle", "done"):
         return [line + " (the coordinator is busy; rl status shows it)"]
-    if sessions._minutes(coord.get("last_user_at")) < agents_value(store.project.config, "user_quiet_minutes"):
+    if sessions.user_talking(store, coord):
         return [line + " (the user talks to the coordinator; rl status shows it)"]
-    why = sessions.type_items(store, coord, pane, [], f"[rl observer] {line}. Free space before jobs fail (rl "
+    why = sessions.type_items(store, coord, pane, [], f"{sessions.NOTICE} {line}. Free space before jobs fail (rl "
                               "status shows the disks).", tell=False, count=False)
     if why is None:
         return [line + " (told the coordinator)"]

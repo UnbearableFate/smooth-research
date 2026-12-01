@@ -260,6 +260,9 @@ def status_lines(store: Store) -> list[str]:
     from . import sessions
     gitops.warm(store)
     with store.read() as tx:
+        sessions_open = [x for x in tx.all("Session") if x["status"] == "open"]
+    states = sessions.liveness(store, sessions_open)  # herdr is asked before the lock, and nothing is written
+    with store.read() as tx:
         items = inbox.all_items(tx, store.project.config)
         lines = [f"project {store.project.root} · data_version {tx.meta().get('data_version')}"]
         lines += watch.status_lines(store)
@@ -296,6 +299,14 @@ def status_lines(store: Store) -> list[str]:
         idle = sorted({i.to for i in inbox.work(items) if i.to not in opened and i.to != "user"})
         lines.append(f"work but no open session ({len(idle)}):")
         lines += [f"  {n}: rl session open {n} (or rl resume)" for n in idle]
+        away = sorted(n for n, st in states.items() if st == "gone" and n in opened)
+        if away:
+            lines.append(f"agent not in herdr ({len(away)}):")
+            lines += [f"  {n}: its agent is not in herdr (it exited or its pane was closed); the observer, rl resume or "
+                      "the next command for it opens it again when work waits for it" for n in away]
+        unsure = sorted(n for n, st in states.items() if st == "unknown" and n in opened)
+        if unsure and not herdr.problem():
+            lines.append(f"agent not checked ({len(unsure)}): " + ", ".join(unsure) + " (herdr did not answer)")
         over = sorted(n for n in opened if n not in {i.to for i in inbox.work(items)} and sessions.finished(tx, n))
         lines.append(f"work ended, session still open ({len(over)}):")
         lines += [f"  {n}: rl session close {n}" for n in over]

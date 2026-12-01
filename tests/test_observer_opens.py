@@ -181,3 +181,79 @@ def test_a_store_busy_before_the_pane_starts_starts_nothing(project, rl, fake, m
 
 def _refusing(self, timeout=None):
     raise RLError("LOCKED", "the research store stayed busy")
+
+
+# -- design 2026-12-01, B1: an agent that is gone after it was told everything -------------------------------------
+
+
+def _told_everything_then_gone(project, rl, fake):
+    """The scientist's session opened with its work and was told all of it; then its agent exits (crash, killed, or the
+    user closed its pane in herdr: only rl session close counts as closing by hand)."""
+    flow.approved(project, rl)
+    first = opened(project)[S]
+    assert first["told"], "the first prompt told it its work"
+    del fake.agents[first["herdr_pane"]]
+    return first
+
+
+def test_an_agent_that_is_gone_after_it_was_told_everything_gets_a_new_session_for_the_work_that_waits(
+        project, rl, fake, old):
+    first = _told_everything_then_gone(project, rl, fake)
+    n = _starts(fake)
+    done = watch.beat(project)["actions"]
+    assert any("its agent is gone" in d for d in done)  # judged and recorded by the observer
+    assert _starts(fake) == n + 1, done  # and opened again in the same beat, all of its work undelivered
+    again = opened(project)[S]
+    assert again["id"] != first["id"] and again["conversations"] == 2
+    assert "T-0001" in fake.prompts[-1][1]
+    with project.read() as tx:
+        assert "its agent is gone" in [e["summary"] for e in tx.events("session.closed", S)]
+    watch.beat(project)
+    assert _starts(fake) == n + 1  # once
+
+
+def test_an_agent_that_lives_on_in_another_pane_is_bound_again_not_ended_and_not_opened_twice(project, rl, fake, old):
+    first = _told_everything_then_gone(project, rl, fake)
+    n = _starts(fake)
+    name = f"{first['entry'] and ''}"  # (the herdr name of the session)
+    from smooth_research import launch
+    herdr_name = launch.herdr_name(project, S)
+    fake.tabs["w1:t9"] = herdr_name  # herdr renumbered it: the agent is in another pane of the tab rl made
+    fake.agents["w1:p9"] = {"name": herdr_name, "agent_status": "idle", "state_change_seq": 1}
+    watch.beat(project)
+    assert _starts(fake) == n and opened(project)[S]["herdr_pane"] == "w1:p9"
+    with project.read() as tx:
+        assert "its agent is gone" not in [e["summary"] for e in tx.events("session.closed", S)]
+
+
+def test_a_herdr_that_cannot_be_asked_ends_no_record(project, rl, fake, monkeypatch, old):
+    first = _told_everything_then_gone(project, rl, fake)
+    real = fake.call
+
+    def down(*args, timeout=90):
+        if args[:2] == ("agent", "get"):
+            raise RLError("HERDR", "herdr did not answer")
+        return real(*args, timeout=timeout)
+    monkeypatch.setattr(herdr, "call", down)
+    n = _starts(fake)
+    done = watch.beat(project)["actions"]
+    assert opened(project)[S]["id"] == first["id"] and _starts(fake) == n  # not judged: nothing ended, nothing opened
+    assert not any("its agent is gone" in d for d in done)
+
+
+def test_a_session_closed_by_hand_is_not_opened_when_its_agent_happens_to_be_gone(project, rl, fake, old):
+    first = _told_everything_then_gone(project, rl, fake)
+    ok(rl("session", "close", S))  # its agent is already gone: the record ends as closed by hand
+    n = _starts(fake)
+    watch.beat(project)
+    assert _starts(fake) == n and S not in opened(project)
+
+
+def test_rl_status_shows_whether_an_agent_is_there_and_writes_nothing(project, rl, fake):
+    first = _told_everything_then_gone(project, rl, fake)
+    with project.read() as tx:
+        before = tx.meta()["data_version"]
+    code, out, _ = rl("--read-only", "status")
+    assert code == 0 and f"{S}: its agent is not in herdr" in out
+    with project.read() as tx:
+        assert tx.meta()["data_version"] == before and sessions.open_record(tx, S)["id"] == first["id"]

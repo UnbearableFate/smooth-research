@@ -2,6 +2,7 @@
 
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -85,3 +86,23 @@ def test_read_only_reads_without_making_the_gate(project):
     with ro.read() as tx:
         assert tx.meta().get("schema_version")
     assert not gate.exists()
+
+
+def test_a_read_has_one_budget_for_the_format_check_the_lock_and_the_open(project, monkeypatch):
+    """Design 2026-12-01, A7: read(timeout) is one budget. A store that has not looked at the format yet used to wait
+    up to the whole timeout for the lock to check it and again up to the whole timeout to read: what the check waited
+    is taken off what the lock may wait next."""
+    fresh = Store(project.project, "test")  # has not checked the format: _ready takes the lock too
+    real = Store._lock
+    given: list[float] = []
+
+    @contextmanager
+    def slow_lock(self, exclusive, timeout=None):
+        given.append(timeout)
+        time.sleep(0.3)  # a lock that was waited for
+        with real(self, exclusive, timeout):
+            yield
+    monkeypatch.setattr(Store, "_lock", slow_lock)
+    with fresh.read(timeout=2.0):
+        pass
+    assert len(given) == 2 and given[0] <= 2.0 and given[1] < given[0] - 0.25, given  # the second has what is left

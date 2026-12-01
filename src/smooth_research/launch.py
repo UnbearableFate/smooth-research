@@ -554,6 +554,33 @@ def _moved(target: str, before: str, wait: float = 2.0) -> str:
     return screen
 
 
+_OPTION = re.compile(r"^(?:[" + "".join(SELECTED) + r"]\s*)?\d+[.)]\s*(.*)$")
+
+
+def dialog_signature(text: str) -> str | None:
+    """What identifies the dialog a screen excerpt shows: the question above its options and the options' labels. Which
+    option is selected, a spinner or a timer is not part of it (the same dialog redrawn); None when no options can be
+    told (a dialog this does not recognize: it is judged the same as the one before, never a new one for every redraw)."""
+    parts = [p.strip() for p in re.split(r" / |\n", text) if p.strip()]
+    first = next((i for i, p in enumerate(parts) if _OPTION.match(p)), None)
+    if first is None:
+        return None
+
+    def clean(x: str) -> str:
+        x = re.sub(r"\(?\d+(?:\.\d+)?\s*[smh]\)?|\b\d{1,2}:\d{2}(?::\d{2})?\b", "", x)  # timers
+        x = re.sub("[\u2800-\u28ff✻✶✳✢·⏺◐◓◑◒]", "", x)  # spinners
+        return " ".join(x.split()).casefold()
+    labels = [clean(_OPTION.match(p).group(1)) for p in parts[first:] if _OPTION.match(p)]
+    return clean(parts[first - 1] if first else "") + "|" + "|".join(labels)
+
+
+def same_dialog(before: str | None, now: str | None) -> bool:
+    """Whether the screen now shows the dialog that was recorded (design 2026-12-01, B2): the same question and options;
+    a change of timer, spinner or selection is the same dialog, and so is any text of which no options can be told."""
+    a, b = dialog_signature(before or ""), dialog_signature(now or "")
+    return a is None or b is None or a == b
+
+
 def excerpt(screen: str, chars: int = 600) -> str:
     """The bottom of a screen, where a dialog sits, as one line (without the lines that name the signed-in user)."""
     shown = " / ".join(" ".join(x.split()) for x in redact(screen).splitlines() if x.strip())

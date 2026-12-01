@@ -171,9 +171,11 @@ def test_a_pane_id_that_now_holds_another_agent_is_left_alone(project, rl, fake)
     fake.agents[s["herdr_pane"]]["name"] = "other1234-scientist-h1"
     fake.tabs[s["herdr_tab"]] = "other1234-scientist-h1"
     prompts = len(fake.prompts)
-    watch.beat(project)
-    assert sessions.close(project, S, "test").startswith(f"{S}: closed (test)")  # the record ends; the tab is not ours
-    assert s["herdr_tab"] in fake.tabs
+    watch.beat(project)  # its agent is in no pane and under no name (herdr's is another's): the record ends (design 12-01, B1)
+    assert S not in opened(project)
+    with project.read() as tx:
+        assert [e["summary"] for e in tx.events("session.closed", S)][-1] == "its agent is gone"
+    assert s["herdr_tab"] in fake.tabs  # and the tab, which is not ours, is left as it is
     assert not any(p == s["herdr_pane"] for p, _ in fake.prompts[prompts:])
     assert not any(c[:2] == ("tab", "close") for c in fake.calls)
 
@@ -382,3 +384,95 @@ def test_the_observer_reads_its_own_project_again_whatever_the_environment_says(
     research.init_project(other, "plan.md", "other")
     monkeypatch.setenv("SMOOTH_RESEARCH_PROJECT", str(other))
     assert watch._fresh(project).project.root == project.project.root
+
+
+# -- design 2026-12-01, B2: each dialog is an instance of its own ----------------------------------------------------------
+
+
+def _screen(monkeypatch, text: str) -> None:
+    monkeypatch.setattr(herdr, "read", lambda target: text)
+
+
+A = "Do you want to proceed?\n❯ 1. Yes\n  2. No"
+B = "Allow editing outside the project?\n❯ 1. Allow once\n  2. Deny"
+
+
+def _dialog_items(project):
+    return [i for i in flow.items(project, "coordinator") if i.type == "session-needs-decision"]
+
+
+def test_the_second_dialog_of_one_session_is_news_to_the_coordinator_again(project, rl, fake, monkeypatch):
+    flow.approved(project, rl)
+    pane = opened(project)[S]["herdr_pane"]
+    _screen(monkeypatch, A)
+    fake.set(pane, "blocked")
+    watch.beat(project)
+    [first] = _dialog_items(project)
+    assert first.extra["rev"] and first.key().endswith(f"@{first.extra['rev']}")
+    fake.set(pane, "idle")  # answered: the dialog is gone ...
+    watch.beat(project)
+    assert not _dialog_items(project) and opened(project)[S].get("needs_decision_id") is None
+    _screen(monkeypatch, A)  # ... and the same question comes again, a dialog of its own
+    fake.set(pane, "blocked")
+    watch.beat(project)
+    [second] = _dialog_items(project)
+    assert second.key() != first.key() and second.extra["rev"] != first.extra["rev"]
+    with project.read() as tx:
+        dialogs = [e for e in tx.events("session.dialog", S)]
+    assert [e["id"] for e in dialogs] == [first.extra["rev"], second.extra["rev"]]  # an event each, however soon
+
+
+def test_a_dialog_replaced_by_another_while_the_session_stays_blocked_is_a_new_instance(project, rl, fake, monkeypatch):
+    flow.approved(project, rl)
+    pane = opened(project)[S]["herdr_pane"]
+    _screen(monkeypatch, A)
+    fake.set(pane, "blocked")
+    watch.beat(project)
+    [first] = _dialog_items(project)
+    _screen(monkeypatch, B)  # no idle was seen between: the screen shows another question
+    watch.beat(project)
+    [second] = _dialog_items(project)
+    assert second.key() != first.key() and "Allow editing" in second.note
+
+
+def test_the_same_dialog_redrawn_is_the_same_instance(project, rl, fake, monkeypatch):
+    flow.approved(project, rl)
+    pane = opened(project)[S]["herdr_pane"]
+    _screen(monkeypatch, "Do you want to proceed? (12s)\n❯ 1. Yes\n  2. No")
+    fake.set(pane, "blocked")
+    watch.beat(project)
+    [first] = _dialog_items(project)
+    for redrawn in ("Do you want to proceed? (47s)\n  1. Yes\n❯ 2. No", "✻ Do you want to proceed? (2m)\n❯ 1. Yes\n  2. No"):
+        _screen(monkeypatch, redrawn)  # a timer, the selection, a spinner
+        watch.beat(project)
+    [again] = _dialog_items(project)
+    assert again.key() == first.key()  # the instance stays ...
+    assert "(2m)" in again.note  # ... while its text follows what the screen shows
+    with project.read() as tx:
+        assert len(tx.events("session.dialog", S)) == 1
+
+
+def test_a_screen_with_no_options_to_recognize_is_one_instance_however_it_changes(project, rl, fake, monkeypatch):
+    flow.approved(project, rl)
+    pane = opened(project)[S]["herdr_pane"]
+    _screen(monkeypatch, "Press enter to continue (1)")
+    fake.set(pane, "blocked")
+    watch.beat(project)
+    _screen(monkeypatch, "Press enter to continue (2)")
+    watch.beat(project)
+    with project.read() as tx:
+        assert len(tx.events("session.dialog", S)) == 1
+
+
+def test_a_session_opened_at_a_dialog_notes_it_the_same_way(project, rl, fake, monkeypatch):
+    from smooth_research import launch as launch_mod
+    real = launch_mod.start_agent
+
+    def at_a_dialog(store, s, resume=None):
+        return {**real(store, s, resume=resume), "waiting": "Do you want to proceed? / ❯ 1. Yes / 2. No"}
+    monkeypatch.setattr(launch_mod, "start_agent", at_a_dialog)
+    flow.approved(project, rl)
+    row = opened(project)[S]
+    assert row["needs_decision"] and row["needs_decision_id"]
+    with project.read() as tx:
+        assert [e["id"] for e in tx.events("session.dialog", S)] == [row["needs_decision_id"]]

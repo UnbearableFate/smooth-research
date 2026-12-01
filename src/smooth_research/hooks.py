@@ -181,22 +181,28 @@ def stop(host: str, raw: str) -> dict:
 
 def user_prompt(host: str, raw: str) -> dict:
     """UserPromptSubmit (the coordinator, the tree builder): note that the user speaks, and add what is new (3.2,
-    case 5)."""
+    case 5). The note comes first: working out what is new can take long, and a hook the host kills after 30 s must
+    not leave the user's word unrecorded (design 2026-12-01, B3). A prompt that is one of rl's own notices (the
+    observer's, a command's) is not the user's: it notes nothing."""
     event = _event(raw)
     if os.environ.get(ENV_SESSION) not in TALKS_WITH_USER:
         return {}
     try:
         prompt = str(event.get("prompt") or "")
         deadline = time.monotonic() + HOOK_BUDGET_S
+        found = _session_of(event)
+        if not found:
+            return {}
+        store, s = found
+        if prompt.lstrip().startswith(NOTICE):  # rl's own notice, typed by a command: not the user, told already
+            return {}
+        with store.write(timeout=_left(deadline)) as tx:
+            tx.update(s["id"], {"last_user_at": now_utc()})
         with gitops.within(deadline):
             found = _untold(event, work_only=False, deadline=deadline)  # the user hears of reports too (2.5)
         if not found:
             return {}
         store, s, items = found
-        if prompt.lstrip().startswith(NOTICE):  # rl's own notice, typed by a command: not the user, told already
-            return {}
-        with store.write(timeout=_left(deadline)) as tx:
-            tx.update(s["id"], {"last_user_at": now_utc()})
         if not items:
             return {}
         from .sessions import mark_told
@@ -207,6 +213,20 @@ def user_prompt(host: str, raw: str) -> dict:
         return {}
     except Exception:
         return _trouble(event)
+
+
+def _session_of(event: dict):
+    """(store, the open record of the session this hook runs in), or None: found without computing anything."""
+    name = os.environ.get(ENV_SESSION)
+    if not name:
+        return None
+    from . import sessions
+    from .store import Store
+    project = find_project(start=Path(event.get("cwd") or ".").resolve())
+    store = Store(project, name)
+    with store.read(timeout=HOOK_BUDGET_S) as tx:
+        s = sessions.open_record(tx, name)
+    return (store, s) if s is not None else None  # opened by hand (rl session open --print): no record to note it on
 
 
 def _trouble(event: dict) -> dict:

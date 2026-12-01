@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import json
 import os
 import shlex
 import socket
@@ -40,7 +41,7 @@ from .project import agents_value, usable_entries
 from .roles import TALKS_WITH_USER, TREE_BUILDER, parse, scientist_of, task_of
 from .schema import TASK_DONE
 from .store import Store, Tx
-from .util import RLError, now_utc, parse_time
+from .util import RLError, atomic_write, now_utc, parse_time
 
 NOTICE = "[smooth-research]"
 START_MINUTES = 5  # longer than an agent's start and the folder trust question (start_agent waits 90 s)
@@ -390,13 +391,7 @@ def live(store: Store, name: str) -> tuple[dict | None, str | None, dict | None]
         if info is not None:
             return again, pane, info
     if s:  # its agent is gone: the record ends; the session opens again when it has work
-        with store.write() as tx:
-            now = tx.get(s["id"], "Session")  # unless it was closed, rebound or reopened meanwhile
-            gone = now and now["status"] == "open" and now.get("herdr_pane") == s.get("herdr_pane") \
-                and now.get("herdr_tab") == s.get("herdr_tab")
-            if gone:
-                tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
-                tx.event("session.closed", name, "its agent is gone")
+        now, gone = end_gone(store, s)
         if now and not gone and now["status"] == "open" and not starting(now):  # bound again meanwhile: that one
             pane, info = launch.bound(store, now)
             if info is not None:
@@ -404,36 +399,137 @@ def live(store: Store, name: str) -> tuple[dict | None, str | None, dict | None]
     return None, None, None
 
 
+GONE = "its agent is gone"  # the summary of the session.closed event that ends a record whose agent is not there
+
+
+def end_gone(store: Store, s: dict) -> tuple[dict | None, bool]:
+    """End the record s, whose agent is in no pane and was found under no name (the caller looked, and herdr answered:
+    a herdr that does not answer is no judgment): in a write that reads it again first, so a record closed, rebound
+    or reopened meanwhile is left as it is. Returns (the record as it is now, whether this ended it). Only the paths
+    that may write call it (the observer, the commands); rl status only shows (liveness)."""
+    with store.write() as tx:
+        now = tx.get(s["id"], "Session")
+        gone = bool(now and now["status"] == "open" and now.get("herdr_pane") == s.get("herdr_pane")
+                    and now.get("herdr_tab") == s.get("herdr_tab"))
+        if gone:
+            tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
+            tx.event("session.closed", s["name"], GONE)
+    return now, gone
+
+
+def liveness(store: Store, rows: list[dict]) -> dict[str, str]:
+    """Session name -> in | gone | unknown for open session records, asked of herdr and written nowhere: in when its agent
+    is in its pane or lives on under its name elsewhere (the observer binds that again), gone when herdr answers
+    that none does, unknown when herdr cannot be asked or the session is being started (rl status shows it)."""
+    out: dict[str, str] = {}
+    problem = herdr.problem()
+    for s in rows:
+        name = s["name"]
+        if s.get("terminal"):
+            alive = terminal_alive(s)
+            out[name] = "unknown" if alive is None else "in" if alive else "gone"
+            continue
+        if problem or starting(s):
+            out[name] = "unknown"
+            continue
+        try:
+            pane, info = launch.bound(store, s)
+            if info is None:
+                info = herdr.agent(launch.herdr_name(store, name))
+            out[name] = "in" if info else "gone"
+        except RLError:
+            out[name] = "unknown"
+    return out
+
+
 # -- telling -----------------------------------------------------------------------------------------------------
+
+
+HOOKLESS = ("pi",)  # hosts with no UserPromptSubmit hook: nothing tells rl that the user typed (design 2026-12-01, B3)
+CHANGES = "observer-changes.json"  # session name -> {seq, at}: when the state of a hookless session was last seen to change
+
+
+def _changes(store: Store) -> dict:
+    try:
+        found = json.loads((store.project.state_dir / CHANGES).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def note_change(store: Store, name: str, seq) -> None:
+    """The state of a session that talks with the user (and whose host has no hook that says when the user types) was seen to
+    change. Kept in a state file of the observer's, not in the records: a change may be the agent's own turn ending or the
+    user typing, and nothing tells which, so a recorded user's word is never inferred from it."""
+    data = _changes(store)
+    if (data.get(name) or {}).get("seq") == seq:
+        return
+    data[name] = {"seq": seq, "at": now_utc()}
+    try:
+        atomic_write(store.project.state_dir / CHANGES, json.dumps(data).encode())
+    except OSError:
+        pass  # a heuristic: the next change writes it again
+
+
+def user_talking(store: Store, s: dict) -> bool:
+    """The user talked to this session lately: nothing is typed into its pane meanwhile (agents.user_quiet_minutes). Its
+    UserPromptSubmit hook notes it (last_user_at); for a host without that hook, the quiet is kept after any change of
+    its state the observer saw, which is the user typing or the agent finishing: waiting too long is the safe error."""
+    quiet = agents_value(store.project.config, "user_quiet_minutes")
+    if _minutes(s.get("last_user_at")) < quiet:
+        return True
+    if s["name"] in TALKS_WITH_USER and s.get("host") in HOOKLESS:
+        return _minutes((_changes(store).get(s["name"]) or {}).get("at")) < quiet
+    return False
 
 
 def _status(store: Store, s: dict, pane: str, info: dict) -> tuple[str, dict]:
     """The agent's state as herdr sees it, a dialog herdr reports as idle counted as one (Codex's hook review), and
-    the session's record kept up to date (needs_decision, last_seq, last_user_at)."""
+    the session's record kept up to date (needs_decision, last_seq). The user's typing is not read from a change of
+    state: only the UserPromptSubmit hook records it (last_user_at)."""
     status, seq = info.get("agent_status") or "unknown", info.get("state_change_seq")
     changes: dict = {}
     if seq is not None and seq != s.get("last_seq"):
         changes.update(last_seq=seq, last_active_at=now_utc())
-        if s["name"] in TALKS_WITH_USER and _minutes(s.get("last_prompt_at")) * 60 > 2 * agents_value(
-                store.project.config, "beat_seconds"):
-            changes["last_user_at"] = now_utc()  # it moved without a prompt of ours: the user talks to it
+        if s["name"] in TALKS_WITH_USER and s.get("host") in HOOKLESS and _minutes(s.get("last_prompt_at")) * 60 > 2 \
+                * agents_value(store.project.config, "beat_seconds"):
+            note_change(store, s["name"], seq)  # it moved without a prompt of ours
     screen = herdr.read(pane) if status in ("idle", "done") and s["host"] in launch.UNSEEN else ""
+    dialog = None
     if status != "blocked" and launch.unseen(s["host"], screen):
         status = "blocked"
-        seen = f"waits at a dialog herdr does not see ({launch.excerpt(screen, 300)})"
-        if seen != s.get("needs_decision"):
-            changes["needs_decision"] = seen
+        dialog = f"waits at a dialog herdr does not see ({launch.excerpt(screen, 300)})"
     elif status == "blocked":
-        seen = launch.excerpt(herdr.read(pane), 300)
-        if seen != s.get("needs_decision"):
-            changes["needs_decision"] = seen
-    elif s.get("needs_decision"):
-        changes["needs_decision"] = None
+        dialog = launch.excerpt(herdr.read(pane), 300)
+    shown, new_dialog = dialog_changes(s, dialog)
+    changes.update(shown)
     if changes:
         with store.write() as tx:
+            if new_dialog:
+                changes["needs_decision_id"] = note_dialog(tx, s, dialog)
             tx.update(s["id"], changes)
         s = {**s, **changes}
     return status, s
+
+
+def dialog_changes(s: dict, dialog: str | None) -> tuple[dict, bool]:
+    """The changes to a session record for the dialog its screen shows now (None: none), and whether it is a new
+    instance (design 2026-12-01, B2): a dialog that appears where none was recorded, or one that replaces another (not
+    the same question and options: launch.same_dialog) is a new instance, which gets its own event and id; the same
+    dialog redrawn (a timer, a spinner, another option selected) only has its text kept up to date; no dialog clears
+    both. One function for every path that sees a dialog (a session's opening, the observation)."""
+    if dialog is None:
+        return ({"needs_decision": None, "needs_decision_id": None}
+                if s.get("needs_decision") or s.get("needs_decision_id") else {}), False
+    known = s.get("needs_decision")
+    new = not known or not launch.same_dialog(known, dialog)
+    return ({"needs_decision": dialog} if dialog != known else {}), new
+
+
+def note_dialog(tx: Tx, s: dict, dialog: str) -> str:
+    """Record that the session stands at a new dialog: the session.dialog event, whose id is the instance (the item the
+    coordinator gets is about this one; the next dialog is another, however soon it comes)."""
+    return tx.event("session.dialog", s["name"], dialog[:300])
 
 
 NOT_TAKEN = "typed, not taken up"
@@ -561,8 +657,7 @@ def _wake(store: Store, name: str, open_it: bool) -> str:
             return f"{name}: told already"
         if status in ("working", "unknown"):
             return f"{name} is working: its Stop hook hands it {len(items)} new item(s) when it ends its turn"
-        if name in TALKS_WITH_USER and _minutes(s.get("last_user_at")) < agents_value(store.project.config,
-                                                                                      "user_quiet_minutes"):
+        if name in TALKS_WITH_USER and user_talking(store, s):
             who = "the coordinator" if name == "coordinator" else "the tree builder"
             return f"the user is talking to {who}: it gets the news when the user speaks next or when it ends its turn"
         if not typed:
@@ -603,9 +698,19 @@ def latest_row(tx: Tx, name: str) -> dict | None:
     return rows[-1] if rows else None
 
 
+def agent_gone_last(tx: Tx, name: str) -> bool:
+    """The session's last record ended because its agent was gone (the observer or a command found it so), and nothing
+    opened it since: the conversation that was told its items is not there to act on them."""
+    closed = tx.events("session.closed", name)
+    opened = tx.events("session.opened", name)
+    return bool(closed) and closed[-1].get("summary") == GONE and (not opened or opened[-1]["seq"] < closed[-1]["seq"])
+
+
 def undelivered(tx: Tx, config: dict, name: str) -> list[inbox.Item]:
-    """The work items of a session that has none open, not told to its last one."""
-    told = (latest_row(tx, name) or {}).get("told") or {}
+    """The work items of a session that has none open, not told to its last one. A last one whose agent was gone was
+    told nothing that counts: a conversation that is not there took none of it up, so everything that waits is
+    undelivered (design 2026-12-01, B1)."""
+    told = {} if agent_gone_last(tx, name) else (latest_row(tx, name) or {}).get("told") or {}
     return [i for i in inbox.work(inbox.for_recipient(tx, config, name)) if i.key() not in told]
 
 
@@ -664,12 +769,14 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
             tx.event("session.failed", name, exc.message[:300])
         return f"could not open {name}: {exc.message[:300]}; remedy: rl session open {name}"
     bind = {"herdr_tab": started["tab"], "herdr_pane": started["pane"], "host_session_id": started["host_session"],
-            "needs_decision": started["waiting"], "last_active_at": now_utc()}
+            "last_active_at": now_utc()}
+    shown, new_dialog = dialog_changes(s, started["waiting"])
 
     def bound_it(tx: Tx) -> None:
-        tx.update(sid, bind)
+        tx.update(sid, {**bind, **shown, **({"needs_decision_id": note_dialog(tx, s, started["waiting"])}
+                                           if new_dialog else {})})
     unbound = not settle(store, bound_it)  # the pane is started: noting it never starts another (2.3)
-    s = {**s, **bind}
+    s = {**s, **bind, **shown}
     if started["waiting"]:
         return f"{name}: opened, waits at a dialog ({started['waiting'][:200]})" + (
             "; the record of its pane could not be written" if unbound else "")
