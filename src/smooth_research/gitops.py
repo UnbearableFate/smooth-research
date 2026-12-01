@@ -15,6 +15,7 @@ import ast
 import contextlib
 import contextvars
 import json
+import posixpath
 import subprocess
 import time
 from pathlib import Path
@@ -236,8 +237,11 @@ def merge_candidate(project: Project, task_id: str, delivered: str) -> tuple[str
     out = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", delivered, main],
                          cwd=root, capture_output=True, text=True, timeout=120)
     lines = out.stdout.splitlines()
-    if out.returncode != 0:
+    if out.returncode == 1 and lines and FULL.match(lines[0].strip()):  # conflicts: the merged tree's name, then the files
         return None, [x for x in lines[1:] if x.strip()][:20] or [(out.stderr or out.stdout).strip()[-300:]], False
+    if out.returncode != 0:  # git could not make the merge at all (exit 1 too, with no tree: an object it cannot merge)
+        raise RLError("INVALID", f"git could not compute the merge of {delivered[:12]} and {main[:12]} (exit "
+                                 f"{out.returncode}): {(out.stderr or out.stdout).strip()[-300:]}")
     tree = lines[0].strip()
     commit = git(root, "commit-tree", tree, "-p", delivered, "-p", main, "-m",
                  f"Merge {mainline(project)} into {branch_name(project, task_id)} for acceptance of {task_id}")
@@ -290,13 +294,24 @@ def follow(project: Project, task_id: str, delivered: str, commit: str) -> None:
         git(path, "merge", "--ff-only", commit, check=False)
 
 
-def move_mainline(project: Project, commit: str) -> str | None:
-    """Fast-forward the mainline (in the main checkout) to commit; why not, or None when it moved."""
+def move_mainline(project: Project, commit: str) -> tuple[str, str] | None:
+    """Fast-forward the mainline (in the main checkout) to commit. None when it moved; else (kind, why): kind is
+    "moved" (the mainline went on since the commit was made: nothing is wrong with the commit, it is made again
+    from the mainline as it is), "checkout" (the index, a file in the way or a permission: the main checkout is
+    where to look) or "other"."""
     root = top(project)
     out = subprocess.run(["git", "merge", "--ff-only", commit], cwd=root, capture_output=True, text=True, timeout=120)
-    if out.returncode != 0:
-        return (out.stderr or out.stdout).strip()[-400:]
-    return None
+    if out.returncode == 0:
+        return None
+    why = (out.stderr or out.stdout).strip()[-400:]
+    tip = rev(project, mainline(project))
+    if tip and tip != commit and not is_ancestor(project, tip, commit):
+        return "moved", f"the mainline is at {tip[:12]} now, not the commit this merge was made on: {why}"
+    low = why.lower()
+    if any(x in low for x in ("local changes", "would be overwritten", "index.lock", "permission denied", "read-only",
+                              "unable to create", "unable to write", "untracked working tree")):
+        return "checkout", f"the main checkout refused it (index, files or permissions): {why}"
+    return "other", why
 
 
 def only_under(project: Project, base: str, tip: str, allowed: str) -> list[str]:
@@ -310,15 +325,23 @@ def fork_point(project: Project, task_id: str) -> str | None:
     return git(top(project), "merge-base", mainline(project), branch_name(project, task_id), check=False) or None
 
 
-def tracked_and_committed(project: Project, task_id: str, paths: list[str]) -> list[str]:
-    """Of the project-relative paths, those not committed unchanged at the task's head."""
-    wt = checkout_in(project, task_id)
+def missing_in_commit(project: Project, commit: str, paths: list[str]) -> list[str]:
+    """Of the project-relative paths, those the tree of the commit does not hold (design 12-01, D1b). What a delivery
+    records is a commit: the worktree a moment later may hold another one. git ls-tree exits 0 for a path that is
+    not there, and a pathspec such as :(top)README.md names another file than it says, so each path is asked
+    literally and has to come back under its own name."""
+    root, base = top(project), prefix(project)
     bad = []
-    for p in paths:
-        listed = subprocess.run(["git", "ls-files", "--error-unmatch", p], cwd=wt, capture_output=True, text=True)
-        changed = subprocess.run(["git", "status", "--porcelain", "--", p], cwd=wt, capture_output=True, text=True)
-        if listed.returncode != 0 or changed.stdout.strip():
-            bad.append(p)
+    for path in paths:
+        norm = posixpath.normpath(path) if path.strip() else ""
+        if not norm or norm == "." or norm.startswith(("/", "../")) or norm == "..":
+            bad.append(path)
+            continue
+        full = base + norm
+        out = subprocess.run(["git", "--literal-pathspecs", "ls-tree", "-z", "--name-only", commit, "--", full],
+                             cwd=root, capture_output=True, text=True, timeout=60)
+        if out.returncode != 0 or out.stdout.split("\0")[:-1] != [full]:
+            bad.append(path)
     return bad
 
 

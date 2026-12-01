@@ -41,8 +41,9 @@ def test_frozen_projects_of_earlier_formats_keep_working(frozen, tmp_path, rl, m
         code, _, err = rl(*args)
         assert code == 0, (args, err)
     writes = [(("hypothesis", "add", "--title", "Another", "--statement", "s", "--purpose", "p"), "coordinator"),
-              (("phase", "create", "--title", "Phase 2"), "coordinator"),
-              (("question", "--close", "MSG-0001"), "coordinator")]
+              (("phase", "create", "--title", "Phase 2"), "coordinator")]
+    if "MSG-0001" in ids:
+        writes.append((("question", "--close", "MSG-0001"), "coordinator"))
     for args, who in writes:
         code, _, err = rl(*args, who=who)
         assert code == 0, (args, err)

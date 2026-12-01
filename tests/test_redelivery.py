@@ -1,0 +1,286 @@
+"""A delivery that is not accepted yet is replaced by the next one, and every delivery stays whole (design 12-01, D1);
+the outputs of a delivery are those of its commit (D1b); why a merge did not happen is told as it was (D3); the two
+facts of a merge check stay apart (D4)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import flow
+import pytest
+from conftest import git
+from flow import ok
+
+from smooth_research import gitops, refs, snapshot, tasks
+from smooth_research.project import find_project
+from smooth_research.store import Store
+from smooth_research.util import RLError
+
+S = "scientist-H1"
+R = "researcher-T-0002"
+FIRST = ("research/work/T-0002/mean3-0.json",)
+SECOND = ("research/work/T-0002/single-0.json", "research/work/T-0002/notes.md")
+
+
+def conflicting_mainline(project) -> None:
+    root = project.project.root
+    (root / "src" / "avg").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "avg" / "sim.py").write_text("# the mainline's own sim\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "mainline sim")
+
+
+def task(project, tid="T-0002") -> dict:
+    with project.read() as tx:
+        return tx.require(tid)
+
+
+def delivered_once(project, rl) -> str:
+    """flow.delivered with the first delivery's limits and a single output; returns its commit."""
+    flow.dispatched(project, rl)
+    res = [flow.run_arm(project, rl, "single"), flow.run_arm(project, rl, "mean3")]
+    ok(rl("evidence", "add", "--task", "T-0002", "--summary", "mean3 error lower", "--level", "diagnostic",
+          "--results", ",".join(res), who=R))
+    wt = flow.worktree(project, "T-0002")
+    git(wt, "add", "research/work/T-0002")
+    git(wt, "commit", "-qm", "results")
+    ok(rl("task", "test", "T-0002", who=R))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "mean3 lowers the error (EV-0001)", "--limitations",
+          "one seed", "--outputs", FIRST[0], "--note", "first try", who=R))
+    return flow.head(project, "T-0002")
+
+
+def test_a_conflict_the_mainline_merged_in_and_a_second_delivery_that_is_accepted(project, rl):
+    first = delivered_once(project, rl)
+    conflicting_mainline(project)
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "NOT merged" in out and "rl task deliver replaces this delivery" in out
+    assert task(project)["merge_state"] == "conflict" and task(project)["state"] == "delivered"
+    # the researcher merges the mainline into the branch, tests, and delivers again: no return needed
+    wt = flow.worktree(project, "T-0002")
+    git(wt, "merge", "-q", "-X", "ours", "main", "-m", "merge the mainline")
+    (wt / "research" / "work" / "T-0002" / "notes.md").write_text("two seeds, both arms\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "notes")
+    ok(rl("task", "test", "T-0002", who=R))
+    second = flow.head(project, "T-0002")
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "mean3 lowers the error on two seeds (EV-0001)",
+                "--limitations", "two seeds, 300 draws, no tails", "--outputs", ",".join(SECOND), "--reusable",
+                "per-arm errors and the notes", "--note", "merged the mainline", who=R))
+    assert "replacing its earlier delivery" in out
+    t = task(project)
+    assert t["state"] == "delivered" and not t.get("merge_state") and t["delivered_commit"] == second
+    assert t["limitations"] == "two seeds, 300 draws, no tails" and [o["path"] for o in t["outputs"]] == list(SECOND)
+    one, two = t["deliveries"]
+    assert (one["n"], two["n"]) == (1, 2)
+    assert one["commit"] == first and one["limitations"] == "one seed" and one["state_note"] == "first try"
+    assert one["conclusion"] == "mean3 lowers the error (EV-0001)" and one["by"] == R
+    assert [o["path"] for o in one["outputs"]] == list(FIRST) and "reusable" not in one["outputs"][0]
+    assert two["commit"] == second and two["state_note"] == "merged the mainline" and two["by"] == R
+    assert [o["path"] for o in two["outputs"]] == list(SECOND) and two["outputs"][1]["reusable"] == "per-arm errors and the notes"
+    with project.read() as tx:  # an output of the first delivery, that the second does not list, is still registered
+        assert refs.check(tx, project.project, [FIRST[0], SECOND[0]]) == [FIRST[0], SECOND[0]]
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "accepted" in out and task(project)["state"] == "accepted"
+    assert gitops.is_ancestor(project.project, second, git(project.project.root, "rev-parse", "HEAD"))
+
+
+def test_a_task_that_has_been_accepted_is_not_delivered_again(project, rl):
+    delivered_once(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    code, _, err = rl("task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "x", who=R)
+    assert code == 3 and "accepted" in err and len(task(project)["deliveries"]) == 1
+
+
+def test_a_delivery_replaced_before_any_acceptance_is_news_again_to_the_one_who_accepts(project, rl):
+    delivered_once(project, rl)
+
+    def conclusion_keys():
+        return [i.key() for i in flow.items(project, S) if i.type == "task-conclusion"]
+    before = conclusion_keys()
+    assert len(before) == 1
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "better", "--limitations", "none", "--outputs", FIRST[0], who=R))
+    after = conclusion_keys()
+    assert len(after) == 1 and after != before  # the key carries the task's revision: told again
+
+
+def test_the_first_delivery_of_a_task_delivered_before_schema_9_is_kept_when_it_is_replaced(tmp_path, rl, monkeypatch):
+    frozen = Path(__file__).parent / "fixtures" / "projects" / "schema-8-delivered"
+    target = tmp_path / "repo"
+    out = snapshot.restore(str(frozen), str(target))
+    assert out["problems"] == []
+    monkeypatch.chdir(target)
+    git(target, "init", "-q", "-b", "main")
+    (target / ".gitignore").write_text("research/state/\n")
+    git(target, "add", "-A")
+    git(target, "commit", "-qm", "restored")
+    store = Store(find_project(), "test")
+    with store.read() as tx:
+        old = tx.require("T-0002")
+        assert old["state"] == "delivered" and not old.get("deliveries")  # schema 8: the delivery is in the fields
+    old_outputs = [o["path"] for o in old["outputs"]]
+    assert len(old_outputs) == 2 and "reusable" in old["outputs"][0]
+    # the researcher's worktree is made again and delivers again (a new commit, new outputs)
+    branch, wt = gitops.make_worktree(store.project, "T-0002")
+    assert branch == "sr/T-0002" and wt == store.project.worktrees_dir / "T-0002"  # a project from before: no project id in it
+    (wt / "research" / "work" / "T-0002").mkdir(parents=True, exist_ok=True)
+    (wt / "research" / "work" / "T-0002" / "redo.json").write_text("{}\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "redo")
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "redone", "--limitations", "none", "--outputs",
+          "research/work/T-0002/redo.json", who=R))
+    with store.read() as tx:
+        t = tx.require("T-0002")
+        first, second = t["deliveries"]
+        assert first["commit"] == old["delivered_commit"] and first["at"] == old["delivered_at"]
+        assert first["conclusion"] == old["conclusion"] and first["limitations"] == old["limitations"]
+        assert first["state_note"] == old["state_note"] and first["outputs"] == old["outputs"]
+        assert first["by"] == R  # told by the delivery's event
+        assert second["commit"] == gitops.head(store.project, "T-0002") and second["by"] == R
+        assert refs.check(tx, store.project, old_outputs) == old_outputs  # the replaced delivery's outputs still count
+    assert t["limitations"] == "none" and t["conclusion"] == "redone"
+    shown = ok(rl("show", "T-0002"))
+    assert "redone" in shown
+
+
+def test_an_acceptance_that_moved_the_mainline_before_it_was_interrupted_is_finished_by_the_next_delivery(project, rl):
+    delivered_once(project, rl)
+    t = task(project)
+    delivered = t["delivered_commit"]
+    root = project.project.root
+    git(root, "merge", "-q", "--no-ff", delivered, "-m", "the acceptance's merge")  # the mainline moved ...
+    merged = git(root, "rev-parse", "HEAD")
+    with project.write() as tx:  # ... and the record never said so: merging, with the merge commit
+        tx.update("T-0002", {"merge_state": "merging", "merge_commit": merged, "merge_contained": False,
+                             "revision": t["revision"] + 1})
+    code, _, err = rl("task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "x", who=R)
+    assert code == 3 and "new work" in err and "nothing was delivered" in err
+    t = task(project)
+    assert t["state"] == "accepted" and t["merge_commit"] == merged and len(t["deliveries"]) == 1
+
+
+def test_an_acceptance_that_never_moved_the_mainline_is_replaced_by_the_new_delivery(project, rl):
+    delivered_once(project, rl)
+    t = task(project)
+    wt = flow.worktree(project, "T-0002")
+    (wt / "research" / "work" / "T-0002" / "late.txt").write_text("late\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "late")
+    later = flow.head(project, "T-0002")
+    with project.write() as tx:  # an acceptance began: its merge commit is recorded, and the mainline never moved to it
+        tx.update("T-0002", {"merge_state": "merging", "merge_commit": later, "merge_contained": False,
+                             "revision": t["revision"] + 1})
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "better", "--limitations", "x", "--outputs",
+                "research/work/T-0002/late.txt", who=R))
+    t = task(project)
+    assert "replacing" in out and t["state"] == "delivered" and not t.get("merge_state") and not t.get("merge_commit")
+    assert len(t["deliveries"]) == 2 and t["delivered_commit"] == later
+
+
+# -- D1b: the outputs of the delivered commit ---------------------------------------------------------------------
+
+
+def test_an_output_is_checked_in_the_delivered_commit_not_in_the_worktree_of_a_moment_later(project, rl, monkeypatch):
+    flow.dispatched(project, rl)
+    wt = flow.worktree(project, "T-0002")
+    flow_head = gitops.head(project.project, "T-0002")
+    (wt / "research" / "work" / "T-0002").mkdir(parents=True, exist_ok=True)
+    (wt / "research" / "work" / "T-0002" / "late.json").write_text("{}\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "the output, one commit too late")
+    ok(rl("task", "test", "T-0002", who=R))
+    monkeypatch.setattr(gitops, "head", lambda project_, tid: flow_head)  # the head was read before the output was committed
+    code, _, err = rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "l", "--outputs",
+                      "research/work/T-0002/late.json", who=R)
+    assert code == 1 and "not in the delivered commit" in err and flow_head[:12] in err
+
+
+def test_a_path_that_is_not_in_the_commit_or_names_another_file_than_it_says_is_not_an_output(project, rl):
+    flow.dispatched(project, rl)
+    head = gitops.head(project.project, "T-0002")
+    here = project.project
+    assert gitops.missing_in_commit(here, head, ["src/avg/sim.py", "src/avg"]) == []  # a file, a directory
+    assert gitops.missing_in_commit(here, head, ["nope.txt", "src/avg/nope.py"]) == ["nope.txt", "src/avg/nope.py"]
+    # a pathspec magic is a file name here: ":(top)smooth-research.yaml" is not smooth-research.yaml
+    assert gitops.missing_in_commit(here, head, [":(top)src/avg/sim.py", "../outside", "/etc/passwd", "", "."]) == [
+        ":(top)src/avg/sim.py", "../outside", "/etc/passwd", "", "."]
+    assert gitops.missing_in_commit(here, head, ["./src//avg/sim.py", "src/avg/"]) == []  # written another way, the same
+
+
+# -- D3: why a merge did not happen ------------------------------------------------------------------------------
+
+
+def test_git_that_cannot_make_a_merge_is_not_a_conflict_of_the_task(project, rl):
+    delivered_once(project, rl)
+    with pytest.raises(RLError) as exc:
+        gitops.merge_candidate(project.project, "T-0002", "0" * 40)
+    assert exc.value.code == "INVALID" and "could not compute the merge" in exc.value.message
+    assert not task(project).get("merge_state")
+
+
+def test_a_mainline_that_moved_while_the_merge_was_made_is_merged_again_once(project, rl, monkeypatch):
+    delivered_once(project, rl)
+    root = project.project.root
+    real = gitops.move_mainline
+    calls = []
+
+    def moved_first(project_, commit):  # another acceptance (or the user) moves the mainline just before this one
+        if not calls:
+            calls.append(1)
+            (root / "meanwhile.txt").write_text("the mainline went on\n")
+            git(root, "add", "meanwhile.txt")
+            git(root, "commit", "-qm", "meanwhile")
+        calls.append(2)
+        return real(project_, commit)
+    monkeypatch.setattr(gitops, "move_mainline", moved_first)
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "accepted and merged" in out and calls == [1, 2, 2]
+    assert (root / "meanwhile.txt").exists() and (root / "research" / "work" / "T-0002" / "mean3-0.json").exists()
+    with project.read() as tx:
+        said = [e["summary"] for e in tx.events("task.merging", "T-0002")]
+    assert len(said) == 2 and "made again" in said[1]
+
+
+def test_a_main_checkout_that_refuses_the_fast_forward_says_where_to_look(project, rl):
+    delivered_once(project, rl)
+    root = project.project.root
+    # a tracked file the merge changes, edited and not committed in the main checkout
+    (root / "src" / "avg").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "avg" / "arms.yaml").write_text("mine\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "arms on the mainline")
+    wt = flow.worktree(project, "T-0002")
+    git(wt, "merge", "-q", "-X", "ours", "main", "-m", "merge")
+    (wt / "src" / "avg" / "arms.yaml").write_text("the branch's\n")
+    git(wt, "commit", "-qam", "arms on the branch")
+    ok(rl("task", "test", "T-0002", who=R))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "l", "--outputs", FIRST[0], who=R))
+    (root / "src" / "avg" / "arms.yaml").write_text("edited in the main checkout, not committed\n")
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "the mainline did not move" in out and "main checkout refused it" in out
+    t = task(project)
+    assert t["state"] == "delivered" and t["merge_state"] == "conflict"
+
+
+# -- D4: two facts, kept apart ----------------------------------------------------------------------------------
+
+
+def test_a_failing_test_after_an_acceptance_that_moved_nothing_does_not_suggest_taking_a_merge_back(project, rl):
+    delivered_once(project, rl)
+    t = task(project)
+    root = project.project.root
+    git(root, "merge", "-q", "--no-ff", t["delivered_commit"], "-m", "the user merged it")  # the mainline holds it
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "holds the delivery already" in out
+    with project.write() as tx:
+        t = tx.require("T-0002")
+        command, design = tasks.test_target(tx, t)
+        fail = {"commit": t["merge_commit"], "command": command, "outcome": "fail", "design": design,
+                "at": "2099-01-01T00:00:00Z", "by": S, "detail": "x"}
+        tx.update("T-0002", {"tests": [*(t.get("tests") or []), fail]})
+    [item] = [i for i in flow.items(project, S) if i.type == "merge-failed"]
+    assert "did not move the mainline" in item.ask and "take the change back" not in item.ask
+    assert "no merge of it to revert" in item.cmd and "revert -m" not in item.cmd

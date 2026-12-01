@@ -489,8 +489,13 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
                 out["next"] = list(out.get("next") or []) + hint
         elif after.outcome == "fail":
             to = decider(task)
-            out["summary"] += (f"\nthe mainline at {after.commit[:12]} fails {tid}'s tests: {to} opens a repair task "
-                               "or takes the change back off the mainline as its merge-failed item says")
+            with store.read() as tx:
+                made = acceptance_made_merge(tx, task)
+            out["summary"] += (f"\nthe mainline at {after.commit[:12]} fails {tid}'s tests: {to} opens a repair task"
+                               + ("" if made is False else " or takes the change back off the mainline as its "
+                                                           "merge-failed item says")
+                               + (f" ({tid}'s acceptance did not move the mainline: it held the delivery already)"
+                                  if made is False else ""))
             if to != actor.name:  # a failure recorded by another reaches the acceptor without the observer
                 out["wake"] = [to]
         elif after.outcome == "none":
@@ -1060,37 +1065,71 @@ def set_prep(store: Store, actor: Actor, tid: str, requirement: str | None, done
 
 def deliver(store: Store, actor: Actor, tid: str, conclusion: str | None = None, limitations: str | None = None,
             outputs: list[str] = (), reusable: str | None = None, note: str | None = None) -> dict:
+    """A task's delivery. A task delivered and not accepted yet can be delivered again: the new delivery replaces the
+    old one in the fields of the Task, and every delivery stays whole in Task.deliveries (design 12-01, D1)."""
     with store.read() as tx:
         task = tx.require(tid, "Task")
     work = task["kind"] in ("execute", "prep")
     fl = _check(actor, "researcher" if work else "scientist", what=f"delivering a {task['kind']} task")
     _note(note, fl)
-    if task["state"] not in ("active", "blocked") or not task.get("worktree"):
-        raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is delivered while it is worked on")
+    replaces = task["state"] in ("delivered", "merging")
+    if not (task["state"] in ("active", "blocked") or replaces) or not task.get("worktree"):
+        raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is delivered while it is worked on, or again while "
+                                  "its delivery is not accepted yet")
+    if replaces:
+        _acceptance_first(store, tid, task)
     if work:
         return _deliver_work(store, actor, tid, conclusion, limitations, list(outputs), reusable, note, fl,
-                             task["revision"])
-    return _deliver_scientist(store, actor, tid, conclusion, note, fl, task["revision"])
+                             task["revision"], replaces)
+    return _deliver_scientist(store, actor, tid, conclusion, note, fl, task["revision"], replaces)
 
 
-def _still(task: dict, seen: int) -> None:
+def _acceptance_first(store: Store, tid: str, task: dict) -> None:
+    """An acceptance that began (its merge commit recorded) and moved the mainline before it was interrupted is
+    finished, as rl task accept would finish it: what the mainline holds is accepted, and a delivery after that is
+    new work. One that did not move the mainline leaves the new delivery to replace the delivery it was for."""
+    earlier = task.get("merge_commit")
+    if task.get("merge_state") != "merging" or not earlier or not gitops.exists(store.project, earlier) \
+            or not gitops.is_ancestor(store.project, earlier, gitops.mainline(store.project)):
+        return
+    said = _merge(store, tid, task["revision"], "cli", "finished when it was delivered again")
+    raise RLError("CONFLICT", f"{tid}'s acceptance had moved the mainline before it was interrupted: {said}. A "
+                              "delivery after that is new work: it needs a new task; nothing was delivered")
+
+
+def _still(task: dict, seen: int, replaces: bool = False) -> None:
     """The task as the delivery found it: a cancellation, takeover or return meanwhile is not overwritten."""
-    if task["revision"] != seen or task["state"] not in ("active", "blocked"):
+    states = ("active", "blocked") + (("delivered", "merging") if replaces else ())
+    if task["revision"] != seen or task["state"] not in states:
         raise RLError("CONFLICT", f"{task['id']} changed while it was being delivered (now {task['state']}): "
                                   "nothing was delivered; look at it again")
 
 
+def _deliveries(tx: Tx, task: dict, entry: dict) -> list[dict]:
+    """Task.deliveries with this delivery added (D1). A task delivered before schema 9 has its one delivery in the
+    fields of the Task and in its event: that becomes the first entry, with what is not known left empty."""
+    have = [dict(d) for d in task.get("deliveries") or []]
+    if not have and task.get("delivered_commit"):
+        events = tx.events("task.delivered", task["id"])
+        have.append({"n": 1, "commit": task["delivered_commit"], "at": task.get("delivered_at"),
+                     "by": events[-1].get("actor") if events else None, "conclusion": task.get("conclusion"),
+                     "limitations": task.get("limitations"), "state_note": task.get("state_note"),
+                     "outputs": task.get("outputs") or None})
+    return have + [{"n": len(have) + 1, **entry}]
+
+
 def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations, outputs, reusable, note,
-                  fl: Flags, seen: int) -> dict:
+                  fl: Flags, seen: int, replaces: bool = False) -> dict:
     if not conclusion or not limitations:
         raise RLError("INVALID", "a task conclusion has one sentence (--conclusion, its direction only, citing "
                                  "evidence; no copied numbers) and its limits (--limitations)")
     warnings = _dirty_warning(store, tid)
     head = gitops.head(store.project, tid)
-    bad = gitops.tracked_and_committed(store.project, tid, outputs)
+    bad = gitops.missing_in_commit(store.project, head, outputs)  # in the commit that is delivered, not the worktree
     if bad:
-        raise RLError("INVALID", f"outputs not committed on {gitops.branch_name(store.project, tid)}: {', '.join(bad)} (an output "
-                                 "is recorded at the delivered commit)")
+        raise RLError("INVALID", f"outputs not in the delivered commit {head[:12]} "
+                                 f"({gitops.branch_name(store.project, tid)}): {', '.join(bad)} (an output is "
+                                 "recorded at the delivered commit: commit it, then deliver)")
     with store.read() as tx:
         task = tx.require(tid, "Task")
         if task["kind"] == "execute" and not tx.all("Evidence", task_id=tid):
@@ -1117,18 +1156,26 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
                    "deliver again to spare that)")
     with store.write() as tx:
         task = tx.require(tid, "Task")
-        _still(task, seen)
+        _still(task, seen, replaces)
+        listed = [{"path": p, **({"reusable": reusable} if reusable else {})} for p in outputs] or None
+        at = now_utc()
         changes = {"state": "delivered", "conclusion": conclusion, "limitations": limitations,
-                   "delivered_commit": head, "delivered_at": now_utc(), "state_note": note, "return_note": None,
-                   "outputs": [{"path": p, **({"reusable": reusable} if reusable else {})} for p in outputs] or None,
-                   "revision": task["revision"] + 1, "merge_state": None, "merge_note": None}
+                   "delivered_commit": head, "delivered_at": at, "state_note": note, "return_note": None,
+                   "outputs": listed, "revision": task["revision"] + 1, "merge_state": None, "merge_note": None,
+                   "deliveries": _deliveries(tx, task, {"commit": head, "at": at, "by": actor.name,
+                                                        "conclusion": conclusion, "limitations": limitations,
+                                                        "state_note": note, "outputs": listed})}
+        if replaces:  # an acceptance of the delivery this one replaces leaves nothing behind
+            changes |= {"merge_commit": None, "merge_contained": None, "merge_proc": None}
         tx.update(tid, changes)
         fl.write(tx, tid)
         tx.event("task.delivered", tid, conclusion)
         task = tx.require(tid, "Task")
     # a public preparation task is the coordinator's to decide, as its to-do says (inbox.task_results)
     to = decider(task) if public else answerer(None, task)
-    out = _result(tid, f"{tid} delivered at {head[:12]}", fl, warnings=warnings, wake=[to], next=nxt)
+    out = _result(tid, f"{tid} delivered at {head[:12]}" + (" (replacing its earlier delivery, which stays in "
+                                                           "Task.deliveries)" if replaces else ""), fl,
+                  warnings=warnings, wake=[to], next=nxt)
     if public and not any(f["code"] == "done-check" for f in fl.items):
         # the CLI accepts a public preparation task on its done check (6.4), as rl task accept would
         out["summary"] += "; " + _merge(store, tid, task["revision"], "cli", "merged automatically on delivery")
@@ -1142,7 +1189,7 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
 
 
 def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | None, note: str | None,
-                       fl: Flags, seen: int) -> dict:
+                       fl: Flags, seen: int, replaces: bool = False) -> dict:
     with store.read() as tx:
         task = tx.require(tid, "Task")
         base = gitops.fork_point(store.project, tid)
@@ -1156,7 +1203,7 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
         raise RLError("INVALID", "a hypothesis task is delivered with --conclusion: one sentence, its direction only")
     with store.write() as tx:
         task = tx.require(tid, "Task")
-        _still(task, seen)
+        _still(task, seen, replaces)
         if task["kind"] == "hypothesis":
             targets = [e["id"] for e in tx.out(tid, "targets") if e["label"] == "Hypothesis"]
             finals = [d for d in tx.all("Decision", task_id=tid) if d["state"] == "final"
@@ -1178,9 +1225,12 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
                   and d["kind"] == "phase"] if phase else []  # the coordinator's conclusion counts (item 15)
             if not ds:
                 fl.add("no-verdict", f"no phase decision decides {phase} (rl decide --kind phase --targets {phase} ..)")
+        at = now_utc()
         tx.update(tid, {"state": "delivered", "conclusion": conclusion, "delivered_commit": head,
-                        "delivered_at": now_utc(), "state_note": note, "return_note": None,
-                        "revision": task["revision"] + 1})
+                        "delivered_at": at, "state_note": note, "return_note": None,
+                        "revision": task["revision"] + 1,
+                        "deliveries": _deliveries(tx, task, {"commit": head, "at": at, "by": actor.name,
+                                                             "conclusion": conclusion, "state_note": note})})
         reported = {a.get("decision_id") for a in tx.all("Ask", kind="report")}
         if task["kind"] == "phase" and not any(d["id"] in reported for d in ds):  # older records: no report yet
             for old in tx.all("Ask", kind="report"):
@@ -1242,12 +1292,9 @@ def _merge(store: Store, tid: str, seen: int, by: str, how: str) -> str:
             and gitops.is_ancestor(store.project, earlier, gitops.mainline(store.project)):
         with store.read() as tx:
             made = acceptance_made_merge(tx, task)
-        return _record_accept(store, tid, earlier, delivered, seen, by, "finished after an interruption",
+        text = _record_accept(store, tid, earlier, delivered, seen, by, "finished after an interruption",
                               contained=None if made is None else not made)
-    head = gitops.head(store.project, tid)
-    if head != delivered:
-        raise RLError("CONFLICT", f"{tid}'s branch is at {head[:12]}, not at its delivery {delivered[:12]}: what is "
-                                  "accepted is what was delivered, so deliver it again (or reset the extra commits)")
+        return text + (_later_commits(store, tid, delivered) if text.startswith("accepted") else "")
     commit, conflicts, contained = gitops.merge_candidate(store.project, tid, delivered)
     with store.write() as tx:
         task = tx.require(tid, "Task")
@@ -1264,7 +1311,23 @@ def _merge(store: Store, tid: str, seen: int, by: str, how: str) -> str:
                         "merge_proc": None, "revision": rnd})
         tx.event("task.merging", tid, f"merge commit {commit[:12]} of delivery {delivered[:12]}"
                                       + (" (the mainline holds the delivery)" if contained else ""))
-    return _record_accept(store, tid, commit, delivered, rnd, by, how, contained=contained)
+    text = _record_accept(store, tid, commit, delivered, rnd, by, how, contained=contained)
+    return text + (_later_commits(store, tid, delivered) if text.startswith("accepted") else "")
+
+
+def _later_commits(store: Store, tid: str, delivered: str) -> str:
+    """What the branch holds beyond the delivery that was accepted: the acceptance merges the delivered commit (the
+    reviewed and tested one, design 12-01, D1) and says so; the commits after it are for a delivery of their own. A
+    branch or worktree that is gone says nothing."""
+    try:
+        head = gitops.head(store.project, tid)
+        later = gitops.commits_after(store.project, delivered, head) if head != delivered else 0
+    except RLError:
+        return ""
+    if not later:
+        return ""
+    return (f"; the branch {gitops.branch_name(store.project, tid)} has {later} commit(s) after the delivery "
+            f"{delivered[:12]}, which this acceptance does not include (deliver them in a new task)")
 
 
 def acceptance_made_merge(tx: Tx, task: dict) -> bool | None:
@@ -1294,9 +1357,26 @@ def _record_accept(store: Store, tid: str, commit: str, delivered: str, rnd: int
                                       "not move")
         public = _public(task)
         main = gitops.mainline(store.project)
-        why = None if gitops.is_ancestor(store.project, commit, main) else gitops.move_mainline(store.project, commit)
-        if why:
-            changes = _conflict_changes(task, f"the mainline could not move to {commit[:12]}: {why}", public)
+        failed = None if gitops.is_ancestor(store.project, commit, main) else gitops.move_mainline(store.project, commit)
+        if failed and failed[0] == "moved":
+            # the mainline went on since the merge commit was made (another acceptance, the user): the delivery is
+            # the same, so the merge is made again from the mainline as it is, once (design 12-01, D3)
+            again, conflicts, contained = gitops.merge_candidate(store.project, tid, delivered)
+            if conflicts:
+                why = f"merge conflict in {', '.join(conflicts[:8])}"
+                tx.update(tid, _conflict_changes(task, why, public))
+                tx.event("task.merge_conflict", tid, why)
+                return _conflict_text(why, public)
+            commit = again
+            tx.update(tid, {"merge_commit": commit, "merge_contained": contained})
+            tx.event("task.merging", tid, f"merge commit {commit[:12]} of delivery {delivered[:12]} (made again: the "
+                                          "mainline had moved)" + (" (the mainline holds the delivery)"
+                                                                    if contained else ""))
+            main = gitops.mainline(store.project)
+            failed = None if gitops.is_ancestor(store.project, commit, main) \
+                else gitops.move_mainline(store.project, commit)
+        if failed:
+            changes = _conflict_changes(task, f"the mainline could not move to {commit[:12]}: {failed[1]}", public)
             tx.update(tid, changes)
             tx.event("task.merge_conflict", tid, changes["merge_note"])
             return _conflict_text(changes["merge_note"], public)
@@ -1367,7 +1447,9 @@ def _conflict_changes(task: dict, why: str, public: bool) -> dict:
 def _conflict_text(why: str, public: bool) -> str:
     return (f"NOT merged, the mainline did not move: {why}. "
             + ("It is back with its researcher, who merges the mainline into the branch and delivers again"
-               if public else "Open a small task for a researcher to resolve it, or fix it and accept again"))
+               if public else "Its researcher merges the mainline into the branch, tests and delivers again (rl task "
+                              "deliver replaces this delivery; rl task return is not needed), or open a small task "
+                              "to resolve it"))
 
 
 def _public(task: dict) -> bool:

@@ -329,10 +329,15 @@ class Rules:
         to = decider(t)
         m = merge_flag(t)["about"]["commit"] if merge_flag(t) else t["merge_commit"]
         if state.outcome == "fail":
-            self.add(type="merge-failed", to=to, subject=t["id"], extra={"rev": state.key},
-                     ask=f"the mainline at {state.commit[:12]} fails {t['id']}'s tests: open a repair task, or take "
-                         "the change back off the mainline", cmd=f"rl task create .. | "
-                         f"{revert_command(self.project, t, m, acceptance_made_merge(self.tx, t))}",
+            made = acceptance_made_merge(self.tx, t)  # two facts: whether this acceptance moved the mainline, and
+            if made is False:  # what the commit tests as; a mainline that held the delivery has no merge to take back
+                ask = (f"the mainline at {state.commit[:12]} fails {t['id']}'s tests, but {t['id']}'s acceptance did "
+                       "not move the mainline (it held the delivery already): open a repair task")
+            else:
+                ask = (f"the mainline at {state.commit[:12]} fails {t['id']}'s tests: open a repair task, or take "
+                       "the change back off the mainline")
+            cmd = f"rl task create .. | {revert_command(self.project, t, m, made)}"
+            self.add(type="merge-failed", to=to, subject=t["id"], extra={"rev": state.key}, ask=ask, cmd=cmd,
                      since=self.since([t["id"]]), frm=(state.record or {}).get("by") or "cli",
                      note=f"{state.text()}: {(state.record or {}).get('detail') or ''}"[:300])
             return
@@ -428,7 +433,8 @@ class Rules:
                 self.add(type="merge-conflict" if conflict else "task-conclusion", to=to, subject=t["id"],
                          extra={"rev": t["revision"]},
                          ask=f"accept {t['id']} (it merges) or return it" if not conflict else
-                         "open a small task to resolve it, or fix and accept again" if not public else
+                         "its researcher merges the mainline into the branch and delivers again, or open a small "
+                         "task to resolve it" if not public else
                          f"{t['id']} did not merge: accept it again or return it",
                          cmd=f"rl task accept {t['id']} | rl task return {t['id']} --reason ..",
                          since=t.get("delivered_at") or now_utc(), frm=t.get("holder"),

@@ -27,9 +27,11 @@ WHERE = "write it into a record instead: a finding, evidence, a decision, or a d
 
 
 def _outputs(tx: Tx) -> set[str]:
+    """The registered outputs: the current delivery's and those of every earlier one (Task.deliveries), so a
+    reference to an output of a delivery that was replaced still counts as registered."""
     out = set()
     for t in tx.all("Task"):
-        for o in t.get("outputs") or []:
+        for o in [*(t.get("outputs") or []), *(o for d in t.get("deliveries") or [] for o in d.get("outputs") or [])]:
             out.add(o["path"] if isinstance(o, dict) else o)
     return out
 

@@ -219,7 +219,10 @@ for a test, and there is no `--force`. When the mainline it moves to holds a com
 untested delivery, or the mainline moved since), the task is flagged `untested` and its acceptor gets a
 `merge-check` item: test that mainline commit as the item says (in the worktree, or as a design-test job with
 `--commit`), then `{{rl}} task test T-x`. A failure is a `merge-failed` item: fix it on the mainline (a new task or a
-fix) and test again. A merge conflict is never merged: resolve it on the branch and deliver again. An acceptance
+fix) and test again. A merge conflict is never merged: resolve it on the branch and deliver again (`{{rl}} task
+deliver` replaces a delivery that is not accepted yet, every delivery stays in the task's record; `{{rl}} task return`
+is not needed). What an acceptance merges is the delivered commit, the one that was reviewed and tested; commits the
+branch got after it are not in it, and the output says how many. An acceptance
 interrupted after its merge is an `acceptance-unfinished` item; running `{{rl}} task accept T-x` again finishes it.
 After the acceptance, its output says what the records still need from the task's worktree, or how to remove it;
 rl never removes a worktree: whether nobody works there and nothing in it is needed is the acceptor's call.

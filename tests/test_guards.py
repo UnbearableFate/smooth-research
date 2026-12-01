@@ -14,20 +14,22 @@ from smooth_research import compute, gitops, manifest, runs, usage_view
 
 
 def test_acceptance_merges_the_delivery_not_a_later_commit(project, rl):
-    """Merging a commit that was not delivered would record a false acceptance: refused."""
+    """What is accepted is the delivered commit, the one that was reviewed and tested (design 12-01, D1): a commit the
+    branch got after it is not merged, and the acceptance says so."""
     flow.delivered(project, rl)
     wt = flow.worktree(project, "T-0002")
+    delivered = git(wt, "rev-parse", "HEAD")
     (wt / "elsewhere.txt").write_text("not delivered\n")
     git(wt, "add", "-A")
     git(wt, "commit", "-qm", "after delivery")
     top = gitops.top(project.project)
-    before = git(top, "rev-parse", "HEAD")
-    code, _, err = rl("task", "accept", "T-0002", who="scientist-H1")
-    assert code == 3 and "not at its delivery" in err
-    assert git(top, "rev-parse", "HEAD") == before and not (top / "elsewhere.txt").exists()
+    out = ok(rl("task", "accept", "T-0002", who="scientist-H1"))
+    assert "accepted" in out and "1 commit(s) after the delivery" in out and "does not include" in out
+    assert not (top / "elsewhere.txt").exists()
+    assert gitops.is_ancestor(project.project, delivered, git(top, "rev-parse", "HEAD"))
     with project.read() as tx:
-        assert tx.require("T-0002")["state"] == "delivered"
-
+        task = tx.require("T-0002")
+        assert task["state"] == "accepted" and task["delivered_commit"] == delivered
 
 
 def passed(project, rl, rv: str, tid: str = "T-0002") -> None:
