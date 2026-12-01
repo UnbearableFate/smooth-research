@@ -15,6 +15,7 @@ import ast
 import contextlib
 import contextvars
 import json
+import os
 import posixpath
 import subprocess
 import time
@@ -190,7 +191,7 @@ def source_state(path: Path, sha: str | None = None) -> SourceState:
 
 
 def _submodule_untracked(path: Path) -> list[str]:
-    """The files git does not track inside the checkouts of submodules, as seen from the top of the checkout: the
+    """The files git does not track inside the checkouts of submodules, named as seen from path like the others: the
     listing of the project's own checkout stops at the submodule, whose scripts are no more a commit's than any file
     there. Nothing is run where the checkout has no .gitmodules."""
     top = git(path, "rev-parse", "--show-toplevel", check=False)
@@ -209,7 +210,7 @@ def _submodule_untracked(path: Path) -> list[str]:
         if listed.returncode != 0:
             found.append(f"({sub}: git could not list the files it does not track)")
         else:
-            found += [f"{sub}/{x}" for x in listed.stdout.split("\0") if x]
+            found += [os.path.relpath(Path(top) / sub / x, path) for x in listed.stdout.split("\0") if x]
     return found
 
 

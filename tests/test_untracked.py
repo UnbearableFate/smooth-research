@@ -274,3 +274,31 @@ def test_a_script_inside_a_submodule_that_nobody_committed_proves_no_commit_of_t
         assert tasks.test_state(tx, project.project, t, head).outcome == "none"
     out = ok(rl("task", "deliver", "T-0001", "--conclusion", "made", "--limitations", "none", who=R))
     assert "not accepted on delivery" in out
+
+
+def test_the_untracked_files_of_a_submodule_are_named_as_seen_from_the_directory_asked(tmp_path):
+    import os
+    import subprocess
+    sub = tmp_path / "evalrepo"
+    sub.mkdir()
+    git(sub, "init", "-q", "-b", "main")
+    (sub / "README").write_text("evaluation\n")
+    git(sub, "add", "-A")
+    git(sub, "commit", "-qm", "init")
+    repo = tmp_path / "repo"
+    (repo / "proj").mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "proj" / "plan.md").write_text("plan\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "init")
+    subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "evaluation"],
+                   cwd=repo, check=True, capture_output=True, env={**os.environ})
+    git(repo, "commit", "-qm", "the evaluation submodule")
+    (repo / "evaluation" / "smoke.sh").write_text("exit 0\n")  # in the submodule, committed nowhere
+    (repo / "top.sh").write_text("exit 0\n")  # in the repository, outside the project's directory
+    state = gitops.source_state(repo / "proj")
+    assert sorted(state.untracked) == ["../evaluation/smoke.sh", "../top.sh"]  # one way of naming them
+    assert sorted(gitops.source_state(repo).untracked) == ["evaluation/smoke.sh", "top.sh"]
+    (repo / "evaluation" / "smoke.sh").unlink()
+    (repo / "top.sh").unlink()
+    assert gitops.source_state(repo / "proj").untracked == []
