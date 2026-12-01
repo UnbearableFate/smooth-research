@@ -429,6 +429,10 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], 
         d = tx.require(r["target_id"], "Decision")
         material += [brief(d), f"did: {d.get('did')}", f"means: {d.get('means')}",
                      f"supports: {d.get('supports')} · challenges: {d.get('challenges')}"]
+        from .research import broken_basis
+        broken = broken_basis(tx, d)
+        if broken:
+            material.append("the draft rests on what no longer holds (read now): " + "; ".join(broken))
         for e in tx.out(d["id"], "based_on"):
             material.append("cites " + brief(tx.require(e["id"])))
         for ev in (d.get("supports") or []) + (d.get("challenges") or []):

@@ -36,6 +36,7 @@ CODES = {
     "deviates": "an evidence run that does not match the sealed manifest, registered as deviating",
     "done-check": "delivered while its done check fails",
     "no-basis": "a stop without the upstream decision or the answered request behind it",
+    "basis-broken": "a decision finalized while evidence or a result it rests on no longer holds",
     # force: older records only (--force is gone with the tests at acceptance, llm-opt bugfix design 1.4)
     "force": "the mainline moved although the tests on the merge commit failed (--force --reason)",
     "round-ended": "a review asked for again after its round ended (a new round was opened instead)",

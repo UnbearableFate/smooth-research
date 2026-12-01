@@ -22,7 +22,7 @@ from pathlib import Path
 from . import compute, gitops, manifest
 from .flags import Flags
 from .project import Project, coordinator_is_login
-from .research import brief, recheck_dependents, recorded_source, task_design, task_experiment
+from .research import brief, dependents, recorded_source, task_design, task_experiment
 from .reviews import review_flags
 from .roles import Actor, need
 from .schema import ENUMS
@@ -725,8 +725,7 @@ def _attempt_refuted(tx, attempt: str, refuting: str) -> list[str]:
     itself rests on that execution, so what rests on that evidence is marked for re-checking."""
     flagged: list[str] = []
     for e in tx.inc(attempt, "from_attempt"):
-        flagged += [f for f in recheck_dependents(tx, e["id"], f"{attempt}: its run's source check says {refuting}")
-                    if f not in flagged]
+        flagged += [f for f in dependents(tx, e["id"]) if f not in flagged]
     return flagged
 
 
@@ -747,7 +746,7 @@ def _late_source(tx, attempt: str, refuting: str | None) -> str:
         tx.event("run.result-source", r["id"], f"{attempt}: {refuting}")
         changed.append(r["id"])
         if r.get("usable"):
-            flagged += recheck_dependents(tx, r["id"], f"{r['id']}: its run's source check says {refuting}")
+            flagged += dependents(tx, r["id"])
     if changed:
         flagged += [f for f in _attempt_refuted(tx, attempt, refuting) if f not in flagged]
     return ((f"\nits run's source check says {refuting}: {', '.join(changed)} kept, not usable as evidence"
@@ -851,7 +850,7 @@ def reject_result(store: Store, actor: Actor, result_id: str, reason: str) -> di
         tx.update(result_id, {"status": "rejected", "rejected_reason": reason, "usable": False})
         results = tx.all("Result", attempt_id=res["attempt_id"])
         tx.update(res["attempt_id"], {"result_status": _best(results)})
-        flagged = recheck_dependents(tx, result_id, f"{result_id} rejected: {reason}")
+        flagged = dependents(tx, result_id)
         tx.event("run.reject_result", result_id, reason)
     return {"result": result_id, "flagged": flagged,
             "summary": f"{result_id} rejected: {reason}" + (f"; re-check {', '.join(flagged)}" if flagged else "")}

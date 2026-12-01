@@ -9,7 +9,7 @@ import flow
 import yaml
 from flow import ok
 
-from smooth_research import compute, hooks, observe, sessions, usage
+from smooth_research import compute, hooks, observe, research, sessions, usage
 from smooth_research.tasks import source_check
 from test_attempt_clock import R, register
 
@@ -639,7 +639,9 @@ def test_a_late_refutation_marks_what_rests_on_the_result_for_rechecking(project
                 json.dumps(res["manifest"]), who=R))
     assert "re-check" in out
     with project.read() as tx:
-        assert tx.require(dec["id"]).get("needs_recheck") is True
+        assert not tx.require(dec["id"]).get("needs_recheck")  # nothing is written any more: it is read when asked
+        assert research.broken_basis(tx, tx.require(dec["id"]))
+    assert "rests on what no longer holds" in ok(rl("show", dec["id"]))
 
 
 def test_a_candidate_is_published_alone_under_a_lease():
@@ -714,7 +716,7 @@ def test_the_first_result_that_refutes_its_code_marks_what_rests_on_the_attempt(
                 who=R))
     assert "re-check" in out
     with project.read() as tx:
-        assert [d for d in tx.all("Decision") if d.get("needs_recheck")]
+        assert [d for d in tx.all("Decision") if research.broken_basis(tx, d)]
 
 
 def test_a_push_refused_at_one_mirror_still_records_the_other(project, rl, tmp_path):

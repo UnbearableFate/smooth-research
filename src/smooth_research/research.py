@@ -133,7 +133,7 @@ def start_project(project: Project, plan: str | None = None, title: str | None =
         if prep and not held:
             tx.set_meta(plan_ref=plan_ref, plan_source=str(Path(plan).expanduser().resolve()))
             if project.plan_path.resolve() != source:
-                atomic_write(project.plan_path, project.abs(prep.object_path).read_bytes())
+                atomic_write(project.plan_path, project.abs(prep.object_path).read_bytes(), shared=True)
         tx.event("project.init" if created else "project.reinit", None, f"plan {plan_ref}; {env_line}")
     warn = [] if not plan or str(plan).lower().endswith((".md", ".markdown")) else \
         [f"{plan} is not a Markdown file: it was sealed as it is"]
@@ -336,15 +336,25 @@ def add_experiment(store: Store, actor: Actor, title: str, question: str, hypoth
     return _result(eid, f"{label} ({eid}) draft: {title}", fl, label=label)
 
 
+DESCRIPTIVE = ("title", "estimate")  # what an experiment is called and what it is expected to cost: not its design
+
+
 def update_experiment(store: Store, actor: Actor, eid: str, reason: str | None = None, **fields) -> dict:
     """Change an experiment's design fields. A draft (not sealed) changes freely; a sealed one becomes a new
-    revision with a reason, and the next dispatch seals it again (4.6)."""
+    revision with a reason, and the next dispatch seals it again (4.6). Only the title or the estimate (DESCRIPTIVE)
+    is no change of design (design 12-01, F6): the revision, the edit count, the design key and the seal stay."""
     fl = _flags(actor, "scientist", what="changing an experiment")
     brief = fields.pop("brief", None)
     prep = documents.prepare(store.project, brief, "brief") if brief else None
     with store.write() as tx:
         exp = tx.require(eid, "Experiment")
         changes = {k: v for k, v in fields.items() if v is not None}
+        if changes and not prep and all(k in DESCRIPTIVE for k in changes):
+            tx.update(eid, changes)
+            fl.write(tx, eid)
+            tx.event("experiment.described", eid, ", ".join(f"{k}: {v}" for k, v in changes.items())[:300])
+            return _result(eid, f"{eid} updated ({', '.join(changes)} only: the design, its revision and its seal are "
+                                "unchanged)", fl)
         if prep:
             changes["brief_ref"] = documents.register(tx, prep, eid)
         if exp.get("design_commit"):
@@ -431,7 +441,7 @@ def set_evidence(store: Store, actor: Actor, evid: str, validity: str, reason: s
     with store.write() as tx:
         ev = tx.require(evid, "Evidence")
         tx.update(evid, {"validity": validity, "validity_reason": reason})
-        flagged = recheck_dependents(tx, evid, f"{evid} now {validity}: {reason}") if validity != ev["validity"] else []
+        flagged = dependents(tx, evid) if validity == "invalid" and validity != ev["validity"] else []
         fl.write(tx, evid)
         tx.event("evidence.validity", evid, f"{validity}: {reason}")
     return _result(evid, f"{evid} -> {validity}" + (f"; re-check {', '.join(flagged)}" if flagged else ""), fl)
@@ -443,18 +453,68 @@ def recorded_source(tx: Tx, attempt: str) -> str | None:
                  for m in r.get("mismatches") or [] if m.get("field") == "source"), None)
 
 
-def recheck_dependents(tx: Tx, source: str, reason: str) -> list[str]:
-    """Mark what rests on a record that no longer holds: hypotheses an evidence supports or challenges, decisions
-    based on it; for a result, also what rests on the evidence drawn from it."""
+def dependents(tx: Tx, source: str) -> list[str]:
+    """What rests on a record: the hypotheses an evidence supports or challenges and the decisions based on it; for a
+    result, also what rests on the evidence drawn from it. Read from the records, nothing is written (design 12-01,
+    F1): that a basis no longer holds is computed when it is read (broken_basis), so it stays true when the basis is
+    corrected again."""
     sources = [source] + ([e["id"] for e in tx.inc(source, "from_result")] if label_of(source) == "Result" else [])
-    flagged = []
+    found: list[str] = []
     for sid in sources:
         rests = [e["id"] for e in tx.out(sid) if e["rel"] in ("supports", "challenges")]
         for rid in rests + [e["id"] for e in tx.inc(sid, "based_on")]:
-            if rid not in flagged:
-                tx.update(rid, {"needs_recheck": True, "recheck_reason": reason})
-                flagged.append(rid)
-    return flagged
+            if rid not in found:
+                found.append(rid)
+    return found
+
+
+def _evidence_trouble(tx: Tx, ev: dict, itself: bool = True) -> list[str]:
+    """Why an evidence record no longer holds: it was retracted, a result it is drawn from was rejected or refuted by its
+    run's source check, or an attempt it cites ran other code than its commit."""
+    out = []
+    if itself and ev.get("validity") == "invalid":
+        out.append(f"{ev['id']} is invalid: {ev.get('validity_reason') or 'no reason given'}")
+    for e in tx.out(ev["id"], "from_result"):
+        res = tx.get(e["id"], "Result")
+        if res and res.get("status") == "rejected":
+            out.append(f"{res['id']} was rejected: {res.get('rejected_reason') or 'no reason given'}")
+        elif res and not res.get("usable"):
+            source = next((m.get("actual") for m in res.get("mismatches") or [] if m.get("field") == "source"), None)
+            if source:
+                out.append(f"{res['id']}: its run's source check says {source}")
+    for e in tx.out(ev["id"], "from_attempt"):
+        ran = recorded_source(tx, e["id"])
+        if ran:
+            out.append(f"{e['id']}: its run's source check says {ran}")
+    return list(dict.fromkeys(out))
+
+
+def broken_basis(tx: Tx, rec: dict) -> list[str]:
+    """What this record rests on that no longer holds, read from the records as they are now (design 12-01, F1): for
+    a hypothesis the evidence that supports or challenges it, for a decision the evidence and results it is based
+    on, for an evidence record its results and attempts. Empty when all of it holds, also when it was corrected."""
+    label = rec["_label"]
+    if label == "Evidence":
+        return _evidence_trouble(tx, rec, itself=False)
+    out: list[str] = []
+    if label == "Hypothesis":
+        cited = [e["id"] for rel in ("supports", "challenges") for e in tx.inc(rec["id"], rel)]
+    elif label == "Decision":
+        cited = [e["id"] for e in tx.out(rec["id"], "based_on")] + list(rec.get("supports") or []) \
+            + list(rec.get("challenges") or [])
+    else:
+        return []
+    for cid in dict.fromkeys(cited):
+        found = tx.get(cid)
+        if found is None:
+            continue
+        if found["_label"] == "Evidence":
+            out += _evidence_trouble(tx, found)
+        elif found["_label"] == "Result" and found.get("status") == "rejected":
+            out.append(f"{found['id']} was rejected: {found.get('rejected_reason') or 'no reason given'}")
+        elif found["_label"] == "Attempt" and recorded_source(tx, found["id"]):
+            out.append(f"{found['id']}: its run's source check says {recorded_source(tx, found['id'])}")
+    return list(dict.fromkeys(out))
 
 
 def task_experiment(tx: Tx, task_id: str) -> dict | None:
@@ -599,6 +659,9 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
         review = judged["round"]
         for code, text in conclusion_flags(tx, dec, judged):
             fl.add(code, f"finalized: {text}")
+        broken = broken_basis(tx, d)
+        if broken:  # recorded and not refused: the decision rests on something that no longer holds
+            fl.add("basis-broken", f"finalized while it rests on what no longer holds: {'; '.join(broken)}")
         cited = [tx.require(e["id"]) for e in tx.out(dec, "based_on")]
         supports, challenges = d.get("supports") or [], d.get("challenges") or []
         if d["kind"] == "verdict":
@@ -731,8 +794,12 @@ def show(store: Store, entity_id: str) -> dict:
             lines.append(f"  -> {e['rel']} {e['id']}" + (" (primary)" if e.get("primary") else ""))
         for e in inc:
             lines.append(f"  <- {e['rel']} {e['id']}")
-        for m in tx.all("Message", subject=rec["id"]):
-            lines.append(f"  {m['id']} {m['kind']} {m['from_role']} -> {m['to_role']}: {m['text'][:300]}")
+        broken = broken_basis(tx, rec) if rec["_label"] in ("Hypothesis", "Decision", "Evidence") else []
+        if broken:
+            lines.append("  rests on what no longer holds (read now): " + "; ".join(broken))
+        for m in tx.all("Message", subject=rec["id"]):  # a round's discussion is printed whole by rl show (cmd_show)
+            if rec["_label"] != "Ticket":
+                lines.append(f"  {m['id']} {m['kind']} {m['from_role']} -> {m['to_role']}: {m['text'][:300]}")
     return {"record": rec, "out": out, "in": inc, "summary": "\n".join(lines)}
 
 

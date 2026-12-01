@@ -66,7 +66,9 @@ of its outputs; `config` is the configuration the run actually ran with, as regi
 allowed override); it is checked against the registration, and the registration against the arm (keys shared by
 all arms are written into each arm of the manifest). Local paths are read and digested (relative to the project, or to the task's worktree);
 remote URIs are only registered. `{{rl}} run
-reject-result RES-x --reason ..` when the result itself is wrong: what rests on it is flagged for re-checking.
+reject-result RES-x --reason ..` when the result itself is wrong: what rests on it is named in the output, shown
+by `{{rl}} show` as "rests on what no longer holds" (read from the records, so it goes away when the basis is
+corrected), put before the conclusion reviewer, and flagged (`basis-broken`) when such a decision is finalized.
 
 ## Compute resources and remote runs
 
