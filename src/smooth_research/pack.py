@@ -235,7 +235,11 @@ def _output_where(store: Store, tid: str, path: str, commit: str | None = None) 
         except RLError:
             return path
         return f"{path} (in {tid}'s checkout: {there})" if there.exists() else path
-    name = f"{commit[:12]}:{gitops.prefix(store.project)}{path}"
+    try:
+        name = f"{commit[:12]}:{gitops.prefix(store.project)}{path}"
+    except RLError:  # restored away from its repository (rl restore): the commit and the path are what the records hold
+        return (f"{path} (delivered in {commit[:12]}: read it in the repository the project came from, where the path is "
+                "relative to the project's directory)")
     return f"{path} (as delivered: git show {shlex.quote(name)}; once {tid} is accepted and you have merged the mainline, " \
            "the same path in your own checkout)"
 

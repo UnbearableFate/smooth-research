@@ -77,3 +77,30 @@ def test_a_decision_that_decides_several_hypotheses_of_the_chain_is_one_line_of_
         tx.link("targets", "T-0001", h2)
     pack = ok(rl("pack", who=S))
     assert pack.count("D-0001 [route/final") == 1
+
+
+def test_a_researchers_pack_is_read_in_a_project_restored_away_from_its_repository(project, rl, tmp_path, monkeypatch):
+    """rl restore into a directory that is no git repository: the records are all there, the repository is not. The pack
+    says where the delivered file is (its commit and its path) and goes on with the rest (review point 5, third round)."""
+    from smooth_research import snapshot
+    flow.dispatched(project, rl)
+    flow.run_arm(project, rl, "mean3")
+    wt = flow.worktree(project, "T-0002")
+    git(wt, "add", "research/work/T-0002")
+    git(wt, "commit", "-qm", "results")
+    ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "l", "--outputs",
+          "research/work/T-0002/mean3-0.json", who="researcher-T-0002"))
+    ok(rl("task", "create", "--kind", "execute", "--title", "after", "--experiment", "E-0001", "--depends-on", "T-0002",
+          "--estimate", "0.02 cpu·h", who=S))
+    delivered = flow.head(project, "T-0002")
+    snap = tmp_path / "snap"
+    ok(rl("export", "--out", str(snap)))
+    away = tmp_path / "away"
+    snapshot.restore(str(snap), str(away))
+    assert not (away / ".git").exists()
+    monkeypatch.chdir(away)
+    code, out, err = rl("pack", who="researcher-T-0003")
+    assert code == 0, err
+    assert f"delivered in {delivered[:12]}" in out and "git show" not in out.split("Outputs you depend on", 1)[1].split("\n\n")[0]
+    assert "Task card" in out  # the rest of the pack is there
