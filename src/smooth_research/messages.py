@@ -11,7 +11,8 @@ tells its addressee's session when it is written (result wake).
   who made the task, an engineering finding's (or the round's as a whole) the round's author. What the discussion
   changes goes into the finding (rl review answer --close, rl review reject), not into the entry.
 - Discussion in a round that has ended (or whose task ended) is still recorded, but goes in nobody's to-do list and
-  tells nobody (4: the same condition for rl discuss, rl reply and the inbox).
+  tells nobody (4: the same condition for rl discuss, rl reply and the inbox). An entry that needs no reply is
+  closed with `rl question --close MSG-x`, with the replies after it; the inbox reads the same closed state.
 
 Nothing here refuses who writes an entry: an entry by another session than the one the process names is recorded
 with a flag on its subject record.
@@ -69,33 +70,46 @@ def reply(store: Store, actor: Actor, mid: str, text: str, refs: list[str] = ())
         if earlier:
             warnings.append(f"{mid} has a reply already ({earlier[-1]}): this one is recorded after it")
         clean = locators.check(tx, store.project, list(refs), note_cap=None)
-        kind = {"question": "answer", "answer": "question"}.get(m["kind"], m["kind"])
+        # a reply to one's own entry goes to the other side of the exchange (design 12-01, F5), and keeps its kind: it is
+        # a further word in what was said, not the answer to a question that was asked of someone else
+        own = m["from_role"] == actor.name and m["to_role"] != actor.name
+        to = m["to_role"] if own else m["from_role"]
+        kind = m["kind"] if own else {"question": "answer", "answer": "question"}.get(m["kind"], m["kind"])
         over = m["kind"] == "discussion" and _round_over(tx, m["subject"])
         if over:
             warnings.append(f"{m['subject'].split('#')[0]} has ended: the reply is recorded and goes in no to-do list")
-        rec = _entry(tx, kind, m["subject"], actor, m["from_role"], text, clean, in_reply_to=mid,
-                     finding=m.get("finding"))
+        rec = _entry(tx, kind, m["subject"], actor, to, text, clean, in_reply_to=mid, finding=m.get("finding"))
         written = fl.write(tx, m["subject"].split("#")[0]) if fl else []
-    return {"id": rec["id"], "summary": f"{rec['id']} reply to {mid} ({m['from_role']})", "flags": written,
-            "warnings": warnings, "wake": [] if over else [m["from_role"]]}
+    return {"id": rec["id"], "summary": f"{rec['id']} reply to {mid} ({to})", "flags": written,
+            "warnings": warnings, "wake": [] if over else [to]}
 
 
 def close(store: Store, actor: Actor, mid: str) -> dict:
-    """Whoever asked read the answer to its question: the question and its answers leave the to-do lists."""
+    """Whoever asked read the answer to its question: the question and its answers leave the to-do lists. A discussion
+    entry (design 12-01, F4) is closed with the replies after it in its own chain: the exchange it began is over; another
+    discussion on the same finding or round is another chain and stays."""
     need(actor, *ROLES, what="closing a question")
     fl = Flags(actor.name)
     with store.write() as tx:
         m = tx.require(mid, "Message")
-        if m["kind"] != "question":
-            raise RLError("INVALID", f"{mid} is a {m['kind']} entry: --close takes a question (MSG-x)")
+        if m["kind"] not in ("question", "discussion"):
+            raise RLError("INVALID", f"{mid} is {'an' if m['kind'] == 'answer' else 'a'} {m['kind']} entry: --close takes "
+                                     "a question or a discussion entry (MSG-x); an answer is closed with its question")
         stamp = now_utc()
-        tx.update(mid, {"closed_at": stamp})
-        for a in tx.all("Message", subject=m["subject"]):
-            if a.get("in_reply_to") == mid:
-                tx.update(a["id"], {"closed_at": stamp})
+        same = tx.all("Message", subject=m["subject"])
+        closing, chain = [mid], [mid]
+        while chain and m["kind"] == "discussion":  # the replies after it, and theirs
+            chain = [a["id"] for a in same if a.get("in_reply_to") in chain]
+            closing += chain
+        if m["kind"] == "question":
+            closing += [a["id"] for a in same if a.get("in_reply_to") == mid]
+        for cid in dict.fromkeys(closing):
+            tx.update(cid, {"closed_at": stamp})
         written = fl.write(tx, m["subject"].split("#")[0]) if fl else []
         tx.event("dialogue.closed", m["subject"], mid)
-    return {"id": mid, "summary": f"{mid} closed", "flags": written}
+    return {"id": mid, "summary": f"{mid} closed" + (f" with {len(set(closing)) - 1} reply entr"
+                                                     + ("y" if len(set(closing)) == 2 else "ies")
+                                                     if len(set(closing)) > 1 else ""), "flags": written}
 
 
 def _round_over(tx: Tx, subject: str) -> bool:

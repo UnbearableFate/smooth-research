@@ -863,8 +863,9 @@ class Rules:
             self.add(type={"question": "question", "discussion": "review-discussion",
                            "consult": "consultation"}[m["kind"]], to=m["to_role"],
                      subject=m["subject"] + (m.get("finding") or ""), ask="reply",
-                     cmd=f"rl reply {m['id']} --text ..", since=m["created_at"], frm=m["from_role"],
-                     note=m["text"][:300], extra={"msg": m["id"]})
+                     cmd=f"rl reply {m['id']} --text .." + (f" | rl question --close {m['id']}"
+                                                            if m["kind"] == "discussion" else ""),
+                     since=m["created_at"], frm=m["from_role"], note=m["text"][:300], extra={"msg": m["id"]})
 
     def sessions_blocked(self) -> None:
         """A session at a dialog is an item for the coordinator (the user, for the coordinator's own). Each dialog is an
