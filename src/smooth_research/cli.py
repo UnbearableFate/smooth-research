@@ -100,7 +100,9 @@ def cmd_init(args):
 
 def _commit_all(root: Path) -> str:
     """rl start commits the whole working tree of the project directory (design 2026-11-28, 3.2; the user's choice):
-    task branches start from the mainline. A failure is reported and the start goes on."""
+    task branches start from the mainline. Only the project directory: in a repository that holds more, what the
+    user has staged elsewhere stays staged, and out of the commit (design 12-01, H1). A failure is reported and the
+    start goes on."""
     import subprocess
 
     def git(*a):
@@ -109,15 +111,19 @@ def _commit_all(root: Path) -> str:
         made = git("init", "-q")
         if made.returncode != 0:
             return f"not committed: git init failed ({(made.stderr or made.stdout).strip()[:200]})"
+    if git("check-ignore", "-q", "--", "./").returncode == 0:
+        return ("not committed: git ignores the project directory (.gitignore), so the mainline would not have it and "
+                "task branches could not start from it; stop ignoring it, then git add -A -- . and git commit -- .")
     added = git("add", "-A", "--", ".")
     if added.returncode != 0:
         return f"not committed: git add failed ({(added.stderr or added.stdout).strip()[:200]}); commit by hand"
-    if git("diff", "--cached", "--quiet").returncode == 0 and git("rev-parse", "-q", "--verify", "HEAD").returncode == 0:
+    if git("diff", "--cached", "--quiet", "--", ".").returncode == 0 \
+            and git("rev-parse", "-q", "--verify", "HEAD").returncode == 0:
         return "nothing new to commit"
-    done = git("commit", "-q", "-m", "Start the research project")
+    done = git("commit", "-q", "-m", "Start the research project", "--", ".")
     if done.returncode != 0:
-        return (f"not committed: {(done.stderr or done.stdout).strip()[:300]}; commit by hand (git add -A; git "
-                "commit): task branches start from the mainline")
+        return (f"not committed: {(done.stderr or done.stdout).strip()[:300]}; commit by hand (git add -A -- .; git "
+                "commit -- .): task branches start from the mainline")
     return f"committed the working tree ({git('rev-parse', '--short', 'HEAD').stdout.strip()})"
 
 

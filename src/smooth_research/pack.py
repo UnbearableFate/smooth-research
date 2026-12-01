@@ -7,6 +7,7 @@ was cut); what else can be fetched by id. Nothing here is stored.
 
 from __future__ import annotations
 
+from pathlib import Path
 
 from . import documents, gitops, inbox, refs
 from .cards import bug_reports_line, card
@@ -110,14 +111,29 @@ def build(store: Store, actor: Actor) -> dict:
 # -- coordinator ----------------------------------------------------------------------------------------------
 
 
+CONSTRAINT_LINES = 25  # how much of docs/constraints.md the coordinator's pack shows
+
+
+def _constraints_lines(path: Path) -> list[str]:
+    """The first lines of the constraints, with the path of the whole text when it is longer (a file that is not
+    UTF-8 shows replacement characters: what is recorded and sealed is the file's own bytes)."""
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    shown = lines[:CONSTRAINT_LINES]
+    if len(lines) > CONSTRAINT_LINES:
+        shown.append(f"[cut here: {len(lines) - CONSTRAINT_LINES} more lines; the whole text is {path}]")
+    return shown
+
+
 def _coordinator(store: Store, tx: Tx) -> list[tuple[str, list[str], bool]]:
     plan = store.project.plan_path
     title = ""
     if plan.is_file():
-        first = [x for x in plan.read_text(encoding="utf-8").splitlines() if x.strip()][:1]
+        first = [x for x in plan.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()][:1]
         title = first[0].lstrip("# ").strip() if first else ""
     constraints = store.project.root / "docs" / "constraints.md"
-    cons = constraints.read_text(encoding="utf-8").splitlines()[:25] if constraints.is_file() else []
+    cons = _constraints_lines(constraints)
     project = [f"plan: {store.project.rel(plan)}" + (f" — {title}" if title else "")] + cons
     phases = []
     for ph in tx.all("Phase"):

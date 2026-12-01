@@ -75,3 +75,44 @@ def test_a_terminal_coordinator_whose_process_is_gone_is_ended(project, rl, exec
     with pytest.raises(Exec):
         sessions.exec_coordinator(project)
     assert "--resume" in execs[1][1]
+
+
+# -- the commit rl start makes (design 12-01, H1) ---------------------------------------------------------------
+
+
+def test_the_start_commit_takes_the_project_directory_and_not_what_the_user_staged_elsewhere(tmp_path):
+    from conftest import git
+
+    from smooth_research.cli import _commit_all
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    git(parent, "init", "-q", "-b", "main")
+    (parent / "base.txt").write_text("base\n")
+    git(parent, "add", "-A")
+    git(parent, "commit", "-qm", "base")
+    root = parent / "proj"
+    root.mkdir()
+    (root / "plan.md").write_text("# plan\n")
+    (parent / "other.txt").write_text("the user's work\n")
+    git(parent, "add", "other.txt")  # staged, and not the project's
+    assert "committed the working tree" in _commit_all(root)
+    assert git(parent, "show", "--name-only", "--format=", "HEAD").split() == ["proj/plan.md"]
+    assert git(parent, "diff", "--cached", "--name-only").split() == ["other.txt"]  # still staged, still uncommitted
+    assert _commit_all(root) == "nothing new to commit"  # the user's staged file is not "new" in the project
+    assert git(parent, "diff", "--cached", "--name-only").split() == ["other.txt"]
+
+
+def test_a_project_directory_that_git_ignores_is_said_so(tmp_path):
+    from conftest import git
+
+    from smooth_research.cli import _commit_all
+    parent = tmp_path / "parent"
+    (parent / "proj").mkdir(parents=True)
+    git(parent, "init", "-q", "-b", "main")
+    (parent / ".gitignore").write_text("proj/\n")
+    git(parent, "add", "-A")
+    git(parent, "commit", "-qm", "base")
+    (parent / "proj" / "plan.md").write_text("# plan\n")
+    said = _commit_all(parent / "proj")
+    assert said.startswith("not committed: git ignores the project directory")
+    assert git(parent, "log", "--oneline").count("\n") == 0  # still the one commit

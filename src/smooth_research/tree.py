@@ -42,9 +42,9 @@ leaves the entry out (2.5).
 
 from __future__ import annotations
 
+import errno
 import json
 import re
-import shutil
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -511,17 +511,26 @@ def check(store: Store) -> dict:
 
 
 def _cleanup(project: Project, digest: str, cons: bytes | None, warnings: list[str]) -> None:
-    """Delete the drafts that were recorded, and only those: a tree or constraints draft written again meanwhile
-    (or a constraints draft that appeared) stays, and so do both."""
-    path, cons_path = draft_path(project), constraints_draft(project)
+    """Delete the draft files that were recorded, and only those (design 12-01, G2): a tree or constraints draft
+    written again meanwhile stays, a constraints draft that appeared stays, and so does every other file in
+    research/tree-draft/ (the builder's notes, anything not recorded). The directory goes when nothing is left."""
+    recorded = ((draft_path(project), lambda data: digest_bytes(data) == digest),
+                (constraints_draft(project), lambda data: cons is not None and data == cons))
     try:
-        if path.is_file() and digest_bytes(path.read_bytes()) != digest:
-            warnings.append(f"{DRAFT_DIR}/{DRAFT_FILE} changed since it was recorded: {DRAFT_DIR}/ is left for you")
-            return
-        if cons_path.is_file() and cons_path.read_bytes() != cons:
-            warnings.append(f"{DRAFT_DIR}/{CONSTRAINTS_FILE} is not the one recorded: {DRAFT_DIR}/ is left for you")
-            return
-        shutil.rmtree(draft_dir(project))
+        for path, same in recorded:
+            if not path.is_file():
+                continue
+            if same(path.read_bytes()):
+                path.unlink()
+            else:
+                warnings.append(f"{DRAFT_DIR}/{path.name} is not the one recorded: it is left for you")
+        try:
+            draft_dir(project).rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if exc.errno != errno.ENOTEMPTY:
+                raise
     except OSError as exc:
         warnings.append(f"the draft could not be deleted ({exc}); delete {DRAFT_DIR}/ yourself: it is recorded")
 
@@ -684,8 +693,8 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
                      + "written to docs/constraints.md")
     if d.questions:
         lines.append(f"  questions for the user, kept in the draft sealed with {dec}: " + " | ".join(d.questions))
-    lines.append(f"{DRAFT_DIR}/ is deleted unless a warning says otherwise: what it held is in the records (the "
-                 f"draft itself is {dec}'s document)")
+    lines.append(f"the recorded draft files in {DRAFT_DIR}/ are deleted unless a warning says otherwise (other files "
+                 f"there stay): what they held is in the records, the draft itself is {dec}'s document")
     nxt = ["make a hypothesis task for each hypothesis to test now: rl task create --kind hypothesis --targets H-x "
            "--priority N --reason \"<why now>\" (its envelope is its tier's ceiling in docs/constraints.md unless you "
            "give --envelope; approving the tree approved testing them: releasing their tasks needs no further "

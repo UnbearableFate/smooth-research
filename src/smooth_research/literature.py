@@ -173,12 +173,12 @@ def link_paper(store: Store, source: str, paper: str, relation: str, assessment:
         raise RLError("INVALID", f"assessment is one of {', '.join(PAPER_ASSESSMENTS)}")
     if assessment == "checked" and not locator:
         raise RLError("INVALID", "a checked claim names its exact locator (section, equation, table, page)")
-    prep = documents.prepare(store.project, note_file, "paper_note") if note_file else None
+    prep = documents.prepare(store.project, note_file, "literature") if note_file else None
     with store.write() as tx:
         src, p = tx.require(source), tx.require(paper, "Paper")
         if assessment in ("fulltext_read", "checked") and p["fulltext_access"] != "available":
             tx.update(paper, {"fulltext_access": "available"})
-        ref = documents.register(tx, prep) if prep else None
+        ref = documents.register(tx, prep, paper) if prep else None
         if ref:
             tx.update(paper, {"note_refs": (p.get("note_refs") or []) + [ref]})
         tx.link(relation, source, paper, source_revision=src.get("revision"), assessment=assessment,

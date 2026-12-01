@@ -402,3 +402,56 @@ def test_record_writes_and_seals_the_approved_constraints(project, rl):
         rev = tx.require(f"{docs[0]['id']}@1")
     assert (project.project.root / rev["object_path"]).read_text(encoding="utf-8") == CONSTRAINTS
     assert not tree.draft_dir(project.project).exists()
+
+
+# -- the draft directory after recording (design 12-01, G2) ------------------------------------------------------
+
+
+def test_record_deletes_only_the_drafts_it_recorded_and_keeps_other_notes(project, rl):
+    write_draft(project)
+    notes = tree.draft_dir(project.project) / "builder-notes.md"
+    notes.write_text("what the user said about the third hypothesis\n", encoding="utf-8")
+    out = ok(rl("tree", "record", "--approval", "ok", who=C))
+    assert not tree.draft_path(project.project).exists() and not tree.constraints_draft(project.project).exists()
+    assert notes.read_text(encoding="utf-8") == "what the user said about the third hypothesis\n"
+    assert "other files there stay" in out
+
+
+def test_a_constraints_draft_written_while_recording_stays_with_the_notes(project, rl, monkeypatch):
+    write_draft(project, constraints=None)
+    original = tree._cleanup
+
+    def late(project_, digest, cons, warnings):  # the builder writes a constraints draft after the tree was read
+        tree.constraints_draft(project_).write_text("# Later constraints\n", encoding="utf-8")
+        original(project_, digest, cons, warnings)
+    monkeypatch.setattr(tree, "_cleanup", late)
+    ok(rl("tree", "record", "--approval", "ok", who=C))
+    assert tree.constraints_draft(project.project).read_text(encoding="utf-8") == "# Later constraints\n"
+    assert not tree.draft_path(project.project).exists()
+
+
+def test_a_tree_draft_written_again_while_recording_is_left_for_the_user(project, rl, monkeypatch):
+    write_draft(project)
+    original = tree._cleanup
+
+    def again(project_, digest, cons, warnings):
+        tree.draft_path(project_).write_text(DRAFT.replace("Averaging helps", "Averaging may help"), encoding="utf-8")
+        original(project_, digest, cons, warnings)
+    monkeypatch.setattr(tree, "_cleanup", again)
+    out = ok(rl("tree", "record", "--approval", "ok", who=C))
+    assert "tree.yaml is not the one recorded" in out
+    assert "Averaging may help" in tree.draft_path(project.project).read_text(encoding="utf-8")
+    assert not tree.constraints_draft(project.project).exists()  # the recorded one went
+
+
+def test_a_constraints_file_that_is_not_utf8_does_not_break_the_pack_or_the_page(project, rl):
+    docs = project.project.root / "docs"
+    docs.mkdir(exist_ok=True)
+    lines = [f"line {n}" for n in range(40)]
+    (docs / "constraints.md").write_bytes(("\n".join(lines) + "\n").encode() + b"caf\xe9 bad byte\n")
+    (docs / "glossary.md").write_bytes(b"term: caf\xe9\n")
+    out = ok(rl("pack", who=C))
+    assert "line 24" in out and "line 25" not in out
+    assert "cut here: 16 more lines" in out and str(docs / "constraints.md") in out
+    ok(rl("view"))
+    assert "caf" in (docs / "research.html").read_text(encoding="utf-8")
