@@ -274,7 +274,7 @@ compute:
 |---|---|---|
 | `compute.coordinator` | `local` | `local`：普通本机工作流。`login`：协调者在登录节点，所有工作负载（包括测试、smoke、构建和分析）通过配置的作业 MCP 或 skill；不让 checkout 和 `jobs: shell` 的资源用于执行，登记应带 `--resource`（不带照样记下，留 `no-executor` 标记）。不认识的值警告并按 `login` 处理 |
 | `compute.default` | `local` | `rl compute steps` 不写资源时用的资源，也是 pack 里显示的默认资源。`rl run register` 不自动采用它：`local` 模式下可以不写 `--resource`（不记录资源），`login` 模式照样记下并留 `no-executor` 标记 |
-| `compute.repository` | `none`（`rl init` 写成 `github-private`） | `code: git` 的资源缺 git remote 时，`rl compute sync` 怎么办：`github-private` 用 `gh repo create --private` 建一个仓库再推送；`none` 不建，提示问用户代码放到哪里。已有的 remote 照用，不检查可见性 |
+| `compute.repository` | `none`（`rl init` 写成 `github-private`） | 项目缺 git remote 时怎么办：`github-private`：用户同意建树之后，协调者运行 `rl compute repo`，用 `gh repo create --private` 建一个仓库（以项目目录名命名）、加成 git remote 并推送当前分支；`code: git` 的资源缺 git remote 时 `rl compute sync` 也这样建。gh 不在、没登录、重名等做不成的事作为警告交给用户，研究不等它。`none` 不建，提示问用户代码放到哪里。已有的 remote 照用，不检查可见性 |
 | `compute.tests` | `local` | `local`：`rl task test` 在任务的 worktree 里直接运行实验的语义测试或 prep 任务的完成检查，（交付和接受不跑测试）。`job`：这些测试作为短作业运行（`rl run register --task T-x --request-id <新 id> --purpose design-test --minutes N`，走执行器的项目再加 `--resource <资源>`；run 记下当时的测试命令、提交和实验版本），结果用 `rl task test T-x --record pass|fail --attempt <ATT>` 记下，每个作业记一次（记的是那个作业跑的命令，之后改了命令或实验版本要重跑）；接受后的补测（`merge-check`）也这样跑，登记时加 `--commit <主线提交>`。不再接受新的 `--purpose merge-test` 登记，旧项目里还没结束的照常结束。`compute.coordinator: login` 时总按 `job`，不管这里写的是什么：登录节点上不跑测试。 |
 | `compute.resources` | `{local: {kind: local}}` | 资源名到设置的映射，整体替换默认值。名字以字母或数字开头，只能用字母、数字、`.`、`_`、`-`。`login` 模式下没有能用的资源时，不提供执行步骤，也不回退到本机 |
 | `<资源>.kind` | 有 `host` 或 `connect: local` 时为 `remote`，否则 `local` | `local` 使用调用者的 checkout，输出到 `research/artifacts/<attempt>/`；`remote` 在别的执行环境运行一个提交的只读暂存，包括共享目录上的集群作业 |
@@ -297,7 +297,8 @@ compute:
 - `rl compute steps [<资源>] [--attempt ATT] [--commit <sha>]` 给出一次运行的全部步骤。带 `--attempt` 时用 attempt 记录的资源和它 RunSpec 里的提交；不带时用 `--commit`，再不带就用 checkout 的 HEAD。步骤依次是：推送分支（code 为 git），在主机上 fetch 并取出那个提交（code 为 archive 时是打包、传输、解开），启动方式和要设的环境变量（`SR_ATTEMPT_ID`、`SR_SPEC_DIGEST`），以及取回 `manifest.json` 和 `rl run import-result`。
 - `rl run register ... --resource <名字>` 把资源的设置和计划中的位置（`layout`：`checkout`、`worktree`、`task-worktree` 或 `snapshot`，代码所在 `source`，`runs/<attempt>/`）记到 attempt 上。名字不在配置里时报 NOT_FOUND。之后 `rl compute steps --attempt` 按记下的位置给步骤；资源改名或删掉了也照记下的值打印，并说明。
 - 作业结束。执行器的完成通知配置成命令投递，在项目里运行 `rl run ended`（通知的 JSON 从标准输入读）：CLI 按绑定在 attempt 上的作业号找到 attempt，按每个作业自己的状态行记下结束；还在运行或状态未知的作业不记。提交者随后得到一条 `job-ended` 事项，`rl run ended` 当场通知它的会话（见“交接和通知”）。作业超过预计结束时间还没有结束记录时，提交者得到一条 `job-overdue` 事项（观察者在跑时补送给它），去执行器那里核对。
-- 同步（code 为 git）。`rl compute sync [<资源>]` 由协调者在开始时运行（`rl resume` 不运行它），researcher 在远程运行前用它推送自己的任务分支。对每个 `code: git` 的资源用到的 git remote：
+- 项目的 GitHub 仓库。`rl compute repo` 由协调者在用户同意建树之后运行一次（事项 `tree-recorded` 里写着，`compute.repository` 是 `github-private` 时；它的结果记一条 `compute.repository` 事件，有这条事件就不再提醒）：本地 remote 已经有（`git_remote`，没有 `code: git` 的资源时是 `origin`）就不动；没有，而项目自己是一个有提交的 git 仓库（不是更大仓库里的一个目录）、没有写 `git_url`，就用 `gh repo create <项目目录名> --private --source <项目> --remote <remote>` 建仓库，再用 `git push -u` 推送当前分支。做不成的（`gh` 不在 PATH 上、没有登录、重名、还没有提交、项目在更大的仓库里、写了 `git_url`）作为警告输出，退出码照样是 0：协调者把它告诉用户，由用户自己处理（装 gh 并 `gh auth login` 后再运行 `rl compute repo`，或自己建一个仓库、`git remote add origin <URL>`），研究不等它。`compute.repository: none` 不建。
+- 同步（code 为 git）。`rl compute sync [<资源>]` 由协调者在仓库建好之后运行（`rl resume` 不运行它），researcher 在远程运行前用它推送自己的任务分支。对每个 `code: git` 的资源用到的 git remote：
   1. remote 不存在、`compute.repository` 是 `github-private`、项目自己就是一个 git 仓库（不是更大仓库里的一个目录）、也没有写 `git_url` 时，用 `gh repo create <项目目录名> --private --source <项目> --remote <git_remote>` 建仓库，记一条 `compute.repository` 事件。gh 不在、没有登录或重名时说明原因和手工的做法。
   2. 用 `git push`（没有 upstream 时加 `-u`）推送当前分支，记一条 `compute.push` 事件。不强推；失败时说明原因。还没有提交、HEAD 是 detached 时只说明，不推送。没有提交的修改不会过去，它也会提醒。
   3. 给每个资源打印一个脚本：在 `<workspace>/repo.git` bare clone 仓库（已经有就 fetch），并检查主机上有刚推送的提交。agent 要立刻用这个资源的连接执行它，这样主机读不了仓库（要在主机上 `gh auth login`，或者配 deploy key）在第一次运行之前就能发现。
@@ -360,7 +361,7 @@ compute:
 - `rl task accept T-x`：只合并，不跑测试，没有 `--force`；中断在合并之后的接受（`acceptance-unfinished` 待办）重跑这条命令完成。
 - `rl agent dialog <名字>`、`rl agent answer <名字> <选项> --reason ..`：见第 1 节“对话框”。
 - `rl usage statusline`：Claude Code 的状态栏命令，从标准输入读状态栏的 JSON，任何输入都不会让它失败。
-- `rl compute [show|steps|sync] [<资源>] [--commit <sha>] [--attempt ATT]`、`rl run register ... --resource <资源>`、`rl run ended`：见第 1 节“计算资源”。
+- `rl compute [show|steps|sync|repo] [<资源>] [--commit <sha>] [--attempt ATT]`、`rl run register ... --resource <资源>`、`rl run ended`：见第 1 节“计算资源”。
 - `rl upgrade [--note ..] [--move <旧> <新>] [--use-this]`：见第 6 节。
 - `<plugin>/bin/rl setup`：由启动器自己处理，不经过 Python 的 CLI。重建插件自己的环境，在项目里还更新项目的环境（见第 6 节）。
 

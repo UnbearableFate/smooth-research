@@ -44,8 +44,9 @@ UNREAD = "_unread"  # in a loaded configuration: why the file could not be read
 # experiments run (compute.py). Budgets stay in docs/constraints.md.
 # compute.coordinator: login disables checkout/shell resources and requires explicit run placement.
 # compute.tests: local (rl runs semantic tests and done checks itself) or job (they run as short jobs).
-# compute.repository: when a remote resource fetches code by git and the git remote is missing, rl compute sync
-# creates it (github-private: gh repo create --private) or leaves it (none).
+# compute.repository: the project's GitHub repository: after the user approves the tree the coordinator has
+# rl compute repo create it (github-private: gh repo create --private, the current branch pushed), and rl compute
+# sync does too when a remote resource fetches code by git and the git remote is missing; none creates nothing.
 # Every key here is read by the CLI; docs/configuration.md explains each one. Keys an older version read
 # (limits.scientists, limits.trial_minutes, limits.fast_lane, agents.clear_idle_minutes,
 # agents.clear_context_tokens) are reported as unknown and have no effect.
@@ -598,8 +599,9 @@ REPOSITORIES = ("github-private", "none")
 
 
 def compute_repository(config: dict) -> str:
-    """How rl compute sync creates a missing git remote for the resources that fetch code by git: github-private
-    (gh repo create --private) or none (the default). An unknown value creates nothing."""
+    """How rl creates the project's missing git remote (rl compute repo once the tree is approved; rl compute sync
+    for the resources that fetch code by git): github-private (gh repo create --private) or none (the default). An
+    unknown value creates nothing."""
     compute = config.get("compute")
     value = compute.get("repository", DEFAULT_CONFIG["compute"]["repository"]) if isinstance(compute, dict) \
         else DEFAULT_CONFIG["compute"]["repository"]
@@ -734,8 +736,9 @@ def write_default_config(root: Path) -> Path:
                 "# compute: where experiments run; rl connects to none of them (rl compute steps prints how to\n"
                 "# stage a commit there). compute.tests: local, or job when even tests must run as jobs.\n"
                 "# A new project's remote resources fetch code by git (code: git, the default for ssh and\n"
-                "# pi-env-mcp): rl compute sync pushes, creating a private GitHub repository when there is no\n"
-                "# remote (compute.repository: github-private); a host stages each commit as a worktree.\n")
+                "# pi-env-mcp): rl compute sync pushes, and the coordinator creates a private GitHub repository\n"
+                "# (gh) once you approve the tree when there is no remote (compute.repository: github-private,\n"
+                "# none to keep the project local); a host stages each commit as a worktree.\n")
         fresh = {**DEFAULT_CONFIG, "compute": {**DEFAULT_CONFIG["compute"], "repository": "github-private"}}
         path.write_text(text + yaml.safe_dump(fresh, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return path

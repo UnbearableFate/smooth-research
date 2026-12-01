@@ -988,19 +988,21 @@ def _updated(porcelain: str) -> list[str]:
     return went
 
 
-def _create_repository(store: Store, top: Path, remote: str) -> tuple[str | None, str]:
-    """gh repo create <directory name> --private, added as the git remote: (its URL, what happened)."""
+def _create_repository(store: Store, top: Path, remote: str, then: str = "rl compute sync"
+                       ) -> tuple[str | None, str]:
+    """gh repo create <directory name> --private, added as the git remote: (its URL, what happened); `then` is the
+    command that goes on once the user has made the repository by hand."""
     gh = shutil.which("gh")
     if not gh:
         return None, (f"no git remote {remote!r} and gh is not on PATH: create a repository yourself and add it "
-                      f"(git remote add {remote} <URL>), then rl compute sync")
+                      f"(git remote add {remote} <URL>), then {then}")
     ok, said = _call(top, gh, "repo", "create", top.name, "--private", "--source", str(top), "--remote", remote,
                      timeout=120)
     url = _git(top, "remote", "get-url", remote, check=False) or None
     if not ok or not url:
         return None, (f"gh repo create {top.name} --private failed: {said or 'no output'}. Fix that (gh auth login; "
                       f"another name if it exists), or add a repository yourself (git remote add {remote} <URL>), "
-                      "then rl compute sync")
+                      f"then {then}")
     with store.write() as tx:
         tx.event("compute.repository", None, "created the private GitHub repository "
                  f"{repository_identity(url)} (git remote {remote})")
@@ -1093,6 +1095,86 @@ def _push_candidates(store: Store, checkout: Path, remote: str, lines: list[str]
                                                      else f"could not remove {ref} from {at}: {said}")
 
 
+def _push_branch(store: Store, checkout: Path, remote: str, url: str, branch: str, head: str, lines: list[str],
+                 problems: list[str], pushed: list[dict], then: str = "rl compute sync") -> None:
+    """git push the checkout's current branch to the remote, with -u while it has no upstream (what rl compute sync
+    and rl compute repo both do): what went out and where is a line and a compute.push event, a branch that is
+    already there a line, a failure a problem. Never forced."""
+    upstream = _git(checkout, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}", check=False)
+    dests = _push_urls(checkout, remote)
+    ok, said = _call(checkout, "git", "push", "--porcelain", *([] if upstream else ["-u"]), remote, branch,
+                     hide=(*dests, url), tail=20000)
+    went = _updated(said)  # where a ref changed, also when another destination refused it
+    if went:
+        pushed.append({"remote": remote, "branch": branch, "commit": head, "url": ", ".join(went)})
+        lines.append(f"pushed {branch} ({head[:12]}) to {remote} ({', '.join(went)})")
+        with store.write() as tx:
+            tx.event("compute.push", None, f"{branch} {head[:12]} -> {remote} {', '.join(went)}")
+    if ok and not went:  # nothing new went out anywhere: no event
+        to = ", ".join(sorted({repository_identity(u) for u in dests} - {""})) or repository_identity(url)
+        pushed.append({"remote": remote, "branch": branch, "commit": head, "url": to})
+        lines.append(f"{branch} ({head[:12]}) is already on {remote} ({to})")
+    elif not ok:
+        problems.append(f"git push {remote} {branch} failed: {said[-400:]}. Fix it (never force a shared branch), "
+                        f"then {then}")
+
+
+def repo(store: Store) -> dict:
+    """rl compute repo (design 2026-12-01, 18.17): the coordinator's step once the user has approved the tree: the
+    project's private GitHub repository, as rl compute sync makes it when a code-by-git resource finds no remote
+    (gh repo create --private, named after the project directory, added as the git remote of those resources, else
+    origin), with the current branch pushed to it. compute.repository none creates nothing and a remote that is
+    there stays as it is. Nothing here stops anything: what could not be done (no gh, gh not logged in, a name that
+    is taken, no commit yet, a project that is a part of a larger repository) is a warning for the user, whose to
+    handle it is, and the research goes on. Every outcome is a compute.repository event."""
+    project = store.project
+    found, _ = compute_resources(project.config)
+    git_resources = [r for r in found.values() if r.remote and r.code == "git"]
+    remote = git_resources[0].git_remote if git_resources else "origin"
+    policy = compute_repository(project.config)
+    checkout = project.checkout
+    own = repo_top(project.root)
+    lines: list[str] = []
+    problems: list[str] = []
+    pushed: list[dict] = []
+    made = False
+    if policy != "github-private":
+        lines.append(f"compute.repository is {policy}: no GitHub repository is created (github-private in "
+                     "smooth-research.yaml has rl create a private one)")
+    elif own is None:
+        problems.append(f"{project.root} is in no git repository: git init, commit the project, then rl compute repo")
+    else:
+        head = _git(checkout, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+        branch = _git(checkout, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+        url = _git(checkout, "remote", "get-url", remote, check=False) or None
+        if url:
+            lines.append(f"git remote {remote} is already {repository_identity(url)}: no repository is created")
+        elif not head:
+            problems.append(f"no commit yet in {own}: commit the project (git add . && git commit), then rl compute repo")
+        elif any(r.git_url for r in git_resources if r.git_remote == remote):
+            problems.append(f"no git remote {remote!r} here, while git_url names where the host fetches: add the "
+                            f"repository you push to (git remote add {remote} <URL>), then rl compute repo")
+        elif own.resolve() != project.root.resolve():
+            problems.append(f"no git remote {remote!r}: the project is a part of the repository {own}, so rl creates "
+                            f"none for it; add one (git remote add {remote} <URL>)")
+        else:
+            url, said = _create_repository(store, own, remote, then="rl compute repo")
+            made = bool(url)
+            (lines if url else problems).append(said)
+            if url and branch:
+                _push_branch(store, checkout, remote, url, branch, head, lines, problems, pushed, then="rl compute repo")
+            elif url:
+                problems.append(f"HEAD is detached: push the branch you work on yourself (git push -u {remote} <branch>)")
+    if not made:  # a creation recorded its own event
+        with store.write() as tx:
+            tx.event("compute.repository", None, "none created: " + "; ".join([*lines, *problems]))
+    out: dict = {"created": made, "pushed": pushed, "warnings": problems,
+                 "summary": "\n".join(lines) or "no GitHub repository was created"}
+    if problems:
+        out["next"] = ["tell the user what the warning says (it is theirs to handle); the research goes on without it"]
+    return out
+
+
 def sync(store: Store, name: str | None = None) -> dict:
     """rl compute sync: for the remote resources that fetch code by git,
     push the current branch of the caller's checkout to their git remote (creating it first as a private GitHub
@@ -1145,23 +1227,7 @@ def sync(store: Store, name: str | None = None) -> dict:
             problems.append(f"{branch} is a merge candidate branch: rl pushes those from the records, not as the "
                             "current branch")
         elif url and head and branch:
-            upstream = _git(checkout, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}", check=False)
-            dests = _push_urls(checkout, remote)
-            ok, said = _call(checkout, "git", "push", "--porcelain", *([] if upstream else ["-u"]), remote, branch,
-                             hide=(*dests, url), tail=20000)
-            went = _updated(said)  # where a ref changed, also when another destination refused it
-            if went:
-                pushed.append({"remote": remote, "branch": branch, "commit": head, "url": ", ".join(went)})
-                lines.append(f"pushed {branch} ({head[:12]}) to {remote} ({', '.join(went)})")
-                with store.write() as tx:
-                    tx.event("compute.push", None, f"{branch} {head[:12]} -> {remote} {', '.join(went)}")
-            if ok and not went:  # nothing new went out anywhere: no event
-                to = ", ".join(sorted({repository_identity(u) for u in dests} - {""})) or repository_identity(url)
-                pushed.append({"remote": remote, "branch": branch, "commit": head, "url": to})
-                lines.append(f"{branch} ({head[:12]}) is already on {remote} ({to})")
-            elif not ok:
-                problems.append(f"git push {remote} {branch} failed: {said[-400:]}. Fix it (never force a shared branch), "
-                                "then rl compute sync")
+            _push_branch(store, checkout, remote, url, branch, head, lines, problems, pushed)
         if url:
             _push_candidates(store, checkout, remote, lines, problems)
     if head and branch and _git(checkout, "status", "--porcelain", "--untracked-files=no", check=False):

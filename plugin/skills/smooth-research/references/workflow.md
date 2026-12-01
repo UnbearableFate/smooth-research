@@ -110,10 +110,17 @@ move or delete it), `src/<commit>` with its `.ready`/`.staging` markers and `.us
 may share a workspace: what an attempt has there (its run directory, its use of a stage, its request key) carries its
 project's id, and a source stage is shared by commit.
 
-Code by git, at the start: the coordinator runs `{{rl}} compute sync`. For the resources
-with `code: git` it pushes the current branch to their git remote. When that remote is missing and
-`compute.repository` is `github-private` (what `{{rl}} init` writes), it first creates a private GitHub repository named
-after the project directory (`gh repo create --private`) and adds it as the remote. It creates none for a project
+The project's GitHub repository: once the user has approved the tree, the coordinator runs `{{rl}} compute repo` (it
+is in the item `tree-recorded`). With `compute.repository: github-private` (what `{{rl}} init` writes) and no git
+remote yet, it uses `gh repo create --private` to make a private repository named after the project directory, adds
+it as the git remote (`origin`, or the one the `code: git` resources name) and pushes the current branch. A remote
+that is there stays; `none` makes nothing. What it cannot do (no `gh` on PATH, gh not logged in, the name taken, no
+commit yet, a project that is part of a larger repository, `git_url` set) it says as a warning: the coordinator
+tells the user, whose to handle it is, and the research goes on. Every outcome is a `compute.repository` event.
+
+Code by git, once the repository is there: the coordinator runs `{{rl}} compute sync`. For the resources
+with `code: git` it pushes the current branch to their git remote. When that remote is still missing and
+`compute.repository` is `github-private`, it creates the private repository itself, as above. It creates none for a project
 that is part of a larger repository, when `git_url` is set, or with `none` (then ask the user where the code
 goes). It then prints, per resource, a script that clones the repository into `<workspace>/repo.git` (or
 fetches it) and checks that the host has the pushed commit: run it at once through that resource's connection,

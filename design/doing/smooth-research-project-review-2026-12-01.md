@@ -1187,3 +1187,17 @@ codex 的结论是"暂不能按第三稿整体进入实施"：第 1 批可以先
 - **结束早于最后一次观察的旗标不会消。** 失败得很快的作业，包装报告的结束时间比研究者迟记的 `queued` 早几秒，`rl run record` 把它标成 `conflict` + `needs_check`（属性仍是 `queued`），这个规则是对的（跨来源只能按时间排序，矛盾是真的，不改）。研究者看过作业、再记一次结束后，属性变成 `ended`，旗标却还留着，`rl run show --active` 一直把六个已结束的 attempt 列为“unfinished”。现在：较新的一次观察若是 `ended`，就清掉 `needs_check`（较新的 `running` 不清，矛盾还在）；冲突提示里写明下一步：看作业，记下现在看到的，较新的记录即可定论。回归用例 `tests/test_observation_order.py`（两个，旧代码上都失败）。
 
 不改的：observer、会话、审查、`rl compute steps`、经 git 的取码与暂存、共享作业的用量只记一次，都按设计工作。演示留下的东西（临时仓库、Miyabi 工作目录、演示项目、Codex 的 `miyabi-g` 登记）由用户决定是否清理。
+
+### 18.17 发布后追加：用户同意建树之后，协调者建项目的 GitHub 仓库（用户 12-01 提出）
+
+要求：协调者用 gh 建 GitHub 仓库，加进流程；时间点在用户同意建树之后；没有 gh 就输出警告，让用户自己处理。
+
+按两个问题先答：防的损失是演示里看到的——仓库不在流程里：要么手工先建（演示里是我建的），要么拖到第一个研究者的第一次 `rl compute sync` 才建，那时研究已经做到一半，没有 gh 就成了研究者手里的一条 `problem:`，只能停下来问用户。能不能用一句说明代替：“运行 `gh repo create ..`”会让名字、私有与否、remote、推送、记录和警告的说法每次不同；`rl compute sync` 里本来就有确定的做法（`_create_repository`），所以把它露出来，不另写一套。
+
+做了：
+
+- **`rl compute repo`（`compute.repo`）**：`compute.repository: github-private`（`rl init` 写的）而本地还没有 git remote（名字取 `code: git` 的资源的 `git_remote`，没有资源时是 `origin`）、项目自己是一个有提交的 git 仓库（不是更大仓库里的一个目录）、没有写 `git_url` 时，用 `gh repo create <项目目录名> --private --source <项目> --remote <remote>` 建仓库，再 `git push -u` 推送当前分支（推送的那段从 `sync` 里原样提成 `_push_branch`，两边共用）。remote 已经有就不动；`none` 不建。做不成的（`gh` 不在 PATH 上、没登录、重名、还没有提交、项目在更大的仓库里、写了 `git_url`）一律是 `warning:` 行加一条 `next:`（告诉用户，由用户自己处理，研究不等它），退出码 0，不抛错。每种结果都记一条 `compute.repository` 事件（建成时是原有的那条）。
+- **时间点**：协调者在用户同意建树之后收到的 `tree-recorded` 事项（第一次，还没有任何假设任务时）在 `compute.repository` 是 `github-private` 而记录里还没有 `compute.repository` 事件时，先写“first the project's GitHub repository”，命令写成 `rl compute repo; rl task create ..`；有了事件（不论结果）这句就不再出现，事项的键不变，不会再通知一次。协调者卡的第 2 步和建树者卡的第 3 步各一句，`workflow.md`、`docs/configuration.md`、`rl init` 写进配置的注释、README 同步。
+- **没有改的**：`rl compute sync`（缺 remote 时照旧自己建，作为后备）、不加新的事项类型、不给用户另开待办（警告在协调者的窗格里，由它转告）、不加 `--name`（重名时的办法写在警告里：自己建一个再 `git remote add`）。
+
+回归用例 `tests/test_repository.py`（8 个：事项的措辞随事件消失、`none` 不提、建成时私有且用目录名且推送且记事件、第二次不动、没有 gh 只是警告且研究者的任务照常建和放行、gh 失败也是警告、`none` 与已有 remote 不建、项目在更大的仓库里不建）。

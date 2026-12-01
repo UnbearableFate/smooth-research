@@ -61,6 +61,10 @@ Steps of a project:
    recorded with their words; one still open keeps its hypothesis a candidate until the user decides: `rl
    hypothesis keep|drop H-x --answer "<their words>"` (also for a decision they gave in conversation earlier).
    Close the tree builder once the user is done with it (`rl session close tree-builder`).
+   The project's GitHub repository is made now, once, before the first task: `rl compute repo` (it uses gh: a private
+   repository named after the project directory, added as `origin`, the current branch pushed; with
+   `compute.repository: none` nothing happens). A warning from it (no gh, gh not logged in, the name taken) is the
+   user's to handle: tell them in your pane and go on, the research does not wait for it.
 3. Schedule: `rl task create --kind hypothesis --targets H-x --priority 1 --reason "<why now>"`, then `rl task
    release T-x`: the scientist of H-x (scientist-<its label>, e.g. scientist-H1) is told, and stays with it to the
    verdict. The envelope is the hypothesis's tier ceiling (low, mid or high, valued in docs/constraints.md,
@@ -268,7 +272,8 @@ experiments.
    of `rl tree prompt` says (`rl view` draws both drafts), and change them as they say, as often as they like. You
    end your turn while you wait for them.
 3. When they approve (one approval covers the tree and the constraints): `rl tree record --approval "<their
-   words>"`. It tells the coordinator, who schedules the hypotheses; tell the user so. Your work is done then.
+   words>"`. It tells the coordinator, who makes the project's private GitHub repository (gh, unless
+   `compute.repository` is none) and schedules the hypotheses; tell the user so. Your work is done then.
 A question about what comes after the tree (scheduling, tasks, budgets in use) is the coordinator's: say so.
 """
 

@@ -1013,11 +1013,16 @@ class Rules:
             self.candidates(hypotheses)  # nothing is active nor under test now: who has to decide what would start (C3)
         untasked = [h for h in hypotheses if h["disposition"] == "active" and h["evidence_status"] == "untested"]
         if untasked and not any(t["kind"] == "hypothesis" for t in self.tasks):
+            due = self.repository_due()
             self.add(type="tree-recorded", to="coordinator", subject=(req or {}).get("recorded") or "tree",
                      since=(req or {}).get("recorded_at") or now_utc(), frm=TREE_BUILDER if req else "cli",
-                     ask="the tree is recorded (rl tree): make and release a hypothesis task, usually one",
-                     cmd="rl task create --kind hypothesis --targets H-x --priority 1 --reason .. (the envelope is "
-                         "its tier's ceiling unless --envelope is given); rl task release T-x",
+                     ask="the tree is recorded (rl tree): "
+                         + ("first the project's GitHub repository (it uses gh; a warning from it is the user's to "
+                            "handle, tell them), then " if due else "")
+                         + "make and release a hypothesis task, usually one",
+                     cmd=("rl compute repo; " if due else "")
+                         + "rl task create --kind hypothesis --targets H-x --priority 1 --reason .. (the envelope is "
+                           "its tier's ceiling unless --envelope is given); rl task release T-x",
                      note="close the tree builder once the user is done with it: rl session close tree-builder"
                      if req else None)
         elif untasked and not any(t["kind"] == "hypothesis" and t["state"] not in TASK_DONE for t in self.tasks):
@@ -1032,6 +1037,14 @@ class Rules:
                          since=self.since([h["id"], *ended], h.get("updated_at") or h.get("created_at")),
                          cmd=f"rl task create --kind hypothesis --targets {h['id']} --priority 1 --reason .. ; "
                              "rl task release T-x", extra={"rev": gone} if gone else {})
+
+    def repository_due(self) -> bool:
+        """The coordinator still makes the project's GitHub repository once the user has approved the tree (rl compute
+        repo, design 2026-12-01, 18.17): compute.repository is github-private and no compute.repository event says
+        that it was made or tried, whatever came of it."""
+        from .project import compute_repository
+        return compute_repository(self.config) == "github-private" \
+            and not self.tx.all("Event", type="compute.repository")
 
     def candidates(self, hypotheses: list[dict]) -> None:
         """A tree is recorded, no hypothesis task is open (one that ended, accepted or cancelled, is history) and no

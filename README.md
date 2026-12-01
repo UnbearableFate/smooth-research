@@ -197,7 +197,7 @@ Modules of `src/smooth_research/`:
 | `refs.py` | Locators in notes and messages, checked when written and expanded when read |
 | `documents.py` | Sealed, content-addressed documents |
 | `runs.py` | Runs, attempts, observations, `rl run ended`, results and usage |
-| `compute.py` | `rl compute`: resources, staging steps, `rl compute sync` |
+| `compute.py` | `rl compute`: resources, staging steps, `rl compute sync`, `rl compute repo` (the project's private GitHub repository) |
 | `usage_view.py` | Compute usage per task against its envelope |
 | `verify.py` | Check lines under a conclusion, computed when read |
 | `literature.py` | Papers: identifiers, metadata, full-text access, claim checks |

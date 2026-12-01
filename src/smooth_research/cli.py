@@ -559,6 +559,8 @@ def cmd_compute(args):
         return compute.steps(store, resource, args.commit, args.attempt)
     if args.action == "sync":
         return compute.sync(store, args.resource)
+    if args.action == "repo":
+        return compute.repo(store)
     return compute.show(store, args.commit)
 
 
@@ -978,8 +980,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", choices=["claude", "codex"], help="older hook manifests pass it; it changes nothing")
     sp = add("usage", cmd_usage, "Claude Code's status line command (keeps the usage windows read when a session opens)")
     sp.add_argument("action", nargs="?", choices=["statusline"])
-    sp = add("compute", cmd_compute, "compute resources: show, steps (how to stage, run and fetch), sync")
-    sp.add_argument("action", nargs="?", choices=["show", "steps", "sync"], default="show")
+    sp = add("compute", cmd_compute, "compute resources: show, steps (how to stage, run and fetch), sync, repo "
+                                     "(the project's private GitHub repository)")
+    sp.add_argument("action", nargs="?", choices=["show", "steps", "sync", "repo"], default="show")
     sp.add_argument("resource", nargs="?")
     sp.add_argument("--commit")
     sp.add_argument("--attempt")
