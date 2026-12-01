@@ -975,7 +975,7 @@ class Rules:
                 if t["state"] == "cancelled":
                     if role == "researcher" and who not in (t.get("holder"), session_name("researcher", t["id"])):
                         continue  # it was taken from that one before: told then
-                    rest = f"; go on with {now_on['id']}" if moved_on else "; end your turn"
+                    rest = f"; go on with {now_on['id']}" if moved_on else "; you may end your turn"
                     self.add(type="task-cancelled", to=who, subject=t["id"], ask=f"stop working on {t['id']}: it was "
                              f"cancelled{rest}", cmd=f"rl show {t['id']}", since=self.since([t["id"]]),
                              frm="cli", note=t.get("cancel_reason"))
@@ -983,7 +983,7 @@ class Rules:
                         h.get("holder") == who for h in t.get("holders") or []) and not (
                         role == "scientist" and t["kind"] in ("execute", "prep")):
                     self.add(type="task-taken", to=who, subject=t["id"], ask=f"stop working on {t['id']}: "
-                             f"{t['holder']} holds it now; end your turn", cmd=f"rl show {t['id']}",
+                             f"{t['holder']} holds it now; you may end your turn", cmd=f"rl show {t['id']}",
                              since=self.since([t["id"]]), frm=t["holder"], extra={"rev": t["revision"]})
 
 

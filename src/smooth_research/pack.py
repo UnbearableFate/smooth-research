@@ -66,7 +66,8 @@ def _doc_text(store: Store, tx: Tx, ref: str | None, limit_chars: int = 4000) ->
 
 def _inbox(tx: Tx, store: Store, who: str) -> list[str]:
     items = inbox.for_recipient(tx, store.project.config, who)
-    return inbox.render(items, who).splitlines()[1:] or ["nothing waits on you: end your turn"]
+    return inbox.render(items, who).splitlines()[1:] or ["nothing waits on you: you may end your turn (work handed to you is announced to you, and rl inbox lists it any "
+                                                  "time), or go on with independent work"]
 
 
 def _source_label(test: dict) -> str:
@@ -185,8 +186,8 @@ def _task_card(store: Store, tx: Tx, t: dict) -> list[str]:
     waiting = waits_on(tx, t["id"])
     if waiting:
         lines.append(f"waits on {', '.join(waiting)} (not accepted yet): " + (
-            "do what does not need it, then end your turn; when it is accepted you are told: merge the mainline "
-            "into the branch then" if t.get("worktree") else "its branch is made from the mainline when it is "
+            "do what does not need it (you may end your turn: when it is accepted you are told, and rl inbox lists it), "
+            "then merge the mainline into the branch" if t.get("worktree") else "its branch is made from the mainline when it is "
             "accepted, and its holder is told"))
     lines += [f"flag: {flagline(f)}" for f in open_flags(tx, store.project, t)]  # the ones still standing (5.3)
     return lines
@@ -231,7 +232,7 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
     if t["kind"] == "tree":  # older records: the tree builder drafts the tree now (7.2, design 2026-11-29)
         return [("Tree task card (an older task)", _task_card(store, tx, t) + [
                     "Tree tasks are no longer worked on: the coordinator cancels this one and opens the tree "
-                    "builder (rl tree open). Deliver what you have, or end your turn."], False),
+                    "builder (rl tree open). Deliver what you have; otherwise you may end your turn."], False),
                 ("Current tree", tree_lines(tx) or ["(no hypotheses yet)"], True), fetch]
     if t["kind"] == "phase":
         ph = next((tx.require(e["id"]) for e in tx.out(t["id"], "targets") if e["label"] == "Phase"), None)

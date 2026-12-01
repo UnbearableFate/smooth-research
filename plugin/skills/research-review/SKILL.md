@@ -19,7 +19,7 @@ of `models.reviewer`), opened by the request. The CLI is the one described in th
   `{{rl}} review request D-y --recheck-of RV-x`). The same command moves a review its reviewer has not answered yet
   to your newer commit or draft; that is not another review.
 
-Then go on with other work or end your turn: the answer comes back to you as an item.
+Then you may go on with other work, or you may end your turn: the answer comes back to you as an item.
 
 ## Rules of a round
 

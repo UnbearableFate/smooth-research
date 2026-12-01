@@ -87,7 +87,7 @@ def notice_line(item: inbox.Item) -> str:
     return f"{NOTICE} {item.type} {item.subject}: {item.ask}{note}"
 
 
-def notice_text(items: list[inbox.Item], tail: str = " — handle these, then end your turn.") -> str:
+def notice_text(items: list[inbox.Item], tail: str = " — handle these; you may end your turn when nothing waits on you.") -> str:
     text = " | ".join(notice_line(i) for i in items[:SHOWN])
     more = f" (+{len(items) - SHOWN} more: rl inbox)" if len(items) > SHOWN else ""
     return text + more + tail

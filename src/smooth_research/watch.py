@@ -286,8 +286,8 @@ def _deliver(store: Store, s: dict, pane: str, name: str, new: list[inbox.Item],
             return f"{name}: told " + ", ".join(i.key() for i in new)
         return f"{name}: {why}" if sessions.delivered(why) else f"{name}: not told ({why})"
     if late:
-        text = sessions.notice_text(late, " — waiting a while: handle them, or say in rl inbox why not, then end "
-                                          "your turn.")
+        text = sessions.notice_text(late, " — waiting a while: handle them, or say in rl inbox why not; you may "
+                                          "end your turn when nothing waits on you.")
         why = sessions.type_items(store, s, pane, late, text, tell=False)
         if why is None:
             stamp = now_utc()

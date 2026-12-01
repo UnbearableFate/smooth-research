@@ -30,8 +30,8 @@ opens its session. A notice is only a pointer; the facts are in the records, so 
 
 `SMOOTH_RESEARCH_SESSION` names you (for example `scientist-H1`). Run `{{rl}} pack` first and work from what
 it prints: your role card, your task or round, what waits on you, the material. Do not reread this skill; the
-pack replaces it, also after your conversation is compressed. When nothing waits on you, end your turn: the
-command that hands you work tells you.
+pack replaces it, also after your conversation is compressed. When nothing waits on you, you may end your turn:
+work handed to you is announced to you, and `{{rl}} inbox` lists it any time; or go on with independent work.
 
 ## Starting a project (the user, in a terminal)
 

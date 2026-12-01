@@ -64,8 +64,9 @@ def session_start(host: str, raw: str) -> dict:
         trouble = _note_host_session(project, name, event)
         return _out("SessionStart", f"Smooth Research project at {project.root} (CLI: {rl}). You are the session "
                                     f"{name}. Run `{rl} pack` first and work from what it prints; `{rl} inbox` lists "
-                                    "what waits on you. When nothing waits on you, end your turn: the command that "
-                                    "hands you work tells you." + _which_rl(project) + trouble)
+                                    "what waits on you. When nothing waits on you, you may end your turn (work "
+                                    "handed to you is announced to you, and `rl inbox` lists it any time) or go on with "
+                                    "independent work." + _which_rl(project) + trouble)
     return _out("SessionStart", f"Smooth Research project at {project.root} (CLI: {rl}). Use the smooth-research "
                                 f"skill: `{rl} status` shows the project; `{rl} resume` runs it (the coordinator's "
                                 "pane, the sessions with work, the observer)." + _link_hint(rl) + _which_rl(project)
@@ -181,7 +182,7 @@ def stop(host: str, raw: str) -> dict:
             return {}  # not noted as handed over: blocking would hand the same over again at every stop
         return {"decision": "block",
                 "reason": f"{NOTICE} New since you last looked (rl inbox lists all):\n{_lines(items)}\n"
-                          "Handle these, then end your turn."}
+                          "Handle these (rl inbox --item N shows each); you may end your turn when nothing waits on you."}
     except RLError as exc:  # a refusal rl explains elsewhere (a busy store, no project): the turn ends as it would
         return _refused(exc)
     except Exception:  # a hook lets the turn end as it would, saying where a plugin problem is recorded

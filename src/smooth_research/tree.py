@@ -714,7 +714,7 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         else:
             what = ("no hypothesis is active: the coordinator chooses which candidate to test (it has an item for each) "
                     "and makes its task")
-        nxt = [f"tell the user the tree is recorded and {what}; your work is done: end your turn (the coordinator "
+        nxt = [f"tell the user the tree is recorded and {what}; your work is done, so you may end your turn (the coordinator "
                "closes this session once the user is done with it)"]
         if not words:
             nxt.insert(0, "the user has not approved it (flagged unapproved): show them the tree (rl view)")
@@ -922,7 +922,7 @@ in full on docs/research.html) and tell the user there, briefly and in plain wor
 - the questions only they can settle.
 Change the drafts as they say, as often as they like, and check again after each change. When they approve (one
 approval covers the tree and the constraints): `rl tree record --approval "<their words>"`. It records the tree and
-the constraints and tells the coordinator, who schedules the hypotheses; tell the user so and end your turn.
+the constraints and tells the coordinator, who schedules the hypotheses; tell the user so: your work is then done and you may end your turn.
 Questions about what comes after the tree (scheduling, tasks, budgets in use) are the coordinator's: say so.
 """
 
