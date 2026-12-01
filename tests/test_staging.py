@@ -408,32 +408,54 @@ def test_the_cached_clone_fetches_from_the_repository_each_attempt_names():
     assert "remote set-url origin https://example.invalid/b.git" in text
 
 
-def _interrupted_removal(project, rl) -> tuple[str, Path, str]:
-    """A stage whose removal stopped after marking it in transition and deleting part of it."""
+STOPS = {  # where a printed cleanup can be interrupted: the statement it stops after
+    "marked": ('mv "$ready" "$mark"  #', 'mv "$ready" "$mark"; exit 7  #'),
+    "moved": ('mv "$src" "$gone"; fi', 'mv "$src" "$gone"; exit 7; fi'),
+    "emptied": ("-exec rm -rf {} +; fi", "-exec rm -rf {} +; exit 7; fi"),
+    "forgotten": ('forget; rm -f "$id"', 'forget; exit 7; rm -f "$id"'),
+}
+
+
+def _interrupted_removal(project, rl, stop: str) -> tuple[str, Path, str]:
+    """A stage whose printed cleanup stopped at one of STOPS; the cleanup itself, to run again."""
     a = register(rl, "a")
     assert stage(rl, a).returncode == 0
     ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
     [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
     src = Path(placed(project, a)["source"])
     os.remove(f"{src}.users/{a}")
-    os.rename(f"{src}.ready", f"{src}.staging")
-    os.chmod(src, 0o755)
-    os.chmod(src / "plan.md", 0o644)
-    os.remove(src / "plan.md")
+    old, new = STOPS[stop]
+    assert old in cleanup
+    assert sh(cleanup.replace(old, new)).returncode == 7
     return a, src, cleanup
 
 
-def test_an_interrupted_removal_is_finished_by_the_next_one(project, rl, shared):
+def _no_trace(store, src: Path) -> None:
+    assert not src.exists() and not Path(f"{src}.id").exists() and not Path(f"{src}.staging").exists()
+    assert not list(src.parent.glob(f"{src.name}.gone.*"))
+    assert str(src) not in git(store.project.root, "worktree", "list")
+
+
+@pytest.mark.parametrize("stop", list(STOPS))
+def test_an_interrupted_removal_is_finished_by_the_next_one(project, rl, shared, stop):
     store, _ = shared
-    _, src, cleanup = _interrupted_removal(project, rl)
+    _, src, cleanup = _interrupted_removal(project, rl, stop)
     done = sh(cleanup)
     assert done.returncode == 0, done.stderr
-    assert not src.exists() and not Path(f"{src}.id").exists() and str(src) not in git(store.project.root,
-                                                                                         "worktree", "list")
+    _no_trace(store, src)
 
 
-def test_a_directory_that_replaced_an_interrupted_removal_is_kept(project, rl, shared, tmp_path):
-    _, src, cleanup = _interrupted_removal(project, rl)
+@pytest.mark.parametrize("stop", list(STOPS))
+def test_staging_right_after_an_interrupted_removal_stages_again(project, rl, shared, stop):
+    _, src, _ = _interrupted_removal(project, rl, stop)
+    again = stage(rl, register(rl, "b"))
+    assert again.returncode == 0, again.stderr
+    assert (src / "plan.md").exists() and Path(f"{src}.ready").exists() and not Path(f"{src}.staging").exists()
+
+
+def test_a_directory_that_replaced_the_stage_before_its_removal_moved_it_is_kept(project, rl, shared, tmp_path):
+    _, src, cleanup = _interrupted_removal(project, rl, "marked")
+    os.chmod(src, 0o755)
     os.rename(src, tmp_path / "aside")
     src.mkdir()
     (src / "recovery-note.txt").write_text("keep me")
@@ -443,12 +465,28 @@ def test_a_directory_that_replaced_an_interrupted_removal_is_kept(project, rl, s
         assert (src / "recovery-note.txt").exists()
 
 
-def test_staging_right_after_an_interrupted_removal_stages_again(project, rl, shared):
-    _, src, _ = _interrupted_removal(project, rl)
-    b = register(rl, "b")
-    again = stage(rl, b)
-    assert again.returncode == 0, again.stderr
-    assert (src / "plan.md").exists() and Path(f"{src}.ready").exists() and not Path(f"{src}.staging").exists()
+@pytest.mark.parametrize("stop", ["moved", "emptied", "forgotten"])
+def test_a_directory_made_at_the_path_after_the_stage_was_moved_aside_is_kept(project, rl, shared, stop):
+    store, _ = shared
+    _, src, cleanup = _interrupted_removal(project, rl, stop)
+    src.mkdir()  # its inode is not the stage's: that one is held by the moved-aside directory until the end
+    (src / "recovery-note.txt").write_text("keep me")
+    assert sh(cleanup).returncode == 0
+    assert (src / "recovery-note.txt").read_text() == "keep me"
+    assert not list(src.parent.glob(f"{src.name}.gone.*")) and not Path(f"{src}.id").exists()
+    kept = stage(rl, register(rl, "b"))
+    assert kept.returncode != 0 and (src / "recovery-note.txt").exists()
+
+
+def test_an_interrupted_removal_through_a_linked_workspace_forgets_the_worktree(project, rl, tmp_path):
+    flow.dispatched(project, rl)
+    (tmp_path / "real-ws").mkdir()
+    os.symlink(tmp_path / "real-ws", tmp_path / "ws")
+    store = configure(project, tmp_path / "ws")
+    _, src, cleanup = _interrupted_removal(project, rl, "emptied")
+    assert sh(cleanup).returncode == 0
+    assert "real-ws" not in git(store.project.root, "worktree", "list")
+    assert stage(rl, register(rl, "b")).returncode == 0
 
 
 def test_a_stray_removing_directory_is_not_touched(project, rl, shared):

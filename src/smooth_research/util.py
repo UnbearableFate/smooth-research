@@ -171,8 +171,11 @@ def repository_identity(url: str) -> str:
     clone needs it. A URL that does not parse gives "" (unknown), never an error."""
     from urllib.parse import urlsplit, urlunsplit
     url = (url or "").strip()
-    if "://" not in url:  # a path or git@host:path: no user secret, but a query may still carry one
-        return re.split(r"[?#]", url, maxsplit=1)[0]
+    if "://" not in url:
+        colon, slash = url.find(":"), url.find("/")
+        if colon < 0 or 0 <= slash < colon:  # a local path: every character is the file's name (runs#v2)
+            return url
+        return re.split(r"[?#]", url, maxsplit=1)[0]  # git@host:path: no user secret, but a query may carry one
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""

@@ -9,7 +9,7 @@ import flow
 import yaml
 from flow import ok
 
-from smooth_research import hooks, observe, sessions, usage
+from smooth_research import compute, hooks, observe, sessions, usage
 from smooth_research.tasks import source_check
 from test_attempt_clock import R, register
 
@@ -588,3 +588,113 @@ def test_sync_says_where_its_push_went(project, rl, tmp_path):
     _box(project, connect="ssh", code="git", git_remote="jobsrepo")
     out = json.loads(ok(rl("--json", "compute", "sync", who="coordinator")))
     assert [p["url"] for p in out["pushed"]] == [str(tmp_path / "B.git")]
+
+
+# -- series 3 round 1 (b349e86) ------------------------------------------------------------------------------------
+
+def _partial(manifest: Path) -> str:
+    data = json.loads(manifest.read_text())
+    data["status"] = "partial"
+    return json.dumps(data)
+
+
+def test_one_execution_has_one_source_assessment_for_all_its_results(project, rl):
+    flow.dispatched(project, rl)
+    a, manifest = _evidence_attempt(project, rl, "r1")
+    ok(rl("run", "import-result", "--attempt", a, "--request-id", "p", "--manifest", _partial(manifest), who=R))
+    run_dir = project.project.root / "research" / "artifacts" / a
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "source_check.end").write_text("mismatch: uncommitted changes\n")
+    ok(rl("run", "import-result", "--attempt", a, "--request-id", "c", "--manifest", manifest.read_text(), who=R))
+    with project.read() as tx:
+        assert [r["usable"] for r in tx.all("Result", attempt_id=a)] == [False, False]
+    b, manifest_b = _evidence_attempt(project, rl, "r2")
+    run_dir = project.project.root / "research" / "artifacts" / b
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "source_check.end").write_text("mismatch: uncommitted changes\n")
+    ok(rl("run", "import-result", "--attempt", b, "--request-id", "p2", "--manifest", _partial(manifest_b), who=R))
+    (run_dir / "source_check.end").unlink()  # the check file is gone: the recorded refutation still holds
+    ok(rl("run", "import-result", "--attempt", b, "--request-id", "c2", "--manifest", manifest_b.read_text(), who=R))
+    with project.read() as tx:
+        assert [r["usable"] for r in tx.all("Result", attempt_id=b)] == [False, False]
+    out = ok(rl("evidence", "add", "--task", "T-0002", "--summary", "s", "--level", "diagnostic", "--attempts", b,
+                who=R))
+    assert "whose source check says mismatch" in out
+
+
+def test_a_late_refutation_marks_what_rests_on_the_result_for_rechecking(project, rl):
+    flow.delivered(project, rl)
+    s = "scientist-H1"
+    ok(rl("task", "accept", "T-0002", who=s))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "simulated both arms", "--means", "averaging helps here", who=s))
+    with project.read() as tx:
+        res = next(r for r in tx.all("Result") if r["manifest"].get("arm") == "mean3")
+        dec = next(d for d in tx.all("Decision") if d.get("kind") == "verdict")
+    a = res["attempt_id"]
+    run_dir = project.project.root / "research" / "artifacts" / a
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "source_check.end").write_text("mismatch: uncommitted changes\n")
+    out = ok(rl("run", "import-result", "--attempt", a, "--request-id", "i-mean3-0", "--manifest",
+                json.dumps(res["manifest"]), who=R))
+    assert "re-check" in out
+    with project.read() as tx:
+        assert tx.require(dec["id"]).get("needs_recheck") is True
+
+
+def test_a_candidate_goes_through_sync_only_when_sync_pushes_where_the_attempt_does(project, rl, tmp_path):
+    from conftest import git
+    flow.dispatched(project, rl)
+    root = project.project.root
+    git(root, "remote", "add", "one", str(tmp_path / "A.git"))
+    git(root, "remote", "add", "two", str(tmp_path / "B.git"))
+    _box(project, connect="ssh", code="git", git_remote="one")
+    a = _attempt(rl, "a")
+    with project.read() as tx:
+        rec = tx.require(a, "Attempt")["resource"]
+    from smooth_research.project import find_project
+    res = compute.resource(find_project(), "box")
+    assert compute._sync_reaches(find_project(), res, rec)
+    _box(project, connect="ssh", code="git", git_remote="two")  # the resource's remote is another one now
+    assert not compute._sync_reaches(find_project(), res, rec)
+    facts = {"branch": "sr-accept/T-0002", "commit": "c" * 40, "checkout": "/p", "sync_reaches": False}
+    step = compute._push_step(facts, res)
+    assert "rl compute sync" not in step and "--force-with-lease=refs/heads/sr-accept/T-0002:$old one" in step
+
+
+def test_tracking_refs_of_another_repository_than_the_host_clones_do_not_skip_the_push():
+    res = compute.Resource(name="box", kind="remote", host="h", jobs="shell", workspace="/ws", connect="ssh",
+                           code="git", git_remote="jobsrepo")
+    facts = {"branch": "main", "pushed": ["jobsrepo/main"], "checkout": "/p"}
+    assert "Already on" in compute._push_step({**facts, "fetch_url": "/A.git", "url": "/A.git"}, res)
+    assert "git push jobsrepo main" in compute._push_step({**facts, "fetch_url": "/A.git", "url": "/B.git"}, res)
+
+
+def test_git_s_own_spelling_of_a_file_url_loses_its_query():
+    url = "file:///srv/r.git?token=SECRET"
+    assert "SECRET" not in compute._said("fatal: '/srv/r.git?token=SECRET' does not appear to be a git repository",
+                                         (url,))
+
+
+def test_a_push_to_two_places_that_reaches_one_is_recorded(project, rl, tmp_path):
+    from conftest import git
+    flow.dispatched(project, rl)
+    root = project.project.root
+    for name in ("A.git", "B.git"):
+        git(tmp_path, "init", "-q", "--bare", str(tmp_path / name))
+    git(root, "remote", "add", "jobsrepo", str(tmp_path / "A.git"))
+    git(root, "remote", "set-url", "--add", "--push", "jobsrepo", str(tmp_path / "A.git"))
+    branch = git(root, "symbolic-ref", "--short", "HEAD").strip()
+    git(root, "push", "-q", str(tmp_path / "A.git"), branch)
+    git(root, "remote", "set-url", "--add", "--push", "jobsrepo", str(tmp_path / "B.git"))
+    _box(project, connect="ssh", code="git", git_remote="jobsrepo")
+    out = ok(rl("compute", "sync", who="coordinator"))
+    assert f"to jobsrepo ({tmp_path / 'B.git'})" in out
+    with project.read() as tx:
+        assert any(str(tmp_path / "B.git") in e["summary"] for e in tx.all("Event") if e["type"] == "compute.push")
+
+
+def test_a_local_path_keeps_every_character_of_its_name():
+    from smooth_research.util import repository_identity
+    assert repository_identity("/srv/runs#v2") == "/srv/runs#v2"
+    assert repository_identity("git@host:r.git?token=x") == "git@host:r.git"

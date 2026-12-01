@@ -382,7 +382,12 @@ def add_evidence(store: Store, actor: Actor, task_id: str, summary: str, level: 
                        f"cannot be checked against its run ({res.get('verification_scope')})")
                 fl.add("not-evidence", f"cites {res_id}, which {why}")
             runs.append(tx.require(tx.require(res["attempt_id"])["run_id"]))
-        runs += [tx.require(tx.require(a, "Attempt")["run_id"]) for a in attempts]
+        for att_id in attempts:  # an attempt is one execution: what is known of the code it ran is its own
+            ran = recorded_source(tx, att_id)
+            if ran:
+                fl.add("not-evidence", f"cites {att_id}, whose source check says {ran}: the code it ran was not "
+                                       "its commit")
+            runs.append(tx.require(tx.require(att_id, "Attempt")["run_id"]))
         for run in {r["id"]: r for r in runs}.values():
             if run["category"] != "evidence":
                 fl.add("not-evidence", f"cites {run['id']}, a {run['category']} run (only evidence runs count)")
@@ -416,6 +421,12 @@ def set_evidence(store: Store, actor: Actor, evid: str, validity: str, reason: s
         fl.write(tx, evid)
         tx.event("evidence.validity", evid, f"{validity}: {reason}")
     return _result(evid, f"{evid} -> {validity}" + (f"; re-check {', '.join(flagged)}" if flagged else ""), fl)
+
+
+def recorded_source(tx: Tx, attempt: str) -> str | None:
+    """A refutation of the code an attempt ran, as recorded on one of its results (a `source` mismatch)."""
+    return next((m.get("actual") for r in tx.all("Result", attempt_id=attempt)
+                 for m in r.get("mismatches") or [] if m.get("field") == "source"), None)
 
 
 def recheck_dependents(tx: Tx, source: str, reason: str) -> list[str]:

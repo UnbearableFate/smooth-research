@@ -22,7 +22,7 @@ from pathlib import Path
 from . import compute, gitops, manifest
 from .flags import Flags
 from .project import Project, coordinator_is_login
-from .research import brief, recheck_dependents, task_design, task_experiment
+from .research import brief, recheck_dependents, recorded_source, task_design, task_experiment
 from .reviews import review_flags
 from .roles import Actor, need
 from .schema import ENUMS
@@ -665,24 +665,40 @@ def _best(results: list[dict]) -> str:
         "rejected" if results else "absent")
 
 
-def _late_source(tx, attempt: str, checked: str | None) -> str:
-    """A source check that says, after the attempt's results were imported, that it ran other code than its
-    commit: each of its results that did not know it gets the difference (the report itself stays as it was; an
-    event says when it was learnt). The text for the caller, empty when nothing changed."""
+def _attempt_source(tx, attempt: str, checked: str | None) -> str | None:
+    """What is known about the code one attempt ran: the wrapper's check when it refutes the commit, else a
+    refutation already recorded on one of its results (the check file may be gone since); None when nothing
+    says it ran other code. One execution, so one assessment for every result it reported."""
     from .tasks import refuted
-    if not refuted(checked):
+    if refuted(checked):
+        return checked
+    return recorded_source(tx, attempt)
+
+
+def _late_source(tx, attempt: str, refuting: str | None) -> str:
+    """The attempt's source assessment (_attempt_source) applied to each of its results that does not carry it
+    yet: the difference is added, the result is not usable, an event says when it was learnt, and what rests on a
+    result that was usable is marked for re-checking (the report itself stays as it was). The text for the
+    caller, empty when nothing changed."""
+    if not refuting:
         return ""
     run = tx.require(tx.require(attempt, "Attempt")["run_id"], "Run")
-    changed = []
+    changed, flagged = [], []
     for r in tx.all("Result", attempt_id=attempt):
         if any(m.get("field") == "source" for m in r.get("mismatches") or []):
             continue
-        diff = {"field": "source", "expected": run.get("code_commit"), "actual": checked}
+        diff = {"field": "source", "expected": run.get("code_commit"), "actual": refuting}
         tx.update(r["id"], {"mismatches": [*(r.get("mismatches") or []), diff], "spec_match": False, "usable": False})
-        tx.event("run.result-source", r["id"], f"{attempt}: {checked}")
+        tx.event("run.result-source", r["id"], f"{attempt}: {refuting}")
         changed.append(r["id"])
-    return (f"\nits run's source check now says {checked}: {', '.join(changed)} kept, not usable as evidence"
-            if changed else "")
+        if r.get("usable"):
+            flagged += recheck_dependents(tx, r["id"], f"{r['id']}: its run's source check says {refuting}")
+    if changed:  # evidence citing the attempt itself rests on the same execution
+        for e in tx.inc(attempt, "from_attempt"):
+            flagged += [f for f in recheck_dependents(tx, e["id"], f"{attempt}: its run's source check says "
+                                                      f"{refuting}") if f not in flagged]
+    return ((f"\nits run's source check says {refuting}: {', '.join(changed)} kept, not usable as evidence"
+             + (f"; re-check {', '.join(flagged)}" if flagged else "")) if changed else "")
 
 
 def import_result(store: Store, actor: Actor, attempt: str, reported: dict, request_id: str) -> dict:
@@ -698,7 +714,7 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
     artifacts = reported.get("artifacts") or []
     if not isinstance(artifacts, list):
         raise RLError("INVALID", "manifest.artifacts is a list")
-    from .tasks import refuted, source_check
+    from .tasks import source_check
     with store.read() as tx:
         att_rec = tx.require(attempt, "Attempt")
         run_task = tx.require(att_rec["run_id"], "Run")["task_id"]
@@ -709,7 +725,7 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
     with store.write() as tx:
         previous = tx.request("run.import-result", request_id, payload)
         if previous:
-            late = _late_source(tx, attempt, checked)
+            late = _late_source(tx, attempt, _attempt_source(tx, attempt, checked))
             return {**previous, "duplicate": True, "summary": f"duplicate request {request_id}: {previous['result']}"
                     + late}
         att = tx.require(attempt, "Attempt")
@@ -721,10 +737,12 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
             result = {"result": same[0]["id"], "attempt": attempt}
             tx.remember("run.import-result", request_id, payload, result)
             return {**result, "duplicate": True, "summary": f"same manifest already imported as {same[0]['id']}"
-                    + _late_source(tx, attempt, checked)}
+                    + _late_source(tx, attempt, _attempt_source(tx, attempt, checked))}
+        refuting = _attempt_source(tx, attempt, checked)
+        late = _late_source(tx, attempt, refuting)  # earlier reports of the same execution, when learnt now
         mismatches, unreported = _mismatches(tx, run, reported)
-        if refuted(checked):  # the code that ran was not the registered commit: a difference from the registration
-            mismatches = [*mismatches, {"field": "source", "expected": run.get("code_commit"), "actual": checked}]
+        if refuting:  # the code that ran was not the registered commit: a difference from the registration
+            mismatches = [*mismatches, {"field": "source", "expected": run.get("code_commit"), "actual": refuting}]
         bad = [v["path"] for v in verification if v["check"] in ("digest_mismatch", "ambiguous_locally")]
         rid = tx.next_id("Result")
         scope_text = scope + (f"; fields not reported: {', '.join(unreported)}" if unreported else "")
@@ -744,8 +762,8 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
         tx.event("run.import_result", attempt, f"{rid} {reported['status']} ({scope_text})")
         tidy = compute.cleanup_hint(tx, store.project, [attempt])
     notes = []
-    if refuted(checked):
-        notes.append(f"its run's source check says {checked}: the code it ran was not its commit, so it is kept and "
+    if refuting:
+        notes.append(f"its run's source check says {refuting}: the code it ran was not its commit, so it is kept and "
                      "is not usable as evidence")
     if mismatches:
         notes.append("differs from the registration or the sealed manifest in " + ", ".join(
@@ -764,7 +782,7 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
         notes.append(f"attempt is still {att['execution_state']}: a result file is not an execution end record")
     return {**result, "mismatches": mismatches, "verification_scope": scope_text,
             "summary": f"{rid} {reported['status']} for {attempt} (checked: {scope_text})"
-                       + ("; " + "; ".join(notes) if notes else "") + "".join(f"\n{t}" for t in tidy)}
+                       + ("; " + "; ".join(notes) if notes else "") + late + "".join(f"\n{t}" for t in tidy)}
 
 
 def reject_result(store: Store, actor: Actor, result_id: str, reason: str) -> dict:

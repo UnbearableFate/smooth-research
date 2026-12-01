@@ -535,6 +535,24 @@ echo "staged: $src"
 
 每条都有回归测试（`tests/test_staging.py`、`tests/test_impl_review_fixes.py` 的 series 3 部分），全套 467 个测试通过。
 
+### 10.11 第三组代码评审第 1 轮（`gpt-6.2-astra_b349e86_recheck_261201-0233.md`）
+
+#4、#8、#9 关闭。新报告 4 条 High、5 条 Medium、2 条 Low。处理如下：
+
+| # | 级别 | 处理 |
+|---|---|---|
+| 1 | High | 删除不再原地删 `$src`：先在过渡标记里写下一个新名字 `$src.gone.<pid>.<时间>`，把目录挪过去，清空，忘掉 git 的那一条记录，删 `.id`、`.ready` 和标记，最后才删那个空目录。被挪走的目录一直占着原 inode，所以中断后 `$src` 处的 inode 一致就一定是原目录；标记里的名字已存在说明已经挪走，`$src` 处的任何东西都是后来者，保留。两个脚本都走同一个 `recover` |
+| 2 | High | 一次执行一个评估：`_attempt_source` 取校验文件的否定结论，没有就取该 attempt 任何结果上已记的 `source` 不符；每次导入（新的和两条重复路径）都先把它补到该 attempt 所有还没有的结果上，再评估新结果 |
+| 3 | High | `evidence add --attempts` 查被引 attempt 的结果上是否记有源码不符，有就标 `not-evidence` |
+| 4 | High | 候选分支只在 `rl compute sync` 会推到这次 attempt 记下的 push 地址时（当前资源的远端 push 地址等于记下的）才交给 sync；否则直接打印带租约的发布命令：`old=$(git ls-remote <目标> <ref> \| cut -f1); git push --force-with-lease=<ref>:$old <目标> <commit>:<ref>`（已在真 git 上验证新建与替换分叉的旧候选） |
+| 5 | Medium | 输出里 URL 的 query 和 fragment 也按字面去掉（git 把 file URL 打成路径时仍带 query）；`sync` 的推送失败把远端的 push 地址一并交给脱敏 |
+| 6 | Medium | “Already on” 只在远端的 fetch 地址就是主机 clone 的地址时才跳过推送；两种布局共用一个 `_push_step` |
+| 7 | Medium | 晚到的否定结论把原来可用的结果改为不可用时，调用现有的 `recheck_dependents`；直接引用该 attempt 的证据也一并标记 |
+| 8 | Medium | 走别名路径的工作区：`forget` 另按父目录的真实路径匹配 git 记下的 gitdir。旧标记状态（上一个开发提交留下的 `.removing`）不做迁移：那个提交未发布 |
+| 9 | Medium | `sync` 用 `git push --porcelain`，按 “To” 块看哪个目的地真的更新了，事件和输出只记这些 |
+| Low | Low | 本地路径的仓库标识保留全部字符（`runs#v2`）；只有带 scheme 或 `host:path` 的地址才去 query |
+| Low | Low | 不改：上一个开发提交的导入器在 Run 上留下的 “differs: source” 偏离。那个提交未发布，不会有项目带着它 |
+
 ## 11. 实现中的调整
 
 实现按第 2–6 节完成（提交 3e1a43a 至本节所在的提交，插件版本 0.7.0，记录格式 8，`tests/fixtures/projects/schema-8` 已冻结）。与上文不同或上文没说的地方：
