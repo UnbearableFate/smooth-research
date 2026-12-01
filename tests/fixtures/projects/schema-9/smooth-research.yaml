@@ -1,3 +1,16 @@
+# Smooth Research configuration. Resource limits and scope live in docs/constraints.md; the
+# layout is fixed: experiment code in src/, documents for people in docs/, records in research/.
+# models: <entry>:<model>[@effort] per role (coordinator, scientist, researcher, reviewer,
+# advisor); entry is claude, codex, pi or manual; the first available one is used when a
+# session opens. models.tree: the tree builder (tree-builder), which drafts the tree with you.
+# agents: launch arguments per host, and the times of the optional observer (rl watch)
+# (docs/configuration.md). limits: envelope_lines (shares of an envelope that are flagged),
+# reviews_per_round (how many reviews a review round holds; its last one ends it).
+# compute: where experiments run; rl connects to none of them (rl compute steps prints how to
+# stage a commit there). compute.tests: local, or job when even tests must run as jobs.
+# A new project's remote resources fetch code by git (code: git, the default for ssh and
+# pi-env-mcp): rl compute sync pushes, creating a private GitHub repository when there is no
+# remote (compute.repository: github-private); a host stages each commit as a worktree.
 version: 1
 models:
   coordinator:
@@ -43,11 +56,10 @@ limits:
 usage:
   switch_left_percent: 10
 compute:
-  default: shared
-  tests: job
+  coordinator: local
+  default: local
+  repository: github-private
+  tests: local
   resources:
-    shared:
-      kind: remote
-      connect: local
-      jobs: mcp:pbs
-      workspace: /shared/ws
+    local:
+      kind: local

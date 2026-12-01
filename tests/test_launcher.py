@@ -616,3 +616,20 @@ def test_a_project_without_an_environment_of_its_own_gets_its_first_hook_on_the_
     assert where(lines) == "plugin"
     time.sleep(0.5)
     assert len(lab.uv_calls()) == calls and not (lab.home / "env-ffff-claude").exists()  # --read-only: nothing is built
+
+
+def test_a_stop_hook_where_there_is_no_project_answers_at_once_without_python_or_uv(lab, tmp_path):
+    this = lab.plugin("this", "aaaa-1")
+    lab.fake_uv()
+    nowhere = tmp_path / "nowhere"  # no smooth-research.yaml here or above (tmp_path holds only the lab's own project)
+    nowhere.mkdir()
+    for event in ("stop", "user-prompt"):
+        done, lines = lab.run(this, "hook", event, "--host", "claude", stdin="{}", cwd=nowhere)
+        assert done.returncode == 0 and done.stdout.strip() == "{}" and lines == [], event
+    assert lab.uv_calls() == []  # nothing was built either
+    done, lines = lab.run(this, "hook", "stop", "--host", "claude", stdin="{}")  # in the project: it runs as before
+    assert done.returncode == 0 and len(lines) == 1
+    done, lines = lab.run(this, "hook", "session-start", "--host", "claude", stdin="{}", cwd=nowhere)
+    assert len(lines) == 1  # a session start is not cut short: it says what it has to say
+    named = lab.run(this, "--project", str(lab.project), "hook", "stop", "--host", "claude", stdin="{}", cwd=nowhere)
+    assert len(named[1]) == 1  # a project named by --project is one

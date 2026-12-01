@@ -259,6 +259,14 @@ SMOOTH_RESEARCH_ARRIVED_FROM=$arrived_from
 export SMOOTH_RESEARCH_ARRIVED_FROM
 self="$here/rl"
 cmd=$(subcommand "$@" || true)  # the command word, whatever global options come before it (rl --json init, rl --project X setup)
+# a Stop or UserPromptSubmit hook where there is no research project at all (not named by --project or
+# $SMOOTH_RESEARCH_PROJECT, no smooth-research.yaml above the working directory, none behind a linked worktree) has nothing
+# to hand over: it answers at once, without starting Python or building anything (design 12-01, H10)
+if [ "$cmd" = hook ]; then
+  case $(after_command "$@" || true) in
+    stop|user-prompt) find_project "$@" >/dev/null 2>&1 || { echo '{}'; exit 0; } ;;
+  esac
+fi
 pin=$(pinned_rl "$@" 2>/dev/null) || pin=
 pin_is_me=0
 if [ -n "$pin" ]; then
