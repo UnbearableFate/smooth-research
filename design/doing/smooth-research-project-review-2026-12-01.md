@@ -1168,3 +1168,11 @@ codex 的结论是"暂不能按第三稿整体进入实施"：第 1 批可以先
 
 没有采纳的：无。
 
+### 18.15 评审点 5 第三轮（`gpt-6.2-astra_f6197bc_p5round3_261201-1342.md`：3、4 关闭，1 部分关闭：只剩一处回归）
+
+评审点 5 到此三轮用完，审出的东西都已处理。第三轮只剩的一处（上一轮改动引入的回归）已修（本节的提交）：
+
+- **1 在没有 Git 仓库的地方读 pack：** 为写“仓库对象名”，`_output_where` 无条件要项目在仓库里的位置（`gitops.prefix`），`rl restore` 到一个不是 Git 仓库的目录后，有依赖输出的研究者的整份 pack 以 `INVALID` 拒绝。现在取不到时，该行写“delivered in <提交>: read it in the repository the project came from, where the path is relative to the project's directory”，其余的 pack 照常输出；用恢复到无 Git 目录的快照做回归（旧版代码上失败，现在通过）。
+
+评审点 5 上轮没有别的发布前必修项：新旧宿主与 pin 双向、旧二进制整轮、回退的数据边界、无 pin 项目的回退、安装版的手册路径、`--title`、断管、dist 收养都已核对。这最后一处修复没有再送审（三轮已用完）：改动只在一个文件的一个分支里，有会在旧代码上失败的回归用例。
+
