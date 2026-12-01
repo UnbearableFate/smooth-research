@@ -80,7 +80,7 @@ QUIET_EVENTS = ("notice", "session.opened", "session.closed", "session.cleared",
 
 
 def _last_event(tx: Tx, ids: list[str]) -> str | None:
-    times = [e["created_at"] for i in ids for e in tx.all("Event", entity_id=i) if e["type"] not in QUIET_EVENTS]
+    times = [e["created_at"] for i in ids for e in tx.events(entity_id=i) if e["type"] not in QUIET_EVENTS]
     return max(times) if times else None
 
 
@@ -107,6 +107,8 @@ class Rules:
         self.project = getattr(tx, "project", None)
         self.now = datetime.now(timezone.utc)
         self.items: list[Item] = []
+        self._attempt_by_id: dict[str, dict] | None = None
+        self._results: list[dict] | None = None
 
     # -- shared facts -------------------------------------------------------------------------------------------
 
@@ -224,6 +226,18 @@ class Rules:
     def add(self, **kw) -> None:
         self.items.append(Item(**kw))
 
+    def attempt_by_id(self) -> dict[str, dict]:
+        """The attempts by id, built once for a pass (a rule that looks one up per task builds none of its own)."""
+        if self._attempt_by_id is None:
+            self._attempt_by_id = {a["id"]: a for a in self.attempts}
+        return self._attempt_by_id
+
+    def results(self) -> list[dict]:
+        """Every result, read once for a pass."""
+        if self._results is None:
+            self._results = self.tx.all("Result")
+        return self._results
+
     # -- the rules ----------------------------------------------------------------------------------------------
 
     def run(self) -> list[Item]:
@@ -314,8 +328,7 @@ class Rules:
             return
         # a check due again because a source check took back a result's credit (a later report of the same job:
         # task.test-source) is news again (010-012, 4.4); a result refuted from the start never had credit
-        withdrawn = [e["summary"].split(":", 1)[0] for e in self.tx.all("Event", type="task.test-source",
-                                                                         entity_id=t["id"])
+        withdrawn = [e["summary"].split(":", 1)[0] for e in self.tx.events("task.test-source", t["id"])
                      if refuted((e.get("summary") or "").split(": ", 1)[-1])]
         self.add(type="merge-check", to=to, subject=t["id"], extra={"rev": withdrawn[-1]} if withdrawn else {},
                  ask=f"test the mainline: {t['id']}'s merge commit "
@@ -333,7 +346,7 @@ class Rules:
         path = gitops.worktree_path(self.project, t["id"])
         if not path.is_dir() or cleanup_waits(self.tx, self.project, t):
             return
-        here, maybe = _results_in(self.tx, self.project, t, path)
+        here, maybe = _results_in(self.tx, self.project, t, path, self.runs, self.attempt_by_id(), self.results())
         if here or maybe:  # the acceptance's own hint asks the acceptor to look at those
             return
         to = decider(t)
@@ -543,13 +556,12 @@ class Rules:
         in the same second keep their order)."""
         # review.settled: older records (an escalated finding settled by the scientist)
         answered = [e["seq"] for kind in ("review.answered", "review.settled")
-                    for e in self.tx.all("Event", entity_id=rv, type=kind)]
+                    for e in self.tx.events(kind, rv)]
         if not answered:
             return False
         mine = [a["id"] for a in self.attempts if (self.runs.get(a["run_id"]) or {}).get("task_id") == task_id
                 and (self.runs.get(a["run_id"]) or {}).get("purpose") not in TEST_PURPOSES]
-        return any(e["seq"] > max(answered) for att in mine
-                   for e in self.tx.all("Event", entity_id=att, type="run.register"))
+        return any(e["seq"] > max(answered) for att in mine for e in self.tx.events("run.register", att))
 
     def round_author(self, r: dict) -> str:
         """The session that opened the round (reviews.round_author; older records: the design task's holder)."""
@@ -739,7 +751,7 @@ class Rules:
         from .usage_view import _task_of, lines_crossed, task_ids
         shares = limit(self.config, "envelope_lines")
         charges = [(e["created_at"], {_task_of(self.tx, c["id"]) for c in self.tx.out(e["entity_id"], "covers")})
-                   for e in self.tx.all("Event", type="run.usage")]
+                   for e in self.tx.events("run.usage")]
         for t in self.tasks:
             if t["kind"] != "hypothesis" or t["state"] not in ("active", "delivered") or not t.get("envelope"):
                 continue
@@ -752,8 +764,7 @@ class Rules:
             last_usage = max(usage_times) if usage_times else t["created_at"]
             line = {"rev": f"{top:g}"}  # the line crossed: a higher one is news to whoever was told of a lower
             later = [d for d in self.decisions if d.get("task_id") == t["id"] and d["created_at"] >= last_usage]
-            env_changed = [e for e in self.tx.all("Event", entity_id=t["id"]) if e["type"] == "task.envelope"
-                           and e["created_at"] >= last_usage]
+            env_changed = [e for e in self.tx.events("task.envelope", t["id"]) if e["created_at"] >= last_usage]
             if not later and not env_changed and t["state"] == "active":
                 self.add(type="usage-line", to=t["holder"], subject=t["id"], ask="adjust the plan, or make a "
                          "decision request", cmd="rl decide --kind route .. | rl request ..", since=last_usage,

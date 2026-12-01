@@ -98,6 +98,7 @@ class Tx:
         self.txn = txn
         self.writable = writable
         self.actor = actor
+        self._memo: dict[str, Any] = {}  # what a read transaction derived once (memo), for as long as it lasts
 
     # -- reads -----------------------------------------------------------------------------------------------
 
@@ -131,6 +132,40 @@ class Tx:
         where = " AND ".join(f"n.{k} = ${k}" for k in equals)
         rows = self.q(f"MATCH (n:{label}) {'WHERE ' + where if where else ''} RETURN properties(n) AS p", **equals)
         return sorted((_decode(label, r["p"]) for r in rows), key=lambda r: _sort_key(r["id"]))
+
+    def memo(self, key: str, compute):
+        """What compute() gives, once for this read transaction (a read sees one state, so a derived table built from it
+        stays true while it lasts); a write transaction changes what it reads, so there it is computed each time."""
+        if self.writable:
+            return compute()
+        if key not in self._memo:
+            self._memo[key] = compute()
+        return self._memo[key]
+
+    def events(self, type: str | None = None, entity_id: str | None = None) -> list[dict]:
+        """The events of a type and/or about one record, in id order. Event has no index on either property, so each
+        query of them would scan the whole log; a read transaction reads the log once and groups it (design 2026-12-01,
+        A5), a write transaction queries."""
+        filters = {k: v for k, v in (("type", type), ("entity_id", entity_id)) if v is not None}
+        if self.writable:
+            return self.all("Event", **filters)
+
+        def grouped():
+            log = self.all("Event")
+            by_type: dict[str, list[dict]] = {}
+            by_entity: dict[str, list[dict]] = {}
+            for e in log:
+                by_type.setdefault(e.get("type"), []).append(e)
+                by_entity.setdefault(e.get("entity_id"), []).append(e)
+            return log, by_type, by_entity
+        log, by_type, by_entity = self.memo("events", grouped)
+        if type is not None and entity_id is not None:
+            return [e for e in by_entity.get(entity_id, ()) if e.get("type") == type]
+        if entity_id is not None:
+            return list(by_entity.get(entity_id, ()))
+        if type is not None:
+            return list(by_type.get(type, ()))
+        return list(log)
 
     def out(self, entity_id: str, rel: str | None = None, label: str | None = None) -> list[dict]:
         return self._edges(entity_id, rel, label, outgoing=True)

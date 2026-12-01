@@ -675,8 +675,9 @@ def merge_state(tx: Tx, project, task: dict) -> TestState | None:
             return None
     first = test_state(tx, project, task, m)
     found = [(first.record, first)] if first.record else []
-    tips = {t["merge_commit"] for t in tx.all("Task") if t["id"] != task["id"] and t.get("merge_commit")
-            and t.get("merge_state") == "merged"}
+    merged = tx.memo("merged-tasks", lambda: [(t["id"], t["merge_commit"]) for t in tx.all("Task")
+                                               if t.get("merge_commit") and t.get("merge_state") == "merged"])
+    tips = {commit for tid, commit in merged if tid != task["id"]}
     unsure = first.outcome == "unknown"
     for t in _matching(tx, task):
         if t["commit"] == m or not (t["commit"] in tips or t.get("mainline") == t["commit"]):
@@ -872,17 +873,20 @@ def worktree_hint(store: Store, tid: str) -> list[str]:
     return out
 
 
-def _results_in(tx: Tx, project, task: dict, path) -> tuple[list[str], list[str]]:
+def _results_in(tx: Tx, project, task: dict, path, runs: dict | None = None, attempts: dict | None = None,
+                results: list | None = None) -> tuple[list[str], list[str]]:
     """The registered result files read from a task's worktree (path and digest), and those recorded as read from
-    'the caller's checkout' whose relative path is in it (maybe read from there: the record does not say which)."""
+    'the caller's checkout' whose relative path is in it (maybe read from there: the record does not say which).
+    runs, attempts (by id) and results are what a computation over many tasks has read once already: a rule that
+    asked for them per task would scan three labels for each (design 2026-12-01, A5)."""
     try:
         inner = gitops.checkout_in(project, task["id"])
     except RLError:
         inner = path
-    runs = {r["id"]: r for r in tx.all("Run")}
-    attempts = {a["id"]: a for a in tx.all("Attempt")}
+    runs = runs if runs is not None else {r["id"]: r for r in tx.all("Run")}
+    attempts = attempts if attempts is not None else {a["id"]: a for a in tx.all("Attempt")}
     here, maybe = [], []
-    for res in tx.all("Result"):
+    for res in results if results is not None else tx.all("Result"):
         run = runs.get((attempts.get(res["attempt_id"]) or {}).get("run_id")) or {}
         for v in res.get("verification") or []:
             where, rel = v.get("read_at"), v.get("path")

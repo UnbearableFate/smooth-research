@@ -136,5 +136,5 @@ def test_an_accepted_tasks_worktree_nothing_needs_is_reported_to_the_coordinator
 def test_a_worktree_a_result_was_read_from_gets_no_report(project, rl, monkeypatch):
     from smooth_research import tasks
     flow.concluded(project, rl)
-    monkeypatch.setattr(tasks, "_results_in", lambda tx, p, t, path: (["out.json abc (RES-0001)"], []))
+    monkeypatch.setattr(tasks, "_results_in", lambda tx, p, t, path, *more: (["out.json abc (RES-0001)"], []))
     assert "cleanup-worktree" not in flow.types(project, "coordinator", reports=True)

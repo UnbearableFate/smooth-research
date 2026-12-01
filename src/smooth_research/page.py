@@ -23,7 +23,6 @@ from importlib import resources
 from . import gitops, inbox, tree
 from .project import agents_value
 from .research import children, parent_of
-from .reviews import open_findings
 from .schema import TASK_DONE
 from .store import Store, Tx
 from .usage_view import task_usage_short
@@ -40,8 +39,9 @@ def esc(text) -> str:
     return html.escape(str(text if text is not None else ""))
 
 
-def _step(tx: Tx, t: dict) -> str:
-    """Where a hypothesis task is: designing, design review n, runs k/n, analysing, conclusion review, merging."""
+def _step(tx: Tx, t: dict, decisions: dict[str, list[dict]]) -> str:
+    """Where a hypothesis task is: designing, design review n, runs k/n, analysing, conclusion review, merging.
+    decisions: the decisions by their task, read once (a query per task would scan the label each time)."""
     if t["state"] == "queued":
         return "排队中"
     if t["state"] == "open":
@@ -49,7 +49,7 @@ def _step(tx: Tx, t: dict) -> str:
     if t["state"] == "delivered":
         return "结论已交付，等协调者接收"
     kids = [tx.require(e["id"]) for e in tx.inc(t["id"], "part_of")]
-    for d in tx.all("Decision", task_id=t["id"]):
+    for d in decisions.get(t["id"], ()):
         if d["state"] == "draft":
             return "结论审核中"
     live = [k for k in kids if k["state"] not in TASK_DONE]
@@ -95,7 +95,11 @@ def collect(store: Store) -> dict:
         part = {t["id"]: next((e["id"] for e in tx.out(t["id"], "part_of")), None) for t in tasks}
         in_phase = {t["id"]: next((e["id"] for e in tx.out(t["id"], "in_phase")), None) for t in tasks}
         usage = {t["id"]: task_usage_short(tx, t) for t in tasks if t["kind"] == "hypothesis"}
-        steps = {t["id"]: _step(tx, t) for t in tasks if t["kind"] == "hypothesis" and t["state"] not in TASK_DONE}
+        by_task: dict[str, list[dict]] = {}
+        for d in decisions:
+            by_task.setdefault(d.get("task_id"), []).append(d)
+        steps = {t["id"]: _step(tx, t, by_task) for t in tasks if t["kind"] == "hypothesis"
+                 and t["state"] not in TASK_DONE}
         exp_task = {}
         for t in tasks:
             for x in targets[t["id"]]:
@@ -104,10 +108,7 @@ def collect(store: Store) -> dict:
         running = {eid: any(a["execution_state"] != "ended" for t in exp_task.get(eid, [])
                             for r in tx.all("Run", task_id=t["id"]) for a in tx.all("Attempt", run_id=r["id"]))
                    for eid in exps}
-        reviews = {d["id"]: [r for r in tx.all("Ticket", target_id=d["id"]) if r.get("review_kind") == "conclusion"]
-                   for d in decisions}
         asks = tx.all("Ask")
-        findings_open = {r["id"]: len(open_findings(r)) for r in tx.all("Ticket") if r["kind"] == "review"}
     return locals()
 
 
