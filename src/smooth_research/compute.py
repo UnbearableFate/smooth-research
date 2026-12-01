@@ -542,6 +542,7 @@ def stage_script(where: dict, sha: str, att: str | None) -> str:
               'for inspection" >&2; exit 1; fi\n'
               '  : > "$mark"\n'
               '  mkdir "$src"; ls -di "$src" | awk \'{print $1}\' > "$id"  # this directory is rl\'s from now on\n'
+              '  forget || exit 1  # a record of a worktree that was here before (another project removed it) is not in the way\n'
               '  git -C "$repo" worktree add --detach "$src" "$sha"\n'
               '  git -C "$src" submodule update --init --recursive\n'
               '  chmod -R a-w "$src"\n'
@@ -553,7 +554,8 @@ def stage_script(where: dict, sha: str, att: str | None) -> str:
               '  : > "$ready"; rm -f "$mark"\n'
               'fi\n'
               ': > "$users/$att"\n'
-              'echo "staged: $src (used by $att; released by rm -f $users/$att)"')
+              'q() { printf "\'"; printf %s "$1" | sed "s/\'/\'\\\\\\\\\'\'/g"; printf "\'"; }  # a path as one word of a command\n'
+              'echo "staged: $src (used by $att; released by rm -f -- $(q "$users/$att"))"')
 
 
 def cleanup_script(where: dict, sha: str) -> str:
@@ -619,7 +621,15 @@ def end_wrapper(att: str, run_dir: str, source: str, deliver: str | None = None,
               "trap 'exit 129' HUP\n" + before + "<your program>")
 
 
-SOURCE_CHECK = """sc() {
+SOURCE_CHECK = """gl() {  # what is in the folders of the submodules of $1 that git does not see: one that is not checked out, whatever
+  # is in its folder (a link included); one that is, the same in its own submodules
+  tab=$(printf '\\t')
+  list=$(git -C "$1" -c core.quotePath=false ls-files --stage -- ':/') || { echo "?"; return; }
+  printf '%s\\n' "$list" | sed -n "s/^160000 [0-9a-f]* [0-9]*$tab//p" | while IFS= read -r p; do
+    if [ -e "$1/$p/.git" ]; then gl "$1/$p"; else find "$1/$p" ! -type d -print -quit 2>/dev/null; fi
+  done
+}
+sc() {
   h=$(git -C "$src" rev-parse HEAD) || { echo "mismatch: git rev-parse failed"; return; }
   [ "$h" = "$sha" ] || { echo "mismatch: HEAD is $h"; return; }
   # an experiment counts the tracked files, in a submodule too, and not what its run writes there; a test counts every
@@ -627,10 +637,8 @@ SOURCE_CHECK = """sc() {
   case "$untracked" in --untracked-files=no) ig=untracked ;; *) ig=none ;; esac
   st=$(git -C "$src" status --porcelain --ignore-submodules=$ig $untracked) || { echo "mismatch: git status failed"; return; }
   [ -z "$st" ] || { echo "mismatch: uncommitted changes"; return; }
-  if [ "$untracked" != --untracked-files=no ]; then  # git shows nothing of a submodule that is not checked out
-    tab=$(printf '\\t')  # (whatever is in its folder is in no commit)
-    gl=$(git -C "$src" -c core.quotePath=false ls-files --stage -- ':/') || { echo "mismatch: git ls-files failed"; return; }
-    u=$(printf '%s\\n' "$gl" | sed -n "s/^160000 [0-9a-f]* [0-9]*$tab//p" | while IFS= read -r p; do [ -e "$src/$p/.git" ] || find "$src/$p" -type f -print -quit 2>/dev/null; done)
+  if [ "$untracked" != --untracked-files=no ]; then
+    u=$(gl "$src")
     [ -z "$u" ] || { echo "mismatch: files in a submodule that is not checked out"; return; }
   fi
   echo ok
@@ -747,43 +755,47 @@ def snapshot_script(ws: str, sha: str, sub: str, how: str, tar: str | None = Non
     """The lines of every script that stages an archive of a commit as <ws>/snapshots/<sha> (design 12-01, E10, review
     point 4): each is one complete statement, so that they can be joined with `; ` into one command line (no comments).
 
-    The script's own temporary directory and its own upload are removed however it ends (the trap is the first thing),
-    publishers of one commit do not share a directory, and nothing is published but what is whole: the archive must end
-    with its end marker (a stream cut off between two members is no error to tar), it is unpacked, the files found are
-    as many as the archive lists, the project's directory is in it, and it is made read-only before it is renamed into
-    place, never after. A directory already there is used when it holds the files of this commit; one that does not
-    (an earlier build's, a cut-off unpack) is put aside and replaced. `<snap>.ok` notes a verified one.
-    how: stream (the archive comes on the standard input), file (an upload, tar), local (produce, a command that writes
-    an archive to stdout, is run on this host). fetch: lines run before it is unpacked, not when it is staged already."""
-    proj = "$snap" + (f"/{sub}" if sub else "")
-    inside = "$tmp" + (f"/{sub}" if sub else "")
+    The script's own temporary directory and its own upload are removed however it ends, a cancelled one too (the traps
+    come first, for TERM, INT and HUP as well as for the end), publishers of one commit do not share a directory, and
+    nothing is published but what is whole: the archive comes whole (an ssh stream announces its length first, and the
+    producer finished before it was sent; a file ends with its end marker), it is unpacked, the files found are as many as
+    the archive lists, the project's directory is in it, and it is made read-only before it is renamed into place, never
+    after. A directory already there is used when it is the same files (diff -r against the candidate) and nothing in it is
+    writable; one that is not (an earlier build's, a cut-off unpack) is put aside and replaced. `<snap>.ok` notes a
+    verified one. Paths are values of variables, quoted once.
+    how: stream (the length, a line, then the archive come on the standard input), file (an upload, tar), local (produce, a
+    command that writes an archive to stdout, is run on this host). fetch: lines run before it is unpacked, not when it
+    is staged already."""
     drain = "cat >/dev/null; " if how == "stream" else ""
-    gone = (f"rm -f {_sh(tar)}; " if tar else "") + '[ -z "$tmp" ] || { chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"; }'
-    receive = {"stream": 'cat > "$tmp/.in.tar"; in="$tmp/.in.tar"',
-               "file": f"in={_sh(tar or '')}",
-               "local": f'{produce} > "$tmp/.in.tar"; in="$tmp/.in.tar"'}[how]
-    lines = [f"ws={_sh(ws)}; sha={sha}; snap=\"$ws/snapshots/$sha\"; ok=\"$snap.ok\"; tmp=",
-             f"trap '{gone}' EXIT",
-             f'if [ -d "{proj}" ] && [ -e "$ok" ]; then {drain}echo "already staged: {proj}"; exit 0; fi']
+    receive = {"stream": ['IFS= read -r len; case "$len" in ""|*[!0-9]*) echo "no length was announced before the archive: '
+                          'nothing staged" >&2; exit 1;; esac',
+                          'head -c "$len" > "$tmp/.in.tar"; in="$tmp/.in.tar"',
+                          '[ "$(wc -c < "$in" | tr -d " ")" = "$len" ] || { echo "the archive stream was cut off (it announced '
+                          '$len bytes): nothing staged" >&2; exit 1; }'],
+               "file": ['in="$up"'],
+               "local": [f'{produce} > "$tmp/.in.tar"; in="$tmp/.in.tar"']}[how]
+    marker = ['[ "$(tail -c 1024 "$in" | tr -d \'\\000\' | wc -c)" = 0 ] || { echo "the archive ended before its end '
+              'marker (cut off): nothing staged" >&2; exit 1; }'] if how != "stream" else []
+    lines = [f"ws={_sh(ws)}; sha={sha}; sub={_sh(sub)}; up={_sh(tar or '')}; snap=\"$ws/snapshots/$sha\"; "
+             "ok=\"$snap.ok\"; tmp=",
+             "trap '[ -z \"$up\" ] || rm -f \"$up\"; [ -z \"$tmp\" ] || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; }' "
+             "EXIT", "trap 'exit 143' TERM", "trap 'exit 130' INT", "trap 'exit 129' HUP",
+             f'if [ -d "$snap/$sub" ] && [ -e "$ok" ]; then {drain}echo "already staged: $snap/$sub"; exit 0; fi']
     lines += [x for x in fetch.splitlines() if x]
     lines += ['mkdir -p "$ws/snapshots" "$ws/runs"',
-              'tmp="$ws/snapshots/.$sha.partial.$$.$(date +%s)"; mkdir "$tmp"',
-              receive,
-              '[ "$(tail -c 1024 "$in" | tr -d \'\\000\' | wc -c)" = 0 ] || { echo "the archive ended before its end '
-              'marker (cut off): nothing staged" >&2; exit 1; }',
+              'tmp="$ws/snapshots/.$sha.partial.$$.$(date +%s)"; mkdir "$tmp"', *receive, *marker,
               'tar -xf "$in" -C "$tmp"',
               'n=$(tar -tf "$in" | grep -vc \'/$\' || true); rm -f "$tmp/.in.tar"',
               '[ "$n" -gt 0 ] && [ "$(find "$tmp" \\( -type f -o -type l \\) | wc -l)" = "$n" ] || { echo "what was '
               'unpacked is not the $n files the archive lists: nothing staged" >&2; exit 1; }',
-              f'[ -d "{inside}" ] || {{ echo "{sub or "the project"} is not in the archive of this commit: nothing '
-              'staged" >&2; exit 1; }',
+              '[ -d "$tmp/$sub" ] || { echo "$sub is not in the archive of this commit: nothing staged" >&2; exit 1; }',
               'chmod -R a-w "$tmp"',
               'if [ ! -e "$snap" ] && mv -T "$tmp" "$snap" 2>/dev/null; then tmp=; : > "$ok"; echo "staged: $snap"',
-              f'elif [ -d "{proj}" ] && [ "$(find "$snap" \\( -type f -o -type l \\) | wc -l)" = "$n" ]; then : > "$ok"; '
-              f'echo "already staged: {proj} (the files of this commit are there)"',
+              'elif [ -d "$snap/$sub" ] && diff -rq "$tmp" "$snap" >/dev/null 2>&1 && [ -z "$(find "$snap" ! -type l -perm '
+              '/222 -print -quit)" ]; then : > "$ok"; echo "already staged: $snap/$sub (the same files as this commit\'s)"',
               'else aside="$snap.incomplete.$(date +%s)"; mv "$snap" "$aside" && mv -T "$tmp" "$snap" && tmp= && '
-              ': > "$ok" && echo "staged: $snap (what was there was not the whole commit: kept as $aside)" || '
-              '{ echo "could not publish $tmp as $snap" >&2; exit 1; }',
+              ': > "$ok" && echo "staged: $snap (what was there was not this commit\'s files, or was writable: kept as '
+              '$aside)" || { echo "could not publish $tmp as $snap" >&2; exit 1; }',
               'fi']
     return "\n".join(lines) + "\n"
 
@@ -812,18 +824,23 @@ def _snapshot_steps(project: Project, res: Resource, commit: str | None, facts: 
         lines.append(_remote(res, "set -eu\n" + script))
         return lines
     token = f"{os.getpid()}-{int(time.time())}"  # this publisher's own upload: another run of the same commit has its own
-    # the archive of a commit is the same every time: one local copy per commit, made whole or not at all, whoever uploads it
-    tar = project.research_root / "artifacts" / "snapshots" / f"{sha}.tar"
+    # the archive of a commit is the same every time: one local copy per commit, made whole or not at all (a producer that
+    # fails leaves no file of that name), whoever sends it. (A name earlier builds did not use: what they left half
+    # written is not taken for it.)
+    tar = project.research_root / "artifacts" / "snapshots" / f"{sha}.archive.tar"
+    part = _sh(f"{tar}.part.") + "$$"  # (the process id outside the quotes: each producer has a file of its own)
+    make = (f"mkdir -p {_sh(str(tar.parent))} && {{ [ -f {_sh(str(tar))} ] || {{ {archive} -o {part} && "
+            f"mv {part} {_sh(str(tar))} || {{ rm -f {part}; false; }}; }}; }}")
     if res.connect == "ssh":
         script = "; ".join(("set -eu\n" + snapshot_script(ws, sha, sub, "stream")).splitlines())  # one line to copy
+        # the archive is finished before it is sent, and its length goes first: a stream that stops short is no archive.
         # ssh joins its arguments into one command line for the remote shell: quote the script for that shell too
-        lines.append(f"   {archive} | ssh -T -o BatchMode=yes {_sh(res.host)} {_sh('sh -c ' + _sh(script))}")
+        lines.append(f"   {make} && {{ wc -c < {_sh(str(tar))} | tr -d ' '; cat {_sh(str(tar))}; }} | "
+                     f"ssh -T -o BatchMode=yes {_sh(res.host)} {_sh('sh -c ' + _sh(script))}")
         return lines
     remote_tar = f"{ws}/snapshots/{sha}.{token}.tar"
     script = "set -eu\n" + snapshot_script(ws, sha, sub, "file", tar=remote_tar)
-    part = f"{tar}.part.$$"
-    lines += [f"   a. Locally (kept for the next run of this commit): mkdir -p {_sh(str(tar.parent))} && "
-              f"{{ [ -f {_sh(str(tar))} ] || {{ {archive} -o {_sh(part)} && mv {_sh(part)} {_sh(str(tar))}; }}; }}",
+    lines += [f"   a. Locally (kept for the next run of this commit): {make}",
               f"   b. pi-env-mcp upload (server {res.server or 'pi-env-mcp'}, host {res.host}): {tar} -> {remote_tar}",
               "   c. Extract it (the upload is removed whatever happens):", _remote(res, script)]
     return lines

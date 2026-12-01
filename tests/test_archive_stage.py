@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import os
+import signal
 import subprocess
 import tarfile
 import time
@@ -39,6 +40,12 @@ def run(script: str, data: bytes = b"", env: dict | None = None) -> subprocess.C
                           env={**os.environ, **(env or {})})
 
 
+def sent(archive: bytes, got: int | None = None) -> bytes:
+    """What the sender puts on the stream: the archive's length, a line, then the archive (got: only that many bytes of it
+    arrive, as when the connection stops)."""
+    return f"{len(archive)}\n".encode() + (archive if got is None else archive[:got])
+
+
 def snapshots(ws: Path) -> list[str]:
     return sorted(p.name for p in (ws / "snapshots").iterdir()) if (ws / "snapshots").exists() else []
 
@@ -50,21 +57,21 @@ def test_the_second_publisher_of_one_commit_does_not_publish_an_empty_directory_
     whole = tar_bytes(files)
     slow = subprocess.Popen(["sh", "-c", ssh_script(ws)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE)  # A: receiving, its tar not all there yet
-    slow.stdin.write(whole[:600])
+    slow.stdin.write(sent(whole)[:600])
     slow.stdin.flush()
     time.sleep(0.5)
-    b = run(ssh_script(ws), whole)  # B starts, unpacks and publishes meanwhile (it used to delete A's directory first)
+    b = run(ssh_script(ws), sent(whole))  # B starts, unpacks and publishes meanwhile (it used to delete A's directory first)
     assert b.returncode == 0 and b"staged:" in b.stdout, b.stderr
     snap = ws / "snapshots" / SHA
     assert (snap / "README.md").read_text() == "the code\n"  # a reader after B's report finds the files
-    slow.stdin.write(whole[600:])
+    slow.stdin.write(sent(whole)[600:])
     slow.stdin.close()
     out, err = slow.communicate(timeout=30)
     assert slow.returncode == 0, err
-    assert b"already staged" in out and b"the files of this commit are there" in out
+    assert b"already staged" in out and b"the same files as this commit" in out
     assert (snap / "src/avg/sim.py").read_text() == "def error(): pass\n" and (snap / "README.md").is_file()
     assert snapshots(ws) == [SHA, f"{SHA}.ok"]  # nobody left a directory of their own
-    c = run(ssh_script(ws), whole)  # a reader of the staged commit: nothing to do
+    c = run(ssh_script(ws), sent(whole))  # a reader of the staged commit: nothing to do
     assert c.returncode == 0 and b"already staged" in c.stdout
     assert not (snap / "README.md").stat().st_mode & 0o222  # read-only, as before
 
@@ -72,7 +79,7 @@ def test_the_second_publisher_of_one_commit_does_not_publish_an_empty_directory_
 def test_a_directory_that_is_there_without_the_project_is_put_aside_and_replaced_by_the_whole_commit(tmp_path):
     ws = tmp_path / "ws"
     (ws / "snapshots" / SHA).mkdir(parents=True)  # the directory an older script could leave empty
-    done = run(ssh_script(ws, "proj"), tar_bytes({"proj/x": "x\n", "README": "r\n"}))
+    done = run(ssh_script(ws, "proj"), sent(tar_bytes({"proj/x": "x\n", "README": "r\n"})))
     assert done.returncode == 0 and b"kept as" in done.stdout, done.stderr
     assert (ws / "snapshots" / SHA / "proj" / "x").read_text() == "x\n"
     [aside] = [p for p in (ws / "snapshots").iterdir() if ".incomplete." in p.name]
@@ -83,22 +90,41 @@ def test_a_directory_that_holds_the_files_of_the_commit_is_used_and_noted(tmp_pa
     ws = tmp_path / "ws"
     files = {"proj/x": "x\n", "README": "r\n"}
     snap = ws / "snapshots" / SHA
-    for name, text in files.items():  # staged by an earlier build: the files, and no note
+    for name, text in files.items():  # staged by an earlier build: the files, read-only, and no note
         (snap / name).parent.mkdir(parents=True, exist_ok=True)
         (snap / name).write_text(text)
-    done = run(ssh_script(ws, "proj"), tar_bytes(files))
+    subprocess.run(["chmod", "-R", "a-w", str(snap)], check=True)
+    done = run(ssh_script(ws, "proj"), sent(tar_bytes(files)))
     assert done.returncode == 0 and b"already staged" in done.stdout and (ws / "snapshots" / f"{SHA}.ok").exists()
     assert not [p for p in (ws / "snapshots").iterdir() if ".incomplete." in p.name]
+    # the same names and as many files, but a file written short (an earlier build's publisher stopped in it): replaced
+    short = tmp_path / "ws2"
+    old = short / "snapshots" / SHA
+    for name, text in files.items():
+        (old / name).parent.mkdir(parents=True, exist_ok=True)
+        (old / name).write_text(text[:1])
+    again = run(ssh_script(short, "proj"), sent(tar_bytes(files)))
+    assert again.returncode == 0 and b"kept as" in again.stdout and (short / "snapshots" / SHA / "proj" / "x").read_text() == "x\n"
+    # the right files, writable (an earlier build's publisher was stopped before it made them read-only): not noted as done
+    writable = tmp_path / "ws3"
+    for name, text in files.items():
+        (writable / "snapshots" / SHA / name).parent.mkdir(parents=True, exist_ok=True)
+        (writable / "snapshots" / SHA / name).write_text(text)
+    third = run(ssh_script(writable, "proj"), sent(tar_bytes(files)))
+    assert third.returncode == 0 and b"kept as" in third.stdout
+    assert not (writable / "snapshots" / SHA / "README").stat().st_mode & 0o222
 
 
-def test_a_stream_cut_off_between_two_members_is_not_a_snapshot(tmp_path):
+def test_a_stream_cut_off_anywhere_is_not_a_snapshot_even_where_it_ends_in_zeros(tmp_path):
     ws = tmp_path / "ws"
-    whole = tar_bytes({"a.txt": "a\n", "b.txt": "b\n", "z.dat": "z\n"})
-    for cut in (1024, 2048, 1024 + 300):  # after one member, after two, in the middle of the second
-        done = run(ssh_script(ws), whole[:cut])
+    whole = tar_bytes({"a.txt": "a\n", "mask.bin": "\0" * 5000, "z.dat": "z\n"})  # an archive of a mask of zero bytes
+    for cut in (1024, 2048, 1024 + 300, 1024 + 512 + 4096, len(whole) - 1024):  # at a member, in one, in the zeros, at the end
+        done = run(ssh_script(ws), sent(whole, cut))
         assert done.returncode != 0 and b"staged:" not in done.stdout, (cut, done.stdout)
         assert snapshots(ws) == [], (cut, snapshots(ws))  # no directory, no note, no partial one
-    retried = run(ssh_script(ws), whole)  # the complete stream is not refused for what the cut one left
+    nothing = run(ssh_script(ws), b"")  # the sender never got as far as the length
+    assert nothing.returncode != 0 and snapshots(ws) == []
+    retried = run(ssh_script(ws), sent(whole))  # the complete stream is not refused for what the cut ones left
     assert retried.returncode == 0 and (ws / "snapshots" / SHA / "z.dat").read_text() == "z\n"
 
 
@@ -115,7 +141,7 @@ def test_a_producer_that_failed_leaves_nothing_staged_and_the_retry_is_whole(tmp
 
 def test_a_project_directory_that_the_archive_does_not_have_stops_the_first_try(tmp_path):
     ws = tmp_path / "ws"
-    done = run(ssh_script(ws, "proj/sub"), tar_bytes({"README": "r\n"}))  # a commit from before the project existed
+    done = run(ssh_script(ws, "proj/sub"), sent(tar_bytes({"README": "r\n"})))  # a commit from before the project existed
     assert done.returncode == 1 and b"proj/sub is not in the archive" in done.stderr
     assert snapshots(ws) == []  # not "staged": the second try would have been the one to say so
 
@@ -131,7 +157,8 @@ def test_the_tree_is_read_only_before_it_is_renamed_into_place(tmp_path):
         'echo "writable when renamed: $2" >&2; exit 99; fi\n'
         f'exec {real} "$@"\n')
     (shim / "mv").chmod(0o755)
-    done = run(ssh_script(ws), tar_bytes({"a/b.txt": "b\n", "c.txt": "c\n"}), env={"PATH": f"{shim}:{os.environ['PATH']}"})
+    done = run(ssh_script(ws), sent(tar_bytes({"a/b.txt": "b\n", "c.txt": "c\n"})),
+               env={"PATH": f"{shim}:{os.environ['PATH']}"})
     assert done.returncode == 0, done.stderr  # it was never writable at the rename: a script killed after it left a whole one
     assert not (ws / "snapshots" / SHA / "c.txt").stat().st_mode & 0o222
 
@@ -172,8 +199,8 @@ def test_the_local_copy_of_an_upload_is_one_per_commit_and_the_remote_name_is_th
     one = "\n".join(compute._snapshot_steps(project.project, res, sha, facts, where))
     time.sleep(1.1)  # another run, a second later
     two = "\n".join(compute._snapshot_steps(project.project, res, sha, facts, where))
-    local = f"research/artifacts/snapshots/{sha}.tar"
-    assert local in one and local in two and ".part." in one  # one local file, made whole or not at all
+    local = f"research/artifacts/snapshots/{sha}.archive.tar"
+    assert local in one and local in two and ".archive.tar.part." in one and "$$" in one  # one local file, whole or none
     uploads = {line.split("-> ")[1] for text in (one, two) for line in text.splitlines() if "pi-env-mcp upload" in line}
     assert len(uploads) == 2  # the host's copy is each publisher's own
 
@@ -201,7 +228,7 @@ def test_the_printed_ssh_command_stages_a_real_commit_through_the_layers_of_quot
     where = {"layout": "snapshot", "snapshot": snap, "project": f"{snap}/proj", "source": snap}
     from smooth_research.project import Project
     line = [x for x in compute._snapshot_steps(Project(repo, {}), res, sha, {"checkout": str(repo)}, where)
-            if x.lstrip().startswith("git -C")][0]
+            if "ssh -T" in x][0].strip()
     env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
     done = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=60, env=env)
     assert done.returncode == 0 and "staged:" in done.stdout, (done.stdout, done.stderr)
@@ -256,3 +283,104 @@ def _heredocs(text: str) -> list[str]:
         elif cur is not None:
             cur.append(line)
     return out
+
+
+# -- review point 4, second round: paths, signals, producers --------------------------------------------------------------
+
+
+def make_repo(tmp_path: Path, files: dict[str, str], filter_cmd: str | None = None) -> tuple[Path, str]:
+    from conftest import git
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    if filter_cmd:
+        (repo / ".gitattributes").write_text("*.dat filter=slow\n")
+        git(repo, "config", "filter.slow.smudge", filter_cmd)
+        git(repo, "config", "filter.slow.clean", "cat")
+        git(repo, "config", "filter.slow.required", "true")  # a filter that must work: git archive fails when it does not
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "init")
+    return repo, git(repo, "rev-parse", "HEAD")
+
+
+def steps_of(project, tmp_path, repo, sha, ws, connect="ssh", sub="proj"):
+    from smooth_research.project import Project, Resource
+    res = Resource(name="far", kind="remote", host="h", connect=connect, server="s", workspace=str(ws), code="archive")
+    snap = f"{ws}/snapshots/{sha}"
+    where = {"layout": "snapshot", "snapshot": snap, "project": f"{snap}/{sub}" if sub else snap, "source": snap}
+    return compute._snapshot_steps(Project(repo, {}), res, sha, {"checkout": str(repo)}, where)
+
+
+def ssh_shim(tmp_path: Path) -> dict:
+    shim = tmp_path / "bin"
+    shim.mkdir(exist_ok=True)
+    (shim / "ssh").write_text('#!/bin/sh\necho called >> "$0.log"\nwhile [ "${1#-}" != "$1" ]; do [ "$1" = -o ] && shift; shift; done\n'
+                              'shift\nexec sh -c "$*"\n')
+    (shim / "ssh").chmod(0o755)
+    return {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
+
+
+def test_a_workspace_with_spaces_and_a_project_directory_with_quotes_are_values_not_syntax(project, tmp_path):
+    repo, sha = make_repo(tmp_path, {'Study "A"/a.py': "a\n", "Study 'B'/b.py": "b\n", "README": "r\n"})
+    ws = tmp_path / "my work space" / "it's here"
+    env = ssh_shim(tmp_path)
+    for sub in ('Study "A"', "Study 'B'"):
+        sha_ws = tmp_path / f"w-{abs(hash(sub))}" / "it's here"
+        line = [x for x in steps_of(project, tmp_path, repo, sha, sha_ws, sub=sub) if "ssh -T" in x][0].strip()
+        done = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=60, env=env)
+        assert done.returncode == 0 and "staged:" in done.stdout, (sub, done.stdout, done.stderr)
+        assert (sha_ws / "snapshots" / sha / sub).is_dir()
+    del ws
+
+
+def test_an_upload_path_with_spaces_and_a_quote_is_removed_and_a_cancelled_script_cleans_up(tmp_path):
+    ws = tmp_path / "shared data" / "it's"
+    (ws / "snapshots").mkdir(parents=True)
+    up = ws / "snapshots" / f"{SHA}.1-1.tar"
+    up.write_bytes(tar_bytes({"README": "r\n"}))
+    script = "set -eu\n" + compute.snapshot_script(str(ws), SHA, "", "file", tar=str(up))
+    done = subprocess.run(["sh", "-c", script], capture_output=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert (ws / "snapshots" / SHA / "README").is_file() and not up.exists()
+    # cancelled while it unpacks: its directory and its upload go (TERM is trapped, and the end is the trap's)
+    other = ws / "snapshots" / f"{'b' * 40}.2-2.tar"
+    other.write_bytes(tar_bytes({"README": "r\n"}))
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    real = subprocess.run(["sh", "-c", "command -v tar"], capture_output=True, text=True).stdout.strip()
+    (shim / "tar").write_text(f'#!/bin/sh\nif [ "$1" = -xf ]; then sleep 30; fi\nexec {real} "$@"\n')
+    (shim / "tar").chmod(0o755)
+    proc = subprocess.Popen(["sh", "-c", "set -eu\n" + compute.snapshot_script(str(ws), "b" * 40, "", "file", tar=str(other))],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                            env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not [p for p in (ws / "snapshots").iterdir() if p.name.startswith(".")]:
+        time.sleep(0.05)
+    assert [p for p in (ws / "snapshots").iterdir() if p.name.startswith(".")]  # it is unpacking
+    os.killpg(proc.pid, signal.SIGTERM)  # a scheduler's cancel goes to the whole group, the unpacking tar too
+    proc.communicate(timeout=30)
+    assert proc.returncode != 0
+    assert not other.exists() and not [p for p in (ws / "snapshots").iterdir() if p.name.startswith(".")]
+    assert not (ws / "snapshots" / ("b" * 40)).exists()
+
+
+def test_a_producer_that_fails_sends_nothing_and_two_that_meet_each_make_their_own_file(project, tmp_path):
+    repo, sha = make_repo(tmp_path, {"proj/a.py": "a\n", "proj/z.dat": "z\n"}, filter_cmd="/nonexistent/helper %f")
+    ws = tmp_path / "ws"
+    env = ssh_shim(tmp_path)
+    line = [x for x in steps_of(project, tmp_path, repo, sha, ws) if "ssh -T" in x][0].strip()
+    failed = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=60, env=env)
+    assert failed.returncode != 0 and not (ws / "snapshots").exists()  # nothing reached the host
+    assert not (tmp_path / "bin" / "ssh.log").exists()  # and ssh was not even started
+    from conftest import git
+    git(repo, "config", "filter.slow.smudge", "sleep 1; cat")  # the helper is there now, and slow: two producers overlap
+    procs = [subprocess.Popen(["sh", "-c", line], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+             for _ in range(2)]
+    outs = [p.communicate(timeout=60) for p in procs]
+    assert [p.returncode for p in procs] == [0, 0], outs
+    assert (ws / "snapshots" / sha / "proj" / "z.dat").read_text() == "z\n"
+    cache = repo / "research" / "artifacts" / "snapshots" / f"{sha}.archive.tar"  # (the project of steps_of is the repo)
+    assert cache.is_file() and not list(cache.parent.glob("*.part.*"))

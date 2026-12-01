@@ -137,6 +137,46 @@ def test_a_script_in_a_submodule_that_is_not_checked_out_counts_for_a_test_and_a
     assert source_check(repo, "--untracked-files=no") == "ok"
 
 
+def test_a_script_in_a_submodule_of_a_submodule_and_a_link_in_an_empty_folder_count_for_a_test_too(tmp_path):
+    from smooth_research import gitops
+    helpers = tmp_path / "helpers"
+    helpers.mkdir()
+    git(helpers, "init", "-q", "-b", "main")
+    (helpers / "README").write_text("helpers\n")
+    git(helpers, "add", "-A")
+    git(helpers, "commit", "-qm", "init")
+    evalrepo = tmp_path / "evalrepo"
+    evalrepo.mkdir()
+    git(evalrepo, "init", "-q", "-b", "main")
+    (evalrepo / "README").write_text("evaluation\n")
+    git(evalrepo, "add", "-A")
+    git(evalrepo, "commit", "-qm", "init")
+    allow = ["git", "-c", "protocol.file.allow=always"]
+    subprocess.run([*allow, "submodule", "add", "-q", str(helpers), "helpers"], cwd=evalrepo, check=True, capture_output=True)
+    git(evalrepo, "commit", "-qm", "helpers")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "plan.md").write_text("plan\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "init")
+    subprocess.run([*allow, "submodule", "add", "-q", str(evalrepo), "evaluation"], cwd=repo, check=True, capture_output=True)
+    git(repo, "commit", "-qm", "evaluation")
+    subprocess.run([*allow, "submodule", "deinit", "-q", "-f", "--all"], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*allow, "submodule", "update", "--init", "-q", "evaluation"], cwd=repo, check=True, capture_output=True)
+    assert (repo / "evaluation" / ".git").exists() and not (repo / "evaluation" / "helpers" / ".git").exists()  # not --recursive
+    assert source_check(repo, "--untracked-files=all") == "ok"
+    (repo / "evaluation" / "helpers" / "smoke.sh").write_text("exit 0\n")  # in the folder of the submodule that is not checked out
+    assert source_check(repo, "--untracked-files=all") == "mismatch: files in a submodule that is not checked out"
+    assert gitops.source_state(repo).untracked == ["evaluation/helpers/smoke.sh"]  # the local check says the same
+    (repo / "evaluation" / "helpers" / "smoke.sh").unlink()
+    shared = tmp_path / "shared-check.sh"
+    shared.write_text("exit 0\n")
+    (repo / "evaluation" / "helpers" / "smoke.sh").symlink_to(shared)  # a link to a script that is in no commit
+    assert source_check(repo, "--untracked-files=all") == "mismatch: files in a submodule that is not checked out"
+    assert gitops.source_state(repo).untracked == ["evaluation/helpers/smoke.sh"]
+
+
 def test_the_source_check_names_nothing_wrong_for_a_clean_submodule_with_spaces_in_its_name(tmp_path):
     repo = make_repo(tmp_path, submodule="Evaluation  Tools")
     assert source_check(repo, "--untracked-files=all") == "ok"
@@ -170,3 +210,66 @@ def test_a_group_of_removals_stops_each_script_without_the_lock_and_fails_as_a_g
     (Path(f"{src}.users") / placed(project, a)["claim"]).unlink()  # the job's wrapper releases its use when it ends
     with_lock = sh(group)  # with the lock tool: the group removes it
     assert with_lock.returncode == 0 and not src.exists(), with_lock.stderr
+
+
+# -- a manual use's release, a registration another project left, a resource chosen later ---------------------------------------
+
+
+def test_the_release_a_manual_stage_prints_is_one_command_whatever_the_workspace_is_called(project, rl, tmp_path):
+    flow.dispatched(project, rl)
+    ws = tmp_path / "results archive"  # a path with a space, and a file beside it that a split command would take
+    neighbour = tmp_path / "results"
+    neighbour.write_text("keep\n")
+    configure(project, ws)
+    head = flow.head(project, "T-0002")
+    [script] = scripts(ok(rl("compute", "steps", "shared", "--commit", head, who=R)))
+    done = sh(script)
+    assert done.returncode == 0, done.stderr
+    users = Path(f"{ws}/src/{head}.users")
+    [mine] = os.listdir(users)
+    release = [x for x in done.stdout.splitlines() if "released by" in x][0].split("released by ", 1)[1].rstrip(")")
+    ran = subprocess.run(["sh", "-c", release], capture_output=True, text=True)
+    assert ran.returncode == 0 and neighbour.read_text() == "keep\n" and mine not in os.listdir(users)
+    # (a name with a quote in it is one word too)
+    quote = tmp_path / "it's here"
+    quote.mkdir()
+    configure(project, quote)
+    [again] = scripts(ok(rl("compute", "steps", "shared", "--commit", head, who=R)))
+    done = sh(again)
+    assert done.returncode == 0, done.stderr
+    release = [x for x in done.stdout.splitlines() if "released by" in x][0].split("released by ", 1)[1].rstrip(")")
+    assert subprocess.run(["sh", "-c", release], capture_output=True).returncode == 0
+    assert os.listdir(Path(f"{quote}/src/{head}.users")) == []
+
+
+def test_a_stage_another_project_removed_leaves_no_record_in_the_way_of_staging_it_again(project, rl, shared, tmp_path):
+    store, ws = shared
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    src = Path(placed(project, a)["source"])
+    sha = src.name
+    other = tmp_path / "other"  # the second project's repository, which has the same commit
+    subprocess.run(["git", "clone", "-q", str(project.project.root), str(other)], check=True, capture_output=True)
+    where_b = {"source": str(src), "repo": str(other)}
+    assert sh(compute.stage_script(where_b, sha, "b-use")).returncode == 0  # it uses the one that is there
+    (Path(f"{src}.users") / placed(project, a)["claim"]).unlink()  # A's job ended; B's use keeps the stage
+    kept = sh(compute.cleanup_script(where_b, sha))
+    assert src.exists() and "kept" in kept.stdout
+    (Path(f"{src}.users") / "b-use").unlink()
+    gone = sh(compute.cleanup_script(where_b, sha))  # B, the last, removes it: its own repository has no record of it
+    assert gone.returncode == 0 and not src.exists(), gone.stderr
+    listed = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=project.project.root, capture_output=True,
+                            text=True).stdout
+    assert f"worktree {src}" in listed and "prunable" in listed  # A's repository still names it
+    again = stage(rl, a)  # A stages the same commit again: the first try is the one that works
+    assert again.returncode == 0 and src.exists(), again.stderr
+
+
+def test_a_run_with_no_resource_chosen_yet_is_checked_in_the_task_worktree_not_in_the_checkout_it_was_typed_in(
+        project, rl, monkeypatch):
+    flow.dispatched(project, rl)
+    (project.project.root / "plan.md").write_text("changed in the main checkout\n")  # not the code of the task's commit
+    monkeypatch.chdir(project.project.root)
+    args = ("run", "register", "--task", "T-0002", "--arm", "single", "--seed", 0, "--config", json.dumps({"k": 1}),
+            "--minutes", 1, "--request-id")
+    ok(rl(*args, "late-1", who=R))  # the resource is chosen later (rl compute steps <resource> --attempt): registered

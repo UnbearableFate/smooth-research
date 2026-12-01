@@ -222,8 +222,8 @@ def _under_gitlinks(repo: Path, base: Path) -> list[str]:
                 found += [os.path.relpath(folder / x, base) for x in listed.stdout.split("\0") if x]
             found += _under_gitlinks(folder, base)
         else:
-            found += [os.path.relpath(os.path.join(here, name), base) for here, _, names in os.walk(folder)
-                      for name in names]
+            found += [os.path.relpath(os.path.join(here, name), base) for here, dirs, names in os.walk(folder)
+                      for name in [*names, *(d for d in dirs if os.path.islink(os.path.join(here, d)))]]  # (a link too)
     return found
 
 
