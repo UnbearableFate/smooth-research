@@ -157,8 +157,9 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        herdr_pane=F(), herdr_tab=F(), host_session_id=F(), cwd=F(), ended_at=F(), last_prompt_at=F(),
        last_seq=F("int"), last_user_at=F(), last_active_at=F(), conversations=F("int"), needs_decision=F(),
        context_tokens=F("int"), told=F("json"), reminded=F("json"), terminal=F("json"),
-       # schema 9: the event that recorded the dialog the session stands at (a new dialog is a new instance)
-       needs_decision_id=F()),
+       # schema 9: the event that recorded the dialog the session stands at (a new dialog is a new instance), and the
+       # signature of the screen it is on (launch.dialog_signature: the identity, whatever text is kept to show it)
+       needs_decision_id=F(), needs_decision_sig=F()),
     _e("Message", "MSG", kind=F(required=True, enum="message_kind"), subject=F(required=True),
        from_role=F(required=True), to_role=F(required=True), text=F(required=True), refs=F("json"),
        in_reply_to=F(), finding=F(), closed_at=F()),

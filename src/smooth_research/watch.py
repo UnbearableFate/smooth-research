@@ -267,6 +267,7 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     status, s = sessions._status(store, s, pane, info)
     if status != "idle" and status != "done":
         return None
+    sessions.note_host_session(store, s, pane, status)  # a conversation whose id is not known yet: asked once, now at rest
     if name in TALKS_WITH_USER and sessions.user_talking(store, s):
         return None
     told, reminded = s.get("told") or {}, s.get("reminded") or {}

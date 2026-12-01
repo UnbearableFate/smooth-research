@@ -496,13 +496,14 @@ def _status(store: Store, s: dict, pane: str, info: dict) -> tuple[str, dict]:
                 * agents_value(store.project.config, "beat_seconds"):
             note_change(store, s["name"], seq)  # it moved without a prompt of ours
     screen = herdr.read(pane) if status in ("idle", "done") and s["host"] in launch.UNSEEN else ""
-    dialog = None
+    dialog, sig = None, None
     if status != "blocked" and launch.unseen(s["host"], screen):
         status = "blocked"
-        dialog = f"waits at a dialog herdr does not see ({launch.excerpt(screen, 300)})"
+        dialog, sig = f"waits at a dialog herdr does not see ({launch.excerpt(screen, 300)})", launch.dialog_signature(screen)
     elif status == "blocked":
-        dialog = launch.excerpt(herdr.read(pane), 300)
-    shown, new_dialog = dialog_changes(s, dialog)
+        screen = herdr.read(pane)
+        dialog, sig = launch.excerpt(screen, 300), launch.dialog_signature(screen)
+    shown, new_dialog = dialog_changes(s, dialog, sig)
     changes.update(shown)
     if changes:
         with store.write() as tx:
@@ -513,24 +514,51 @@ def _status(store: Store, s: dict, pane: str, info: dict) -> tuple[str, dict]:
     return status, s
 
 
-def dialog_changes(s: dict, dialog: str | None) -> tuple[dict, bool]:
+def dialog_changes(s: dict, dialog: str | None, sig: str | None = None) -> tuple[dict, bool]:
     """The changes to a session record for the dialog its screen shows now (None: none), and whether it is a new
-    instance (design 2026-12-01, B2): a dialog that appears where none was recorded, or one that replaces another (not
-    the same question and options: launch.same_dialog) is a new instance, which gets its own event and id; the same
-    dialog redrawn (a timer, a spinner, another option selected) only has its text kept up to date; no dialog clears
-    both. One function for every path that sees a dialog (a session's opening, the observation)."""
+    instance (design 2026-12-01, B2): a dialog that appears where none was recorded, or one that replaces another (its
+    signature is another: launch.dialog_signature, taken from the screen) is a new instance, which gets its own event
+    and id; the same dialog redrawn (a timer, a spinner, another option selected) only has its text kept up to date;
+    no dialog clears all of it. dialog is the text that shows it, sig what identifies it. One function for every path
+    that sees a dialog (a session's opening, the observation, an answer)."""
     if dialog is None:
-        return ({"needs_decision": None, "needs_decision_id": None}
-                if s.get("needs_decision") or s.get("needs_decision_id") else {}), False
+        return ({"needs_decision": None, "needs_decision_id": None, "needs_decision_sig": None}
+                if s.get("needs_decision") or s.get("needs_decision_id") or s.get("needs_decision_sig") else {}), False
     known = s.get("needs_decision")
-    new = not known or not launch.same_dialog(known, dialog)
-    return ({"needs_decision": dialog} if dialog != known else {}), new
+    new = not known or not launch.same_dialog(s.get("needs_decision_sig"), sig)
+    changes = {"needs_decision": dialog} if dialog != known else {}
+    if sig is not None and (new or not s.get("needs_decision_sig")):
+        changes["needs_decision_sig"] = sig  # a dialog noted before it had one gets it now, without being a new one
+    return changes, new
 
 
 def note_dialog(tx: Tx, s: dict, dialog: str) -> str:
     """Record that the session stands at a new dialog: the session.dialog event, whose id is the instance (the item the
     coordinator gets is about this one; the next dialog is another, however soon it comes)."""
     return tx.event("session.dialog", s["name"], dialog[:300])
+
+
+def note_host_session(store: Store, s: dict, pane: str, status: str) -> str | None:
+    """A session whose record has no host session id (a start-up dialog handled by hand, a Codex that herdr and its hook
+    gave none, design 2026-12-01, B7) is asked for it once, when its agent is first at rest and at no dialog: what herdr
+    reports, else what the host's status command shows (typed into the input, no model is called). The next opening of
+    the session then goes on with this conversation. Once per record, said by a session.id event; never for a session
+    the user talks to (its input is theirs). The id noted, or None."""
+    if s.get("host_session_id") or s.get("terminal") or s["name"] in TALKS_WITH_USER or status not in ("idle", "done") \
+            or s.get("host") not in launch.STATUS or s.get("needs_decision"):
+        return None
+    with store.read() as tx:
+        if any((e.get("summary") or "").startswith(s["id"]) for e in tx.events("session.id", s["name"])):
+            return None
+
+    def asking(tx: Tx) -> None:
+        tx.event("session.id", s["name"], f"{s['id']}: its host session id was not known: asked once")
+    if not settle(store, asking):  # not noted: asked at the next look, never twice without saying so
+        return None
+    found = herdr.session_id(pane) or launch.status_id(pane, s["host"])
+    if found:
+        settle(store, lambda tx: tx.update(s["id"], {"host_session_id": found}))
+    return found
 
 
 NOT_TAKEN = "typed, not taken up"
@@ -774,10 +802,15 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
     _HANDOFF.set(time.monotonic() + NOTICE_BUDGET_S)
     bind = {"herdr_tab": started["tab"], "herdr_pane": started["pane"], "last_active_at": now_utc(),
             **({"host_session_id": started["host_session"]} if started["host_session"] else {})}
-    shown, new_dialog = dialog_changes(s, started["waiting"])
+    # what the record keeps of a dialog is what its screen shows and that screen's signature, the same as the observer
+    # keeps (the line that tells a human how to decide it is for the command's output only, never an identity)
+    seen = started.get("dialog") or ""
+    shown_text = launch.excerpt(seen, 300) if seen else started["waiting"]
+    shown, new_dialog = dialog_changes(s, shown_text if started["waiting"] else None,
+                                       launch.dialog_signature(seen) if seen else None)
 
     def bound_it(tx: Tx) -> None:
-        tx.update(sid, {**bind, **shown, **({"needs_decision_id": note_dialog(tx, s, started["waiting"])}
+        tx.update(sid, {**bind, **shown, **({"needs_decision_id": note_dialog(tx, s, shown_text)}
                                            if new_dialog else {})})
     unbound = not settle(store, bound_it)  # the pane is started: noting it never starts another (2.3)
     s = {**s, **bind, **shown}
@@ -824,6 +857,7 @@ def deliver_first(store: Store, name: str) -> str | None:
     pane, info = launch.bound(store, s)
     if info is None or info.get("agent_status") not in ("idle", "done"):
         return None  # not at rest: the observer types what waits for it when it is
+    note_host_session(store, s, pane, info["agent_status"])  # at rest at last: its conversation's id, once
     return type_items(store, s, pane, items, first_prompt(store, name, items))
 
 

@@ -877,7 +877,8 @@ class Rules:
                 instance = s.get("needs_decision_id")
                 noted = self.tx.get(instance, "Event") if instance else None
                 self.add(type="session-needs-decision", to=to, subject=s["name"], ask=f"answer {s['name']}'s dialog",
-                         cmd=f"rl agent answer {s['name']} \"<option>\" --reason ..",
+                         cmd=f"rl agent answer {s['name']} \"<option>\" " + (f"--dialog {instance} " if instance else "")
+                         + "--reason ..",
                          since=(noted or {}).get("created_at") or s.get("last_active_at") or now_utc(), frm="watch",
                          note=s["needs_decision"][:300], extra={"rev": instance} if instance else {})
 

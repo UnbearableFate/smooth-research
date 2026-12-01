@@ -21,7 +21,7 @@ from . import adapters, herdr, switch, usage
 from .project import ENV_CHECKOUT, ENV_PROJECT, agent_args
 from .roles import ENV_SESSION
 from .store import Store
-from .util import RLError
+from .util import RLError, digest_bytes, short
 
 # The folder trust question of each host: the text that marks it and the option that trusts the folder. rl answers
 # it only for the folder it opened the session in: the session's worktree, or the project root, which the user
@@ -402,8 +402,9 @@ def start_agent(store: Store, s: dict, timeout: int = 90, tab: str | None = None
     """Start the session's agent: in the pane given (of the tab given), else in a new tab; in a new conversation,
     or going on with the host's conversation resume (the session's earlier one); answer the host's question
     whether to trust the session's folder. Returns the tab, the pane, the host session id, and why the agent still
-    waits when it is not ready (a dialog someone decides). When the agent does not start, a tab made here is closed
-    and the error raised."""
+    waits when it is not ready (a dialog someone decides): `waiting`, the line that tells a human, and `dialog`, the
+    screen the dialog is on ('' when none is: the identity of a dialog is taken from that screen, never from the
+    line, design 2026-12-01, B2). When the agent does not start, a tab made here is closed and the error raised."""
     name, entry = s["name"], adapters.Entry.parse(s["entry"])
     agent_name = herdr_name(store, name)
     made = not pane
@@ -411,7 +412,7 @@ def start_agent(store: Store, s: dict, timeout: int = 90, tab: str | None = None
         created = new_tab(store, s)
         tab, pane = created["tab"]["tab_id"], created["root_pane"]["pane_id"]
     host_session = resume or (str(uuid.uuid4()) if entry.entry in ("claude", "pi") else None)
-    waiting = None
+    waiting, shown = None, ""
     try:
         herdr.call("agent", "start", agent_name, "--kind", entry.entry, "--pane", pane, "--timeout", str(timeout * 1000),
                    "--", *launch_args(store, entry, s["role"], name, host_session, resume=bool(resume)),
@@ -421,7 +422,7 @@ def start_agent(store: Store, s: dict, timeout: int = 90, tab: str | None = None
             if made:
                 herdr.call("tab", "close", tab, timeout=30)
             raise
-        waiting = answer_trust(pane, entry.entry, Path(s["cwd"]), timeout, label=name)
+        waiting, shown = answer_trust(pane, entry.entry, Path(s["cwd"]), timeout, label=name)
         if not waiting:
             from .sessions import settle  # after the agent started: noting it never makes the opening fail (2.3)
 
@@ -431,11 +432,11 @@ def start_agent(store: Store, s: dict, timeout: int = 90, tab: str | None = None
     if not waiting:
         screen = _until_started(pane, entry.entry, timeout)
         if unseen(entry.entry, screen):
-            waiting = f"{name} waits at a dialog herdr does not see ({excerpt(screen)})"
+            waiting, shown = f"{name} waits at a dialog herdr does not see ({excerpt(screen)})", screen
     host_session = herdr.session_id(pane) or host_session
     if not host_session and not waiting:
         host_session = status_id(pane, entry.entry)
-    return {"tab": tab, "pane": pane, "host_session": host_session, "waiting": waiting}
+    return {"tab": tab, "pane": pane, "host_session": host_session, "waiting": waiting, "dialog": shown}
 
 
 def _until_started(name: str, host: str, timeout: int) -> str:
@@ -449,38 +450,41 @@ def _until_started(name: str, host: str, timeout: int) -> str:
     return screen
 
 
-def answer_trust(name: str, host: str, folder: Path, timeout: int, label: str | None = None) -> str | None:
+def answer_trust(name: str, host: str, folder: Path, timeout: int, label: str | None = None) -> tuple[str | None, str]:
     """Answer the host's question whether to trust the folder rl opened the session in, as the coordinator's
-    choice. None once the agent is ready; otherwise why it still waits (any other dialog is the coordinator's
-    to decide). name: the pane to act on; label: the session it is, for the messages."""
+    choice. (None, '') once the agent is ready; otherwise (why it still waits, the screen it waits at: '' when it
+    shows none, an agent that exited, say): any other dialog is the coordinator's to decide. name: the pane to act on;
+    label: the session it is, for the messages."""
     ask = decide(label or name)
     pane, name = name, label or name
     question, accept = TRUST_QUESTIONS.get(host, (None, None))
+    screen = ""
     try:
         screen = herdr.read(pane)
         if not question or question not in screen:
-            return f"{name} waits at a dialog ({excerpt(screen)}): {ask}"
+            return f"{name} waits at a dialog ({excerpt(screen)}): {ask}", screen
         if not _names(screen, folder):
-            return f"{name} waits at a folder trust question that does not name {folder}: {ask}"
+            return f"{name} waits at a folder trust question that does not name {folder}: {ask}", screen
         problem = select(pane, accept, screen, lambda now: question in now)
         if problem:
-            return f"{name} waits at the folder trust question for {folder}; {problem}: {ask}"
+            return f"{name} waits at the folder trust question for {folder}; {problem}: {ask}", screen
         herdr.keys(pane, "enter")
         deadline, other = time.monotonic() + timeout, 0
         while time.monotonic() < deadline:
             state = herdr.status(pane)
             if state in ("idle", "done"):
-                return None
+                return None, ""
             if state == "gone":
-                return f"{name} exited at the folder trust question; rl session open {name} opens it again"
+                return f"{name} exited at the folder trust question; rl session open {name} opens it again", ""
             # blocked on something else for a few looks in a row (not the moment the trust dialog goes away)
-            other = other + 1 if state == "blocked" and question not in herdr.read(pane) else 0
+            screen = herdr.read(pane) if state == "blocked" else screen
+            other = other + 1 if state == "blocked" and question not in screen else 0
             if other >= 6:
-                return f"{name} trusted {folder} and now waits at another dialog: {ask}"
+                return f"{name} trusted {folder} and now waits at another dialog: {ask}", screen
             time.sleep(0.5)
-        return f"{name} trusted {folder} but was not ready within {timeout}s: {ask}"
+        return f"{name} trusted {folder} but was not ready within {timeout}s: {ask}", ""
     except RLError as exc:
-        return f"{name} waits at a dialog ({exc.message}): {ask}"
+        return f"{name} waits at a dialog ({exc.message}): {ask}", screen
 
 
 def _names(screen: str, folder: Path) -> bool:
@@ -534,31 +538,49 @@ def _moved(target: str, before: str, wait: float = 2.0) -> str:
     return screen
 
 
-_OPTION = re.compile(r"^(?:[" + "".join(SELECTED) + r"]\s*)?\d+[.)]\s*(.*)$")
+_OPTION = re.compile(r"^(?:[" + "".join(SELECTED) + r"]\s*)?(\d+)[.)]\s*(.*)$")
+_FRAME = re.compile("[\u2500-\u259f]")  # box drawing and block elements: a host draws its dialogs in a frame
+DIALOG_LINES = 40  # how many lines of a screen, from the bottom, the identity of its dialog is read from
 
 
-def dialog_signature(text: str) -> str | None:
-    """What identifies the dialog a screen excerpt shows: the question above its options and the options' labels. Which
-    option is selected, a spinner or a timer is not part of it (the same dialog redrawn); None when no options can be
-    told (a dialog this does not recognize: it is judged the same as the one before, never a new one for every redraw)."""
-    parts = [p.strip() for p in re.split(r" / |\n", text) if p.strip()]
-    first = next((i for i, p in enumerate(parts) if _OPTION.match(p)), None)
-    if first is None:
+def _plain(line: str) -> str:
+    """A screen line without the characters of a dialog's frame, its spaces collapsed."""
+    return " ".join(_FRAME.sub(" ", line).split())
+
+
+def _steady(text: str) -> str:
+    """The text without what changes while the same dialog stays up (a timer, a spinner), casefolded."""
+    text = re.sub(r"\(?\b\d+(?:\.\d+)?\s*[smh]\b\)?|\b\d{1,2}:\d{2}(?::\d{2})?\b", "", text)  # timers
+    text = re.sub("[\u2800-\u28ff\u273b\u2736\u2733\u2722\u00b7\u23fa\u25d0\u25d3\u25d1\u25d2]", "", text)  # spinners
+    return " ".join(text.split()).casefold()
+
+
+def dialog_signature(screen: str) -> str | None:
+    """What identifies the dialog a screen shows (design 2026-12-01, B2), taken from the screen itself: every line above
+    the dialog's numbered options (the question and what it is about, a command, a path) and the options' labels, which
+    option is selected, the frame, a timer and a spinner left out, and what the host prints under the options (its
+    keys to press) too. The same dialog redrawn has the same signature; another question over the same options has
+    another. One short digest of that text; None when no options can be told (a dialog this does not recognize: it is
+    judged the same as the one before, never a new one for every redraw)."""
+    lines = [x for x in (_plain(x) for x in redact(screen).splitlines()) if x][-DIALOG_LINES:]
+    options = [i for i, x in enumerate(lines) if _OPTION.match(x)]
+    if not options:
         return None
-
-    def clean(x: str) -> str:
-        x = re.sub(r"\(?\d+(?:\.\d+)?\s*[smh]\)?|\b\d{1,2}:\d{2}(?::\d{2})?\b", "", x)  # timers
-        x = re.sub("[\u2800-\u28ff✻✶✳✢·⏺◐◓◑◒]", "", x)  # spinners
-        return " ".join(x.split()).casefold()
-    labels = [clean(_OPTION.match(p).group(1)) for p in parts[first:] if _OPTION.match(p)]
-    return clean(parts[first - 1] if first else "") + "|" + "|".join(labels)
+    first, number = options[-1], int(_OPTION.match(lines[options[-1]]).group(1))
+    for i in reversed(options[:-1]):  # the last numbered list: its numbers run down by one from the lowest option
+        if int(_OPTION.match(lines[i]).group(1)) == number - 1:
+            first, number = i, number - 1
+    group = [i for i in options if i >= first]
+    text = "\n".join([*(y for y in (_steady(x) for x in lines[:first]) if y),
+                      "--", *(_steady(_OPTION.match(lines[i]).group(2)) for i in group)])
+    return short(digest_bytes(text.encode("utf-8")), 20)
 
 
 def same_dialog(before: str | None, now: str | None) -> bool:
-    """Whether the screen now shows the dialog that was recorded (design 2026-12-01, B2): the same question and options;
-    a change of timer, spinner or selection is the same dialog, and so is any text of which no options can be told."""
-    a, b = dialog_signature(before or ""), dialog_signature(now or "")
-    return a is None or b is None or a == b
+    """Whether a screen shows the dialog that was recorded, by their signatures: the same question over the same
+    options; a change of timer, spinner or selection is the same dialog, and so is any dialog of which no options can
+    be told (no signature)."""
+    return before is None or now is None or before == now
 
 
 def excerpt(screen: str, chars: int = 600) -> str:

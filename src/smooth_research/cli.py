@@ -772,9 +772,10 @@ def cmd_paper(args):
 
 def cmd_agent(args):
     """The coordinator answers a session's dialog (11.3); anyone may look at it. An answer is for the dialog the
-    coordinator was told about: before each key and before the confirming Enter the screen is checked to still show
-    that one (design 2026-12-01, B5): a dialog replaced by another, with an option of the same name already selected, is not
-    confirmed."""
+    coordinator was told about (design 2026-12-01, B5): the item names its instance (--dialog), and before each key and
+    before the confirming Enter both the instance the session is recorded at and the signature of the screen are checked
+    to still be that dialog's: a dialog replaced by another, with an option of the same name already selected, is not
+    confirmed, nor is one that went and came again as a new instance."""
     store = _store(args)
     with store.read() as tx:
         opened = [x for x in tx.all("Session", name=args.name) if x["status"] == "open"]
@@ -783,28 +784,38 @@ def cmd_agent(args):
     if pane is None:
         raise RLError("NOT_FOUND", f"no open session {args.name} with its agent in herdr")
     if args.action == "dialog":
-        return {"summary": launch.excerpt(herdr.read(pane), 1500)}
+        instance = s.get("needs_decision_id")
+        return {"summary": launch.excerpt(herdr.read(pane), 1500)
+                + (f"\n(dialog {instance}: rl agent answer {args.name} \"<option>\" --dialog {instance} --reason ..)"
+                   if instance else "")}
     actor = _actor(args)
     warnings = []
     if actor is not None and actor.role != "coordinator":  # the coordinator's step, or the user's (3.3)
         warnings.append(f"a session's dialog is answered by the coordinator or the user; {actor.name} answered it")
     screen = herdr.read(pane)
-    shown = launch.excerpt(screen, 300)
-    recorded = s.get("needs_decision")
-    if recorded and not launch.same_dialog(recorded, shown):
+    shown, sig_now = launch.excerpt(screen, 300), launch.dialog_signature(screen)
+    with store.read() as tx:
+        s = tx.require(s["id"], "Session")  # as it is now: the dialog the observer noted last
+    recorded, instance = s.get("needs_decision"), s.get("needs_decision_id")
+    if args.dialog and args.dialog != instance:
+        now = f"it stands at {instance} now" if instance else "none is recorded now (it was answered, or it went)"
+        raise RLError("CONFLICT", f"{args.name} stands at another dialog than the one you were told of ({args.dialog}; "
+                                  f"{now}): nothing was pressed. rl agent dialog {args.name} shows the one there now")
+    if recorded and not launch.same_dialog(s.get("needs_decision_sig"), sig_now):
         raise RLError("CONFLICT", f"{args.name} stands at another dialog than the one you were told of (it was "
                                   f"replaced): nothing was pressed. rl agent dialog {args.name} shows the one there now")
     if not recorded:  # noticed by this command before the observer's beat: the dialog on the screen is the one
         with store.write() as tx:
-            changes, new_dialog = sessions.dialog_changes(s, shown)
-            tx.update(s["id"], {**changes, "needs_decision_id": sessions.note_dialog(tx, s, shown)})
-        s = {**s, "needs_decision": shown}
-    instance = None
-    with store.read() as tx:
-        instance = tx.require(s["id"], "Session").get("needs_decision_id")
+            changes, _ = sessions.dialog_changes(s, shown, sig_now)
+            instance = sessions.note_dialog(tx, s, shown)
+            tx.update(s["id"], {**changes, "needs_decision_id": instance})
+    sig_told = s.get("needs_decision_sig") or sig_now  # what the dialog is, from here to the Enter
 
-    def still(now: str) -> bool:
-        return launch.same_dialog(s.get("needs_decision"), launch.excerpt(now, 300))
+    def still(now: str) -> bool:  # the same instance in the records, and the same dialog on the screen
+        with store.read() as tx:
+            row = tx.get(s["id"], "Session")
+        return bool(row) and row.get("needs_decision_id") == instance \
+            and launch.same_dialog(sig_told, launch.dialog_signature(now))
     why = launch.select(pane, args.option, screen, still)
     if why:
         raise RLError("INVALID", why)
@@ -816,7 +827,7 @@ def cmd_agent(args):
     with store.write() as tx:
         now = tx.require(s["id"], "Session")
         if now.get("needs_decision_id") == instance:  # this dialog is answered; a newer one the observer noted is not
-            tx.update(s["id"], {"needs_decision": None, "needs_decision_id": None})
+            tx.update(s["id"], {"needs_decision": None, "needs_decision_id": None, "needs_decision_sig": None})
         tx.event("session.answered", args.name, f"{args.option}: {args.reason}")
     first = sessions.deliver_first(store, args.name)  # a session opened at this dialog is told what it is, once
     return {"summary": f"{args.name}: answered {args.option!r}" + (f"; its first prompt: {first}" if first else ""),
@@ -1273,6 +1284,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name")
     s.add_argument("option")
     s.add_argument("--reason", required=True)
+    s.add_argument("--dialog", help="the dialog instance the item was about (session-needs-decision names it): refused "
+                                    "when the session stands at another; without it, the dialog it stands at now")
     _accept_global_options_everywhere(p)
     return p
 
