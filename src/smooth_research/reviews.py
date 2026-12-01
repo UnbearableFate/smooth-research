@@ -5,20 +5,28 @@ execute or preparation task (a design review) or a draft verdict or stop (a conc
 is a new draft, reviewed in the same round). A round holds at most limits.reviews_per_round reviews ("passes", two
 by default: review, fix, recheck, fix).
 
-- A review ends the round when it passes with no finding open. Otherwise the author fixes and asks for the
-  recheck (`rl review request <target> --recheck-of RV-x`), or goes on.
-- The last review the round holds ends it whatever remains: passed on a pass verdict, closed on a fail. Findings still open
-  stay on the record, and the round is flagged (open-findings). More review is a new round.
+What a review is for (design 12-01, F10): that the research tests its hypotheses truthfully. Severity is the effect on
+the answer: high, the test or the verdict is wrong or the runs fail; medium, it may be, and needs a fix or a check;
+low, a note the author may skip. Only medium and high findings that are not closed ask for anything (open_issues):
+a low note stays on the record, can be closed, rejected and discussed, and never keeps a round open or flags work.
+
+- A review ends the round when it passes with no medium or high finding open. Otherwise the author fixes and asks for
+  the recheck (`rl review request <target> --recheck-of RV-x`), or goes on.
+- The last review the round holds ends it whatever remains: passed on a pass verdict, closed on a fail. Medium and high
+  findings still open stay on the record, and the round is flagged (open-findings). More review is a new round.
 - While a review waits, the author can move it to a newer commit or draft (the same request with --recheck-of); that
   is not another review. The reviewer answers with the target it reviewed (--at); a verdict on anything other than
   the current target is refused, so no verdict lands on code or a draft its reviewer did not see.
 - The author can reject a finding with a reason (rl review reject RV-x#Fn), without the reviewer's consent. At the
   recheck the reviewer withdraws it (closes it) or keeps it, which marks it disputed.
+- What stands for a target is read from all its rounds (F2, F3): the latest review of it, and the findings that are
+  still open on it in any round, each belonging to the draft or commit its own review looked at. A later round of the
+  same work (a task's design, a draft decision) can close what an ended earlier round left open.
 
 Findings keep their category (method or engineering) and severity: they decide which flags work that goes on past
-them gets (5.2). Handing a task to a researcher with method findings open, or running evidence with method or medium+
-findings open, is flagged, and so is going on without a review of the commit. Nothing here refuses a step for want of
-a review: review_flags() and covers() say what to flag.
+them gets (5.2). Handing a task to a researcher with a medium or high method finding open, or running evidence with a
+medium or high one open, is flagged, and so is going on without a review of the commit. Nothing here refuses a step
+for want of a review: review_flags() and covers() say what to flag.
 
 Advisors are consulted on request only (rl advise ask). Ruling tickets of older records stay readable.
 """
@@ -45,13 +53,26 @@ def open_findings(t: dict) -> list[dict]:
     return [f for f in t.get("findings") or [] if f["status"] not in FINDING_CLOSED and f["status"] != "draft"]
 
 
+def open_issues(t: dict) -> list[dict]:
+    """The findings that still ask for something (design 12-01, F10): open ones of medium or high severity, whatever
+    their category. This one function says what is "an open problem" for ending a round, for flags, for the to-do list,
+    the pack and the status."""
+    return [f for f in open_findings(t) if f.get("severity") in SEVERE]
+
+
+def open_notes(t: dict) -> list[dict]:
+    """The open low findings: notes the author may skip."""
+    return [f for f in open_findings(t) if f.get("severity") not in SEVERE]
+
+
 def _matter(findings: list[dict], for_evidence: bool) -> list[dict]:
-    """The findings that flag work going on past them: method findings; for evidence runs also medium or higher."""
-    return [f for f in findings if f["category"] == "method" or (for_evidence and f["severity"] in SEVERE)]
+    """The findings that flag work going on past them: medium or high method findings; for evidence runs also those of
+    any category. A low finding flags nothing."""
+    return [f for f in findings if f["severity"] in SEVERE and (f["category"] == "method" or for_evidence)]
 
 
 def blocking(t: dict, segment: str | None = None) -> list[dict]:
-    """The open findings that flag an evidence run (method, or medium or higher). Nothing blocks any more; the name
+    """The open findings that flag an evidence run (medium or higher, any category). Nothing blocks any more; the name
     stays for its readers. segment: older callers pass it; rounds have no segments now, so it is ignored."""
     return _matter(open_findings(t), True)
 
@@ -136,12 +157,15 @@ def _names(t: dict, findings: list[dict]) -> str:
 
 
 def _covering(rounds: list[dict], commit: str, design: str | None) -> dict | None:
-    """The newest round with a pass verdict on exactly this commit (and this experiment revision)."""
-    for t in reversed(rounds):
-        for p in reversed(t.get("passes") or []):
-            if p.get("verdict") == "pass" and p.get("commit") == commit and (not design or p.get("design") == design):
-                return t
-    return None
+    """The round whose latest review of exactly this commit (and this experiment revision) passed it; None when no
+    review of it passed, or when a later one failed it (F2: a later fail stands over an earlier pass)."""
+    found = [(p.get("answered_at") or "", i, p.get("n") or 0, t, p) for i, t in enumerate(rounds)
+             for p in t.get("passes") or []
+             if p.get("verdict") and p.get("commit") == commit and (not design or p.get("design") == design)]
+    if not found:
+        return None
+    _, _, _, t, p = max(found, key=lambda x: x[:3])
+    return t if p["verdict"] == "pass" else None
 
 
 def _unreviewed_why(rounds: list[dict], task_id: str, commit: str, design: str | None) -> str:
@@ -239,28 +263,59 @@ def last_passed_design(tx: Tx, task_ids: list[str]) -> tuple[dict, str] | None:
     return t, commit
 
 
-def conclusion_passed(tx: Tx, decision_id: str) -> dict | None:
-    """The passed conclusion round whose last review was of this draft."""
-    for t in tx.all("Ticket", target_id=decision_id):
-        if t["kind"] == "review" and t.get("review_kind") == "conclusion" and t["status"] == "passed" \
-                and ((last_pass(t) or {}).get("target") or t.get("target_id")) == decision_id:
-            return t
-    return None
+def finding_target(t: dict, f: dict) -> str | None:
+    """What the review that raised finding f looked at: the draft decision of a conclusion review (one round's reviews
+    can look at a draft each, and each finding belongs to the draft its own review saw), the task of a design review."""
+    if t.get("review_kind") == "conclusion":
+        return raised_pass(t, f).get("target") or t.get("target_id")
+    return t.get("task_id")
 
 
-def conclusion_flags(tx: Tx, decision_id: str) -> list[tuple[str, str]]:
-    """The flags finalizing a draft gets (5.2): unreviewed when no conclusion review of it passed, open-findings when
-    the round that passed it (or the latest one on it) left findings open."""
+def conclusion_judgement(tx: Tx, decision_id: str) -> dict:
+    """What stands for a draft verdict or stop, read from all the rounds that reviewed it (design 12-01, F2): the round
+    whose latest answered review of this draft is the latest judgement and whether it passed; and the medium or higher
+    findings still open on this draft in any round (a finding belongs to the draft the review that raised it looked
+    at). {round, passed, answered, earlier_pass, issues: [(round, finding)], notes}."""
     rounds = [t for t in tx.all("Ticket") if t["kind"] == "review" and t.get("review_kind") == "conclusion"
               and any(p.get("target") == decision_id for p in t.get("passes") or [])]
-    passed = conclusion_passed(tx, decision_id)
+    answered = sorted(((p.get("answered_at") or "", i, p.get("n") or 0, t, p) for i, t in enumerate(rounds)
+                       for p in t.get("passes") or [] if p.get("target") == decision_id and p.get("verdict")),
+                      key=lambda x: x[:3])
+    latest = answered[-1] if answered else None
+    return {"round": latest[3] if latest else (rounds[-1] if rounds else None),
+            "passed": bool(latest and latest[4]["verdict"] == "pass"), "answered": latest is not None,
+            "earlier_pass": any(a[4]["verdict"] == "pass" for a in answered[:-1]),
+            "issues": [(t, f) for t in rounds for f in open_issues(t) if finding_target(t, f) == decision_id],
+            "notes": [(t, f) for t in rounds for f in open_notes(t) if finding_target(t, f) == decision_id]}
+
+
+def conclusion_passed(tx: Tx, decision_id: str) -> dict | None:
+    """The round whose latest review of this draft passed it; None when no review passed it or a later one did not."""
+    j = conclusion_judgement(tx, decision_id)
+    return j["round"] if j["passed"] else None
+
+
+def conclusion_flags(tx: Tx, decision_id: str, judgement: dict | None = None) -> list[tuple[str, str]]:
+    """The flags finalizing a draft gets (5.2): unreviewed when its latest conclusion review did not pass it, and
+    open-findings for every medium or high finding still open on it in any round. They are read from the same
+    judgement finalize links from (based_on), so the text and the edge name the same round."""
+    j = judgement or conclusion_judgement(tx, decision_id)
     out = []
-    if passed is None:
-        state = f" ({rounds[-1]['id']} {rounds[-1]['status']})" if rounds else ""
-        out.append(("unreviewed", f"no conclusion review of {decision_id} passed{state}"))
-    last = passed or (rounds[-1] if rounds else None)
-    if last and open_findings(last):
-        out.append(("open-findings", f"open {_names(last, open_findings(last))}"))
+    r = j["round"]
+    if not j["passed"]:
+        if r is None:
+            out.append(("unreviewed", f"no conclusion review of {decision_id} passed"))
+        elif not j["answered"]:
+            out.append(("unreviewed", f"no conclusion review of {decision_id} passed ({r['id']} {r['status']})"))
+        else:
+            out.append(("unreviewed", f"no conclusion review of {decision_id} passed: its latest, {r['id']} "
+                                      f"({r['status']}), did not" + (" (an earlier review that passed it does not "
+                                                                    "stand)" if j["earlier_pass"] else "")))
+    if j["issues"]:
+        by_round: dict[str, tuple[dict, list[dict]]] = {}
+        for t, f in j["issues"]:
+            by_round.setdefault(t["id"], (t, []))[1].append(f)
+        out.append(("open-findings", "open " + "; ".join(_names(t, fs) for t, fs in by_round.values())))
     return out
 
 
@@ -502,10 +557,11 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
     """The reviewer's verdict on the waiting review, given with the target it reviewed (--at): new findings
     (category, severity, text, loc; a finding located in the protected scope is a method finding unless
     engineering_reason says why not) and the earlier findings it closes (n, status fixed|constrained|withdrawn,
-    conditions; or ref RV-x#Fn for a finding left open by an ended design round of the same task, llm-opt bugfix
-    design 6: closed there with closed_in naming this round). A finding the author rejected and the reviewer leaves open becomes disputed. The first review ends the
-    round when it passes with nothing open; the last the round holds (limits.reviews_per_round) ends it whatever
-    remains. The author is told (result wake)."""
+    conditions; or ref RV-x#Fn for a finding left open by an ended round of the same work: the same task's design,
+    or the same draft decision's conclusion; closed there with closed_in naming this round, and closed_pass the
+    review that did it). A finding the author rejected and the reviewer leaves open becomes disputed. The first review
+    ends the round when it passes with no medium or high finding open; the last the round holds
+    (limits.reviews_per_round) ends it whatever remains. The author is told (result wake)."""
     fl = Flags(actor.name if actor else "?")
     need(actor, "reviewer", what="answering a review", flags=fl)
     if verdict not in ("pass", "fail"):
@@ -522,6 +578,7 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
         _check_at(t, passes[-1], at)
         units = _protected(tx, t)
         items = [dict(f) for f in t.get("findings") or []]
+        done = reviews_done(t) + 1  # this review's number: the one that closes a finding is recorded with it
         closed_ns = set()
         earlier: dict[str, list[dict]] = {}  # an ended round of the task -> its findings as this answer leaves them
         closed_earlier: list[tuple[str, dict]] = []
@@ -538,13 +595,14 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
             if "ref" in c:
                 other, f = _earlier_finding(tx, t, str(c["ref"]), earlier, status)
                 f.update(status=status, conditions=c.get("conditions"), closed_at=now_utc(), closed_by=actor.name,
-                         closed_in=rv)
+                         closed_in=rv, closed_pass=done)
                 closed_earlier.append((other, f))
                 continue
             f = next((x for x in items if x["n"] == int(c["n"])), None)
             if f is None:
                 raise RLError("NOT_FOUND", f"{rv}#F{c['n']} does not exist")
-            f.update(status=status, conditions=c.get("conditions"), closed_at=now_utc(), closed_by=actor.name)
+            f.update(status=status, conditions=c.get("conditions"), closed_at=now_utc(), closed_by=actor.name,
+                     closed_pass=done)  # the finding stays that of the review that raised it (its "pass")
             closed_ns.add(f["n"])
         for other, its in earlier.items():  # in this write, with this round's answer
             tx.update(other, {"findings": its})
@@ -555,7 +613,6 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
                 f.update(status="disputed", disputed_at=now_utc(), disputed_by=actor.name)
                 warnings.append(f"{rv}#F{f['n']} was rejected by its author ({(f.get('rejected') or {}).get('reason')}"
                                 "); you kept it, so it is disputed (closing it as withdrawn accepts the reason)")
-        done = reviews_done(t) + 1
         limit = per_round(tx)
         for raw in findings:
             if not isinstance(raw, dict):
@@ -579,7 +636,7 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
         changes = {"findings": items, "passes": passes, "verdict": verdict, "answered_at": now_utc()}
         if prep:
             changes["answer_ref"] = documents.register(tx, prep, rv)
-        left = open_findings({"findings": items})
+        left = open_issues({"findings": items})  # a low note neither keeps the round open nor flags it
         if done >= limit:
             status = "passed" if verdict == "pass" else "closed"
         else:
@@ -594,8 +651,10 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
                                         f"{len(closed_ns)} closed" + (f", {sum(1 for c in close if 'ref' in c)} of "
                                                                       f"earlier rounds" if earlier else "")
                  + f" -> {status}")
-    end = "" if status == "answered" else f"; the round has ended ({len(left)} finding(s) open)" if left else \
-        "; the round has ended"
+    notes = len(open_notes({"findings": items}))
+    end = ("" if status == "answered" else f"; the round has ended ({len(left)} finding(s) open)" if left else
+           "; the round has ended") + (f"; {notes} low note(s) stay on the record, the author may skip them"
+                                       if notes and status != "answered" else "")
     return {"id": rv, "status": status, "flags": written, "warnings": warnings, "wake": [author],
             "summary": f"{rv} {verdict} at {target_text(passes[-1])} -> {status} (review {done} of "
                        f"{limit}){end}; {author} is told"}
@@ -603,19 +662,24 @@ def answer(store: Store, actor: Actor, rv: str, verdict: str, findings: list[dic
 
 def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]],
                      status: str = "fixed") -> tuple[str, dict]:
-    """The finding ref (RV-x#Fn) of an ended design round of the same task opened before the design round t, still
-    open, as (its round, a dict this answer may change, kept in earlier for the write). Anything else cannot be
-    recorded: refused (a later round's finding is about a later commit; a closed one was disposed of already)."""
+    """The finding ref (RV-x#Fn) of an ended round of the same work opened before round t, still open, as (its round,
+    a dict this answer may change, kept in earlier for the write): the same task's design (a fix is credited at a
+    commit that holds what the finding was raised on) or the same draft decision's conclusion (design 12-01, F3: a
+    later round of the same draft takes back what an earlier one raised). Anything else cannot be recorded: refused
+    (a later round's finding is about a later target; a closed one was disposed of already; another work's is not
+    this round's to close)."""
     other, sep, n = ref.partition("#F")
     if not sep or not n.strip().isdigit():
         raise RLError("INVALID", f"--close ref {ref!r}: name the finding as RV-x#Fn")
-    if t.get("review_kind") != "design":
-        raise RLError("INVALID", f"{t['id']} is a {t.get('review_kind')} review: only a design round closes findings "
-                                 "of earlier design rounds of its task")
+    kind = t.get("review_kind")
+    if kind not in ("design", "conclusion"):
+        raise RLError("INVALID", f"{t['id']} is a {kind} review: only a design or a conclusion round closes findings "
+                                 "of earlier rounds")
     o = tx.get(other, "Ticket")
-    if not o or o["kind"] != "review" or o.get("review_kind") != "design" or o.get("task_id") != t.get("task_id") \
-            or other == t["id"]:
-        raise RLError("INVALID", f"{ref} is not a finding of an earlier design round of {t.get('task_id')}")
+    if not o or o["kind"] != "review" or o.get("review_kind") != kind or other == t["id"] or \
+            (kind == "design" and o.get("task_id") != t.get("task_id")):
+        what = f"design round of {t.get('task_id')}" if kind == "design" else "conclusion round"
+        raise RLError("INVALID", f"{ref} is not a finding of an earlier {what}")
     if o["status"] not in ("passed", "closed"):
         raise RLError("INVALID", f"{other} is {o['status']}, not ended: its own reviewer closes its findings")
     if not earlier_round(o, t):
@@ -626,6 +690,13 @@ def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]],
         raise RLError("NOT_FOUND", f"{ref} does not exist")
     if f["status"] in FINDING_CLOSED:
         raise RLError("INVALID", f"{ref} is {f['status']} already")
+    if kind == "conclusion":
+        now = (t.get("passes") or [{}])[-1].get("target") or t.get("target_id")
+        was = finding_target(o, f)
+        if was != now:
+            raise RLError("INVALID", f"{ref} is about {was}, and {t['id']} reviews {now}: a finding is taken back in a "
+                                     "later round of the same draft decision")
+        return other, f
     # a fix is seen in code that holds what the finding was raised on; a withdrawal or a constraint is the
     # reviewer's judgement, recorded whatever the commit (after an amend, say)
     if status == "fixed" and not holds_finding(tx.project, o, f, (t.get("passes") or [{}])[-1]):

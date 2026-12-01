@@ -583,7 +583,7 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
     flagged (unreviewed, no-evidence, no-basis: 5.2). A draft reviewed for another revision of its hypothesis is not
     finalized: the verdict would be recorded on a statement nobody judged."""
     fl = _flags(actor, "scientist", what="finalizing a decision")
-    from .reviews import conclusion_flags, conclusion_passed
+    from .reviews import conclusion_flags, conclusion_judgement
     with store.write() as tx:
         d = tx.require(dec, "Decision")
         if d["state"] == "final":
@@ -595,8 +595,9 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
         if moved:
             raise RLError("INVALID", f"{dec} was written for another statement: {'; '.join(moved)}. Write a new "
                                      "draft for the revised hypothesis (rl decide ..)")
-        review = conclusion_passed(tx, dec)
-        for code, text in conclusion_flags(tx, dec):
+        judged = conclusion_judgement(tx, dec)  # the flags below and the based_on edge read this one judgement
+        review = judged["round"]
+        for code, text in conclusion_flags(tx, dec, judged):
             fl.add(code, f"finalized: {text}")
         cited = [tx.require(e["id"]) for e in tx.out(dec, "based_on")]
         supports, challenges = d.get("supports") or [], d.get("challenges") or []

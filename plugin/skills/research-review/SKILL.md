@@ -23,15 +23,26 @@ Then you may go on with other work, or you may end your turn: the answer comes b
 
 ## Rules of a round
 
-- At most `limits.reviews_per_round` reviews (two by default: review, fix, recheck, fix). A review that passes with
-  nothing open ends the round. The last review ends it whatever remains; the author makes the last fixes and goes on, and findings still open stay
-  on the record as flags. More review is a new round.
+- A review is for one thing: that the research tests its hypotheses truthfully. It raises what could change the answer
+  or stop the planned runs; anything else is at most a low note. For code: does it carry out the test the experiment
+  describes, and will the planned runs work (not rare failures, numerical differences that cannot change the answer,
+  style, hardening, refactoring). For a conclusion: did the runs happen as recorded and does the verdict follow from
+  them (not agreement to the last digit: rounding and run-to-run noise are fine unless as large as the effect).
+- Severity is the effect on the answer: high, the test or the verdict is wrong, or the runs fail; medium, it may be
+  wrong or may fail, and needs a fix or a check; low, a note the author may skip. Only medium and high findings that
+  are open ask for anything.
+- At most `limits.reviews_per_round` reviews (two by default: review, fix, recheck, fix). A review that passes with no
+  medium or high finding open ends the round (low notes may stay). The last review ends it whatever remains; the
+  author makes the last fixes and goes on, and medium or high findings still open stay on the record as flags. More
+  review is a new round, and a later round of the same work (the task's design, the draft decision) can close what an
+  earlier one left open (`--close` with `ref`).
 - All reviews of a round are by the same reviewer session: a recheck wakes it, and it remembers what it found.
 - Findings are method (the design: what is tested and how it is measured) or engineering (it does not run as
   designed), with severity low, medium or high. A finding in the protected scope is method unless the reviewer
-  says why not. Nothing is refused for an open finding: dispatching with a method finding open, or running
-  evidence with a method or a medium or high finding open, is flagged, and so is going on without a review.
-- The author may reject a finding with a reason: `{{rl}} review reject RV-x#Fn --reason ..`. At the recheck the
+  says why not. Nothing is refused for an open finding: dispatching with a medium or high method finding open, or
+  running evidence with a medium or high finding open, is flagged, and so is going on without a review.
+- The author may reject a finding with a reason: `{{rl}} review reject RV-x#Fn --reason ..` (a finding that could not
+  change the answer nor stop the runs may be rejected for that reason; low notes need no answer). At the recheck the
   reviewer withdraws it (closes it) or keeps it, which marks it disputed.
 - The reviewer answers with the target it reviewed: `{{rl}} review answer RV-x --verdict pass|fail --at
   <commit|D-x> ...`, exactly as its card prints it (`<commit>+E-x@n#..` when the design changed at the same commit

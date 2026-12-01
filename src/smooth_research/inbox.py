@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from . import gitops
 from .project import limit, reviews_per_round
 from .research import parent_of
-from .reviews import ENDED, ended, open_findings, pass_key, target_text
+from .reviews import ENDED, ended, open_issues, open_notes, pass_key, target_text
 from .roles import scientist_of, session_name, task_of
 from .runs import executing, hears, settled
 from .schema import TASK_DONE
@@ -514,10 +514,16 @@ class Rules:
                 self.resting.add(r["id"])  # a newer round on the same work says what comes next
                 continue
             author = self.round_author(r)
-            left = open_findings(r)
+            left = open_issues(r)  # medium or high: a low note asks for no recheck (design 12-01, F10)
+            notes = open_notes(r)
             over = r["status"] in ENDED
             how = (f"{r['id']} passed" if r["status"] == "passed" and not left else
                    f"{r['id']} ended ({r['status']}) with {len(left)} finding(s) open, flagged on it")
+            how += f" ({len(notes)} low note(s): the author may skip them)" if notes else ""
+
+            def listed(found: list[dict]) -> str | None:
+                return "; ".join(f"F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:80]}"
+                                 for f in [*found[:4], *(notes[:2] if len(found) < 4 else [])]) or None
             since = r.get("answered_at") or now_utc()
             if r["review_kind"] == "design":
                 if not task or task["state"] != "active" or task.get("holder") != author \
@@ -530,11 +536,11 @@ class Rules:
                              ask=(f"{len(left)} finding(s) open: fix them (or reject one with its reason: rl review "
                                   f"reject {r['id']}#Fn --reason ..), then ask for the recheck; or go on, and they "
                                   "stay on the record") if left else
+                             "it failed with only low notes (which may be skipped): read the answer, then ask for "
+                             "the recheck or go on" if notes and not left else
                              "it failed without findings: read the answer, fix, then ask for the recheck",
                              cmd=f"rl review request {work} --recheck-of {r['id']}",
-                             note=self.with_flags(r, "; ".join(f"F{f['n']} {f['category']}/{f['severity']}/{f['status']}"
-                                                           f": {f['text'][:80]}" for f in left[:4]) or None),
-                             extra={"pass": pass_key(r)})
+                             note=self.with_flags(r, listed(left)), extra={"pass": pass_key(r)})
                 elif author.startswith("scientist-"):
                     self.add(type="review-verdict", to=author, subject=work, frm=reviewer, since=since,
                              ask=f"{how}: dispatch {work}", cmd=f"rl task dispatch {work} --note ..",
@@ -554,13 +560,13 @@ class Rules:
                 continue
             if not over:
                 self.add(type="review-verdict", to=author, subject=r["id"], frm=reviewer, since=since,
-                         ask=f"{len(left)} finding(s) open: write the revised draft (rl decide ..) and ask for the "
-                             f"recheck, or reject a finding with its reason (rl review reject {r['id']}#Fn --reason ..)"
-                             "; or go on, and they stay on the record",
+                         ask=(f"{len(left)} finding(s) open: write the revised draft (rl decide ..) and ask for the "
+                              f"recheck, or reject a finding with its reason (rl review reject {r['id']}#Fn --reason "
+                              "..); or go on, and they stay on the record") if left else
+                             "it failed with only low notes (which may be skipped): read the answer, then write the "
+                             "revised draft and ask for the recheck, or go on",
                          cmd=f"rl review request D-y --recheck-of {r['id']}",
-                         note=self.with_flags(r, "; ".join(f"F{f['n']} {f['category']}/{f['severity']}/{f['status']}: "
-                                                       f"{f['text'][:80]}" for f in left[:4]) or None),
-                         extra={"pass": pass_key(r)})
+                         note=self.with_flags(r, listed(left)), extra={"pass": pass_key(r)})
             else:
                 self.add(type="review-verdict", to=author, subject=d["id"], frm=reviewer, since=since,
                          ask=f"{how}: finalize {d['id']}" + ("" if r["status"] == "passed" and not left else

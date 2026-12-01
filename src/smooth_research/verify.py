@@ -8,7 +8,7 @@ from __future__ import annotations
 from . import gitops
 from .project import Project
 from .research import task_design, task_experiment
-from .reviews import blocking, open_findings, task_rounds
+from .reviews import blocking, open_issues, open_notes, task_rounds
 from .store import Tx
 from .usage_view import usage_line
 from .util import RLError
@@ -100,9 +100,10 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
     rounds = [r for r in task_rounds(tx, tid) if r.get("review_kind") == "design"]
     if rounds:
         r = rounds[-1]
-        method = [f for f in open_findings(r) if f["category"] == "method"]
-        severe = [f for f in open_findings(r) if f["severity"] in ("medium", "high")]
-        lines.append(f"review     {r['id']} {r['status']} · method {len(method)} open · {len(severe)} medium+ open"
+        issues = open_issues(r)  # medium or high: what asks for something; low findings are notes
+        method = [f for f in issues if f["category"] == "method"]
+        lines.append(f"review     {r['id']} {r['status']} · {len(issues)} open (medium+), {len(method)} of them method"
+                     + (f" · {len(open_notes(r))} low note(s)" if open_notes(r) else "")
                      + (f" · {len(blocking(r))} blocking" if blocking(r) else ""))
     elif task.get("fast_lane"):  # older records: the fast lane was removed (2026-11-27 design 8.1)
         lines.append("review     fast lane (an older record): the last passed review of this experiment covered it")

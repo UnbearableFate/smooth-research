@@ -14,7 +14,7 @@ from .cards import bug_reports_line, card
 from .flags import line as flagline, open_flags
 from .project import constraint_tiers
 from .research import brief, task_design, task_experiment, tree_lines
-from .reviews import blocking, open_findings, per_round, round_ended, target_text, task_rounds
+from .reviews import blocking, open_issues, open_notes, per_round, round_ended, target_text, task_rounds
 from .roles import Actor, parse, task_of
 from .schema import TASK_DONE
 from .store import Store, Tx
@@ -264,7 +264,8 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
     if t["kind"] == "prep":
         atts = [f"{a['id']} {a['execution_state']}/{a['outcome']}" for r in tx.all("Run", task_id=t["id"])
                 for a in tx.all("Attempt", run_id=r["id"])]
-        rounds = [f"{r['id']} {r['status']} · {len(open_findings(r))} open" for r in task_rounds(tx, t["id"])]
+        rounds = [f"{r['id']} {r['status']} · {len(open_issues(r))} open"
+                  + (f" · {len(open_notes(r))} low note(s)" if open_notes(r) else "") for r in task_rounds(tx, t["id"])]
         return [("Preparation task card (handed to you)", _task_card(store, tx, t), False),
                 ("Attempts", atts, True), ("Review rounds", rounds, True), fetch]
     # hypothesis task
@@ -367,6 +368,7 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str]
             continue
         rounds.append(f"{r['id']} {r['status']} · review {len(r.get('passes') or [])} of {per_round(tx)}")
         rounds += [f"  F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:200]}"
+                   + ("" if f["severity"] in ("medium", "high") else " (a low note: you may skip it)")
                    for f in r.get("findings") or [] if f["status"] in ("open", "draft", "rejected", "disputed")]
     deps = [f"{d['id']} {tx.require(d['id'])['title']}: " + ", ".join(
         o["path"] if isinstance(o, dict) else o for o in tx.require(d["id"]).get("outputs") or [])
@@ -439,6 +441,15 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], 
                 if exp:
                     material.append(f"sealed design {exp['id']}@{exp['revision']} at "
                                     f"{(exp.get('design_commit') or '-')[:12]}: {exp['question']}")
+        # findings that ended rounds of this same draft left open: this round's verdict may take them back (F3)
+        from .reviews import earlier_round, finding_target, open_findings
+        left = [(o, f) for o in tx.all("Ticket") if o["kind"] == "review" and o.get("review_kind") == "conclusion"
+                and o["id"] != r["id"] and earlier_round(o, r) and o["status"] in ("passed", "closed")
+                for f in open_findings(o) if finding_target(o, f) == d["id"]]
+        if left:
+            material += ["open findings of earlier rounds of this draft (close one you checked with --close "
+                         "'[{\"ref\": \"RV-x#Fn\", \"status\": \"fixed|withdrawn\"}]'):"]
+            material += [f"  {o['id']}#F{f['n']} {f['category']}/{f['severity']}: {f['text'][:200]}" for o, f in left]
     elif kind == "tree":  # older records only
         material += tree_lines(tx)
     findings = [f"F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:200]}"
