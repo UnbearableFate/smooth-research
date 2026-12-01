@@ -1288,6 +1288,9 @@ def _main(args) -> int:
                             "; the next command that writes tries again")
     if store is not None and isinstance(result, dict) and (result.get("wake") or result.get("close")):
         result["notified"] = handoff(store, args, result)
+    upgraded = getattr(store, "upgraded", None) if store is not None and args.command != "hook" else None
+    if upgraded and isinstance(result, dict):
+        result = {**result, "upgraded": upgraded}  # --json says what the open did, the text says it below
     if args.command == "hook" or args.json:
         print(json.dumps(result, ensure_ascii=False, default=str, indent=None if args.command == "hook" else 1))
     else:
@@ -1296,7 +1299,7 @@ def _main(args) -> int:
             print(f"flag: [{f['code']}] {f['text']}")
         for w in [*(result.get("warnings") or []), *warnings]:
             print(f"warning: {w}")
-        for line in result.get("notified") or []:
+        for line in [*(result.get("notified") or []), *(upgrade.notes(store.project, upgraded) if upgraded else [])]:
             print(f"notice: {line}")
         for step in result.get("next") or []:
             print(f"next: {step}")

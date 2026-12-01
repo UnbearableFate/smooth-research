@@ -171,14 +171,15 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
             if exp:
                 tx.link("of_experiment", run_id, exp["id"])
         attempt = f"ATT-{run_id.split('-')[1]}-{index}"
+        namespace = tx.meta().get("project_id")  # every name it has on a resource carries it (compute.attempt_names)
         placed = {**res.record(), **({"git_url": clone} if clone else {}), **({"git_push": pushes} if pushes else {}),
-                  **compute.locations(store.project, res, commit, attempt, own)} if res else None
+                  **compute.locations(store.project, res, commit, attempt, own, namespace)} if res else None
         expected = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(timespec="seconds") \
             if minutes else None
         tx.create("Attempt", {"id": attempt, "run_id": run_id, "index": index, "request_id": request_id,
                               "execution_state": "prepared", "outcome": "unknown", "result_status": "absent",
                               "issues": [], "resource": placed, "expected_end": expected, "minutes": minutes,
-                              "submitted_by": actor.name})
+                              "submitted_by": actor.name, "namespace": namespace})
         tx.link("of_run", attempt, run_id)
         fl.write(tx, run_id)
         result = {"run": run_id, "attempt": attempt, "category": category, "deviates": bool(deviates)}

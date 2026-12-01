@@ -213,6 +213,20 @@ def same_source(last: str | None, current: str) -> bool:
     return bool(last) and last.split("-", 1)[0] == current.split("-", 1)[0]
 
 
+def notes(project, done: dict) -> list[str]:
+    """What a command that upgraded the records when it opened them tells (store.upgraded): the copy of the old ones,
+    and for a switch to the new records library what changes for the sessions and the observer that run on the older
+    plugin."""
+    out = [f"the records were upgraded from format {done['from']} to {done['to']} in place; the copy of the old "
+           f"database is {project.rel(done['backup'])}"]
+    if done.get("switched"):
+        out.append("the records now need LatticeDB 0.18, which the older plugins cannot open: the project runs on "
+                   "this plugin from now on (research/state/rl). A session of an older plugin forwards to it; an "
+                   "observer (rl watch) of an older plugin stops at its next beat, and rl resume starts a new one. "
+                   "Going back to the old plugin means restoring the copy (docs/configuration.md, Upgrading)")
+    return out
+
+
 def _stored_version(store: "Store") -> int | None:
     from .store import Tx
     with store._open(write=False) as db, db.read() as txn:

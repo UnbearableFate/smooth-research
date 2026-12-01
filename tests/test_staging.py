@@ -85,7 +85,10 @@ def test_an_attempt_records_its_layout_and_its_steps_stage_a_read_only_worktree(
     rec = placed(project, a)
     sha = git(store.project.root, "-C", str(flow.worktree(project, "T-0002")), "rev-parse", "HEAD")
     assert rec["layout"] == "worktree" and rec["source"] == f"{ws}/src/{sha}"
-    assert rec["repo"] == str(store.project.root) and rec["run_dir"] == f"{ws}/runs/{a}"
+    with project.read() as tx:  # the project's id is in the run directory: another project's attempt ATT-0001-1 has another
+        namespace = tx.meta()["project_id"]
+        assert tx.require(a, "Attempt")["namespace"] == namespace
+    assert rec["repo"] == str(store.project.root) and rec["run_dir"] == f"{ws}/runs/{namespace}/{a}"
     done = stage(rl, a)
     assert done.returncode == 0, done.stderr
     src = ws / "src" / sha
@@ -559,3 +562,19 @@ def test_a_worktree_added_after_the_record_was_forgotten_but_before_that_was_not
     git(store.project.root, "worktree", "add", "-q", "--detach", str(src), "HEAD")  # someone's, by hand
     assert sh(cleanup).returncode == 0
     assert subprocess.run(["git", "-C", str(src), "status", "--porcelain"], capture_output=True).returncode == 0
+
+
+def test_the_names_an_attempt_has_on_a_resource_carry_its_namespace_unless_it_has_none(project):
+    """Design 2026-12-01, E9: a namespaced attempt's claim and request key carry the project's id; an attempt of an
+    older rule keeps the names it was given."""
+    assert compute.attempt_names("ATT-0001-1", "1479b5c3dfb4") == ("1479b5c3dfb4-ATT-0001-1",
+                                                                  "sr:1479b5c3dfb4:ATT-0001-1")
+    assert compute.attempt_names("ATT-0001-1", None) == ("ATT-0001-1", "sr:ATT-0001-1")
+    from smooth_research.project import Resource
+    res = Resource("r", "remote", "h", "ssh", None, "shell", "/shared/ws")
+    old = compute.locations(project.project, res, "c" * 40, "ATT-0001-1")
+    new = compute.locations(project.project, res, "c" * 40, "ATT-0001-1", namespace="1479b5c3dfb4")
+    assert old["run_dir"] == "/shared/ws/runs/ATT-0001-1"
+    assert new["run_dir"] == "/shared/ws/runs/1479b5c3dfb4/ATT-0001-1"
+    assert compute.locations(project.project, Resource("l", "local"), None, "ATT-0001-1", namespace="x")["run_dir"] \
+        == "research/artifacts/ATT-0001-1"  # on this machine the run directory is the project's own

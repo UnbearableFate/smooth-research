@@ -468,7 +468,10 @@ class Store:
         elif version > SCHEMA_VERSION:
             self.newer = version
         elif not self.read_only and switch.unfinished(self.project):
-            migrate(self, timeout)  # a switch that stopped after its commit: the marker, the record (step 5)
+            try:
+                migrate(self, timeout)  # a switch that stopped after its commit: the marker, the record (step 5)
+            except OSError:
+                pass  # state files that cannot be written now (a read-only checkout): the next command tries again
         self._checked = True
 
     @contextmanager

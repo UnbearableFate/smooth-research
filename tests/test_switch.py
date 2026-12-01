@@ -162,6 +162,9 @@ def test_a_format_8_project_is_switched_with_a_backup_the_pin_and_the_marker(whi
     launch.write_pin(find_project(str(root)), old)
     done = run_cli(root, "status", rl=new)
     assert done.returncode == 0, done.stderr
+    # the command that opened the records says what it did, and what changes for older sessions and observers
+    assert "notice: the records were upgraded from format 8 to 9 in place; the copy of the old database is " in done.stdout
+    assert "an observer (rl watch) of an older plugin stops at its next beat, and rl resume starts a new one" in done.stdout
     state = root / "research/state"
     # the records are format 9 with the project's identity, the pin and the marker are the new build's
     m = meta(root)

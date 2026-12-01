@@ -158,8 +158,20 @@ def _attempt_facts(store: Store, attempt: str) -> tuple[dict, str | None, str]:
 PLACED = ("layout", "source", "project", "run_dir", "snapshot", "repo", "checkout")  # what an attempt keeps of where
 
 
+def attempt_names(att: str, namespace: str | None) -> tuple[str, str]:
+    """(the name an attempt's claim on a staged source goes by (<source>.users/<name>), the key its job request is
+    submitted under) on a resource that other projects may share (design 2026-12-01, E9). An attempt registered by a
+    project of this version carries that project's id as its namespace, and every name it has on a resource carries
+    it: two projects whose attempts are numbered alike do not meet. An attempt without a namespace was registered by
+    an older rule and keeps the names it was given: the claim is its id, the key sr:<attempt>, the run directory
+    <workspace>/runs/<attempt>; a run directory that was recorded is read as recorded."""
+    if namespace:
+        return f"{namespace}-{att}", f"sr:{namespace}:{att}"
+    return att, f"sr:{att}"
+
+
 def locations(project: Project, res: Resource, commit: str | None, attempt: str | None,
-              task_worktree: str | None = None) -> dict:
+              task_worktree: str | None = None, namespace: str | None = None) -> dict:
     """Where the code and the outputs of an attempt are on the resource (planned, not checked), and how the code gets
     there (layout, design 2026-11-30 bugfix 010-012, 4.2): checkout (this machine: the caller's checkout), worktree
     (a detached worktree <ws>/src/<commit> made from repo, which is <ws>/repo.git on a host or the project's own
@@ -180,7 +192,7 @@ def locations(project: Project, res: Resource, commit: str | None, attempt: str 
     else:
         layout, source = "snapshot", f"{res.workspace}/snapshots/{sha}"
     out = {"layout": layout, "source": source, "project": source if sub == "." else f"{source}/{sub}",
-           "run_dir": f"{res.workspace}/runs/{att}"}
+           "run_dir": f"{res.workspace}/runs/{namespace + '/' if namespace else ''}{att}"}
     if layout == "snapshot":
         out["snapshot"] = source
     if layout == "worktree":
