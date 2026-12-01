@@ -14,7 +14,7 @@ record (flags.py).
 
 from __future__ import annotations
 
-import shutil
+from dataclasses import replace
 from pathlib import Path
 
 from . import documents, gitops, labels, roles
@@ -25,7 +25,7 @@ from .roles import Actor, need
 from .schema import ENUMS, LINKABLE, RELATIONS
 from .store import Store, Tx, _sort_key, label_of
 from .upgrade import environment
-from .util import RLError, digest_file, now_utc
+from .util import RLError, atomic_write, digest_file, now_utc
 
 DEFAULT_PYTHON = "3.13"  # of the project's environment; bin/rl makes it before init (rl init --python)
 VERDICTS = ("supported", "challenged", "inconclusive")
@@ -117,21 +117,23 @@ def start_project(project: Project, plan: str | None = None, title: str | None =
         if held and held != digest_file(source):
             raise RLError("CONFLICT", f"the project already holds a different plan ({sealed or 'not sealed'}); a new "
                                       "direction comes as another document: rl tree prompt --from <document>")
-        if snapshot.resolve() != source:
-            snapshot.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, snapshot)
-        prep = documents.prepare(project, snapshot, "plan")
+        # sealed from this call's own file, as docs/plan.md: the call that registers the plan, under the lock, is the one
+        # that writes the visible snapshot, and what it writes is the object it sealed (a start that is refused, or that
+        # lost the race to another plan, leaves the plan as it is)
+        prep = replace(documents.prepare(project, source, "plan"), source_path=project.rel(snapshot))
     with store.write() as tx:
         held = tx.meta().get("plan_ref")  # the project may hold a plan by now (another start made the records meanwhile)
         if prep and held:
             sealed = tx.require(held, "DocRevision")["digest"]
-            if sealed != digest_file(source):  # this start's own file, not what the shared snapshot holds now
+            if sealed != prep.digest:
                 raise RLError("CONFLICT", f"the project already holds a different plan ({held}); a new direction comes "
                                           "as another document: rl tree prompt --from <document>")
         plan_ref = held if prep and held else documents.register(tx, prep, documents.PROJECT) if prep else \
             tx.meta().get("plan_ref")
         if prep and not held:
             tx.set_meta(plan_ref=plan_ref, plan_source=str(Path(plan).expanduser().resolve()))
+            if project.plan_path.resolve() != source:
+                atomic_write(project.plan_path, project.abs(prep.object_path).read_bytes())
         tx.event("project.init" if created else "project.reinit", None, f"plan {plan_ref}; {env_line}")
     warn = [] if not plan or str(plan).lower().endswith((".md", ".markdown")) else \
         [f"{plan} is not a Markdown file: it was sealed as it is"]

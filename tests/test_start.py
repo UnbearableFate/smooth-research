@@ -116,3 +116,44 @@ def test_a_project_directory_that_git_ignores_is_said_so(tmp_path):
     said = _commit_all(parent / "proj")
     assert said.startswith("not committed: git ignores the project directory")
     assert git(parent, "log", "--oneline").count("\n") == 0  # still the one commit
+
+
+def test_init_expands_a_home_directory_in_its_dir_as_bin_rl_does(rl, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert rl("init", "--dir=~/p")[0] == 0  # not expanded by any shell: written as one argument
+    assert (tmp_path / "p" / "smooth-research.yaml").is_file() and not (tmp_path / "~").exists()
+
+
+def test_two_different_plans_started_at_once_leave_the_plan_of_the_one_that_registered_it(tmp_path, monkeypatch):
+    """Review 1 round 3, new high 1: the start that loses the race to another plan changes nothing visible; the object
+    sealed, the plan source and docs/plan.md are all the winner's."""
+    from smooth_research import documents, research
+    from smooth_research.project import Project, load_config
+    from smooth_research.util import RLError
+    root = tmp_path / "p"
+    root.mkdir()
+    (tmp_path / "A.md").write_text("# plan A\n")
+    (tmp_path / "B.md").write_text("# plan B\n")
+    research.init_config(root)
+    project = Project(root.resolve(), load_config(root.resolve()))
+    real, ran = documents.prepare, []
+
+    def prepare_after_a_won(project_, path, doc_type):  # B has read its file and checked: A starts and finishes
+        if not ran:
+            ran.append(1)
+            research.start_project(Project(root.resolve(), load_config(root.resolve())), str(tmp_path / "A.md"))
+        return real(project_, path, doc_type)
+    monkeypatch.setattr(documents, "prepare", prepare_after_a_won)
+    with pytest.raises(RLError) as exc:
+        research.start_project(project, str(tmp_path / "B.md"))
+    assert exc.value.code == "CONFLICT" and "different plan" in exc.value.message
+    assert (root / "docs" / "plan.md").read_text() == "# plan A\n"  # the loser did not touch what is visible
+    from smooth_research.store import Store
+    with Store(project, "test").read() as tx:
+        meta = tx.meta()
+        rev = tx.require(meta["plan_ref"])
+    assert meta["plan_source"] == str(tmp_path / "A.md")
+    assert (root / rev["object_path"]).read_text() == "# plan A\n"
+    # the same plan started again by another process is the same project, as before
+    research.start_project(project, str(tmp_path / "A.md"))

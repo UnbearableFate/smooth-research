@@ -248,10 +248,11 @@ def begin(store, version: int, data_version: int | None = None) -> dict:
     if record is None:
         info = pin_info(project)
         record = {"started": now_utc(), "from_schema": version, "backup": project.rel(plan_backup(project, version)),
-                  **info, "target": rl, "target_build": build}
+                  **info, "target": rl, "target_build": build, "format": RECORDS_FORMAT}
         write_record(project, record)  # the first durable step: the intention, with the name of the directory it goes to
     else:
-        record = {**record, "target": rl, "target_build": build, "resumed": int(record.get("resumed") or 0) + 1}
+        record = {**record, "target": rl, "target_build": build, "format": RECORDS_FORMAT,
+                  "resumed": int(record.get("resumed") or 0) + 1}
     manifest = backup_manifest(project, record.get("backup"))
     if manifest is None or (data_version is not None and manifest.get("data_version") != data_version):
         if manifest is not None:  # whole, but of records that have moved on: kept, and said; the new copy is named first

@@ -160,23 +160,30 @@ quoted() {  # each argument shell-quoted: eval "set -- $(quoted "$@")"
   for q_a in "$@"; do printf "'%s' " "$(printf '%s' "$q_a" | sed "s/'/'\\\\''/g")"; done
 }
 
-command_first_args() {  # the arguments with the command word first and the rest as they were, quoted for eval: the older
-  # bin/rl (0.7.0) reads init, hook and usage by their being the first argument (rl --json init --dir X is not init to it)
+command_first_args() {  # the arguments with the command word first (and, for hook and usage, the word after it: rl hook
+  # session-start, rl usage statusline) and the rest as they were, quoted for eval: the older bin/rl (0.7.0) reads
+  # init, hook and usage by their being the first arguments (rl --json init --dir X is not init to it). With --read-only
+  # they stay as they are: that option is read before the command only, and what the older bin/rl does with it there
+  # is what it always did
   cf_word=$(subcommand "$@") || { quoted "$@"; return; }
-  if [ "$1" = "$cf_word" ]; then quoted "$@"; return; fi
-  cf_skip=0 cf_taken=0 cf_n=$#
+  if flag --read-only "$@"; then quoted "$@"; return; fi
+  cf_sub=
+  case $cf_word in hook|usage) cf_sub=$(after_command "$@" || true) ;; esac
+  if [ "$1" = "$cf_word" ] && { [ -z "$cf_sub" ] || [ "${2-}" = "$cf_sub" ]; }; then quoted "$@"; return; fi
+  cf_skip=0 cf_need=1 cf_n=$#
+  [ -n "$cf_sub" ] && cf_need=2
   while [ "$cf_n" -gt 0 ]; do
     cf_a=$1
     shift
     cf_n=$((cf_n - 1))
     if [ "$cf_skip" = 1 ]; then cf_skip=0; set -- "$@" "$cf_a"; continue; fi
     case $cf_a in
-      --project|--as) cf_skip=1; set -- "$@" "$cf_a" ;;
+      --project|--as|--host) cf_skip=1; set -- "$@" "$cf_a" ;;
       -*) set -- "$@" "$cf_a" ;;
-      *) if [ "$cf_taken" = 0 ]; then cf_taken=1; else set -- "$@" "$cf_a"; fi ;;
+      *) if [ "$cf_need" -gt 0 ]; then cf_need=$((cf_need - 1)); else set -- "$@" "$cf_a"; fi ;;
     esac
   done
-  quoted "$cf_word" "$@"
+  quoted "$cf_word" ${cf_sub:+"$cf_sub"} "$@"
 }
 
 forwardable() {  # every command goes to the rl the project chose, except the ones that choose it or make it: rl
@@ -190,14 +197,31 @@ forwardable() {  # every command goes to the rl the project chose, except the on
   return 0
 }
 
+format_of() {  # the storage format a bin/rl writes (its records_format= line; none: 1)
+  fo=$(sed -n 's/^records_format=\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | sed -n 1p) || fo=
+  printf '%s\n' "${fo:-1}"
+}
+
+format_needed() {  # the storage format a bin/rl must write to open the project in $1: the records' (research/state/
+  # rl-format, none: 1), and while a switch of them is under way the one it goes to (its record says), however far it got
+  fn=$(sed -n '1s/^\([0-9][0-9]*\).*/\1/p' "$1/research/state/rl-format" 2>/dev/null) || fn=
+  if [ -e "$1/research/state/switch.json" ]; then
+    fj=$(sed -n 's/^ *"format": *\([0-9][0-9]*\),\{0,1\}$/\1/p' "$1/research/state/switch.json" 2>/dev/null | sed -n 1p)
+    if [ "${fj:-2}" -gt "${fn:-1}" ]; then fn=${fj:-2}; fi
+  fi
+  printf '%s\n' "${fn:-1}"
+}
+
 pinned_rl() {  # the bin/rl the project of this command chose (research/state/rl), when it is a plugin's bin/rl:
   # executable, with its package where bin/rl looks for it (the directory above bin/ holds pyproject.toml, else
   # the one above that, as in a source checkout's plugin/), and one that writes the storage format the records are in
   # (research/state/rl-format, none: 1; the pin's records_format= line, none: 1): an older one cannot open them
   pp=$(find_project "$@") || return 1
   if [ -e "$pp/research/state/switch.json" ]; then  # a switch of the records is under way: the rl that goes on with it is
-    pin=$(sed -n 's/^ *"target": *"\(.*\)",\{0,1\}$/\1/p' "$pp/research/state/switch.json" 2>/dev/null | sed -n 1p)  # the one
-  else  # that started it (its target), whatever else the project or the host has
+    # the one that started it (its target, a JSON string: \" and \\ undone), whatever else the project or the host has
+    pin=$(sed -n 's/^ *"target": *"\(.*\)",\{0,1\}$/\1/p' "$pp/research/state/switch.json" 2>/dev/null | sed -n 1p |
+          sed 's/\\\(["\\]\)/\1/g')
+  else
     pin=$(sed -n 1p "$pp/research/state/rl" 2>/dev/null) || return 1
   fi
   [ -n "$pin" ] && [ -f "$pin" ] && [ -x "$pin" ] || return 1
@@ -205,9 +229,7 @@ pinned_rl() {  # the bin/rl the project of this command chose (research/state/rl
   pk=$pr
   [ -f "$pk/pyproject.toml" ] || pk=$(dirname -- "$pr")
   [ -f "$pk/src/smooth_research/cli.py" ] || return 1
-  want=$(sed -n '1s/^\([0-9][0-9]*\).*/\1/p' "$pp/research/state/rl-format" 2>/dev/null) || want=
-  has=$(sed -n 's/^records_format=\([0-9][0-9]*\).*/\1/p' "$pin" 2>/dev/null | sed -n 1p) || has=
-  [ "${has:-1}" -ge "${want:-1}" ] || return 1
+  [ "$(format_of "$pin")" -ge "$(format_needed "$pp")" ] || return 1
   printf '%s\n' "$pin"
 }
 # <<< finding the project and its rl
@@ -471,17 +493,19 @@ if [ -z "\${SMOOTH_RESEARCH_FORWARDED_FROM-}" ] && forwardable "\$@" && pin=\$(p
   case \$(subcommand "\$@" || true) in init|hook|usage) eval "set -- \$(command_first_args "\$@")" ;; esac
   exec "\$pin" "\$@"
 fi
+fp=\$(find_project "\$@" 2>/dev/null) && need=\$(format_needed "\$fp") || need=1
+fits() { [ "\$(format_of "\$1")" -ge "\$need" ]; }  # an rl that writes the format the records are in (or are going to)
 claude="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/plugins/installed_plugins.json"
 if [ -f "\$claude" ]; then
   found=\$(sed -n 's/.*"installPath": *"\([^"]*\/smooth-research\/[^"]*\)".*/\1/p' "\$claude" | while IFS= read -r p; do
-    if [ -x "\$p/bin/rl" ]; then printf '%s\n' "\$p/bin/rl"; break; fi
+    if [ -x "\$p/bin/rl" ] && fits "\$p/bin/rl"; then printf '%s\n' "\$p/bin/rl"; break; fi
   done)
   [ -n "\$found" ] && exec "\$found" "\$@"
 fi
 codex="\${CODEX_HOME:-\$HOME/.codex}/plugins/cache/smooth-research/smooth-research"
 if [ -d "\$codex" ]; then
   found=\$(ls -1 "\$codex" 2>/dev/null | sort -V | while IFS= read -r v; do
-    [ -x "\$codex/\$v/bin/rl" ] && printf '%s\n' "\$codex/\$v/bin/rl"
+    [ -x "\$codex/\$v/bin/rl" ] && fits "\$codex/\$v/bin/rl" && printf '%s\n' "\$codex/\$v/bin/rl"
   done | tail -n 1)
   [ -n "\$found" ] && exec "\$found" "\$@"
 fi
@@ -600,7 +624,7 @@ if project_env_allowed; then
         if plugin_ready; then
           use_plugin=1
         elif sibling=$(sibling_env); then
-          ( plugin_env auto >/dev/null 2>&1 & ) >/dev/null 2>&1
+          if ! flag --read-only "$@"; then ( plugin_env auto >/dev/null 2>&1 & ) >/dev/null 2>&1; fi
           exec "$sibling/bin/rl" "$@"
         else
           if [ "$event" = session-start ]; then
@@ -628,8 +652,11 @@ fi
 
 if ! plugin_ready; then
   case $cmd in
-    hook)  # never block or break the host session: build in the background, say so (at session start only)
-      ( plugin_env auto >/dev/null 2>&1 & ) >/dev/null 2>&1
+    hook)  # never block or break the host session: the ready environment of another build of this source (the other host's
+      # one: the same code) runs it, a project of no environment of its own (a restored one) included; this plugin's own is
+      # built in the background (not with --read-only: that changes nothing), and the session start says so
+      if ! flag --read-only "$@"; then ( plugin_env auto >/dev/null 2>&1 & ) >/dev/null 2>&1; fi
+      if sibling=$(sibling_env); then exec "$sibling/bin/rl" "$@"; fi
       if [ "$event" = session-start ]; then
         printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Smooth Research plugin: the CLI environment of this plugin version is being built in the background; the first %s command waits for it (needs uv; %s setup rebuilds it). Then read the session notes with %s status."}}\n' "$here/rl" "$here/rl" "$here/rl"
       else

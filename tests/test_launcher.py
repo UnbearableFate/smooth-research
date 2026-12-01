@@ -541,3 +541,78 @@ def test_a_hook_runs_on_the_other_hosts_environment_of_the_same_source_while_its
     while time.monotonic() < deadline and not (lab.home / "env-ffff-claude" / ".ready").exists():
         time.sleep(0.05)
     assert (lab.home / "env-ffff-claude" / ".ready").exists()  # and its own is being built in the background
+
+
+# -- review point 1, round 3 ---------------------------------------------------------------------------------------
+
+
+def test_a_switch_record_names_its_target_as_json_says_it_and_the_target_must_write_the_format_it_goes_to(lab):
+    """The record is a JSON file: a target whose path has a quote or a character outside ASCII is read back as it was
+    written, and a target that is an older build now (a checkout switched back to the old code) is not the rl that
+    goes on with the switch."""
+    odd = lab.plugin('starter "q" 版本', "ssss-1")
+    other = lab.plugin("other", "oooo-2")
+    lab.records()
+    (lab.project / "research/state/rl").write_text(other + "\n")
+    journal = lab.project / "research/state/switch.json"
+    journal.write_text(json.dumps({"backup": "x", "pin": other, "target": odd, "target_build": "ssss-1", "format": 2},
+                                  indent=1, sort_keys=True, ensure_ascii=False))
+    _, [ran] = lab.run(other, "status")
+    assert ran["rl"] == odd  # forwarded to the one that started the switch, the path as it is
+    Path(odd).write_text(Path(odd).read_text().replace("records_format=2", "records_format=1"))  # now an older code
+    _, [ran] = lab.run(other, "status")
+    assert ran["rl"] == other and ran["arrived"] == ""  # not forwarded to it: this one goes on with the switch
+
+
+def test_the_path_link_does_not_run_an_installed_plugin_that_cannot_open_the_records_it_is_for(lab, tmp_path):
+    writer, old = lab.plugin("writer", "wwww-1"), old_launcher(lab, "claude-cache/smooth-research/0.5.0", "oooo-1")
+    lab.records(marker=2)
+    lab.env["CLAUDE_CONFIG_DIR"] = str(tmp_path / "claude")
+    (tmp_path / "claude" / "plugins").mkdir(parents=True)
+    (tmp_path / "claude" / "plugins" / "installed_plugins.json").write_text(json.dumps(
+        {"plugins": {"smooth-research@x": [{"installPath": str(Path(old).parent.parent)}]}}))
+    bin_dir = tmp_path / "bin"
+    env = {"SMOOTH_RESEARCH_BIN": str(bin_dir)}
+    assert lab.run(writer, "setup", "--link", **env)[0].returncode == 0
+    lab.pin("/nowhere/bin/rl")  # the project's choice is gone: the link looks among the installed plugins
+    _, [ran] = lab.run(str(bin_dir / "rl"), "status", **env)
+    assert ran["rl"] == writer  # the installed one writes format 1 and the records are in 2: not it
+
+
+def test_global_options_stay_where_they_were_when_the_older_launcher_has_no_other_place_for_them(lab):
+    this, old = lab.plugin("this", "nnnn-1"), old_launcher(lab, "old", "oooo-1")
+    lab.fake_uv()
+    lab.records()
+    lab.pin(old)
+    cases = {
+        ("--read-only", "usage", "statusline"): ["--read-only", "usage", "statusline"],  # read before the command only
+        ("--json", "usage", "statusline"): ["usage", "statusline", "--json"],  # the cold status line is found by its words
+        ("--project", str(lab.project), "hook", "--host", "claude", "stop"):
+            ["hook", "stop", "--project", str(lab.project), "--host", "claude"],
+    }
+    for args, expected in cases.items():
+        _, [ran] = lab.run(this, *args)
+        assert ran["rl"] == old and ran["args"] == expected, (args, ran["args"])
+
+
+def test_a_project_without_an_environment_of_its_own_gets_its_first_hook_on_the_other_hosts_environment(lab):
+    """Review 1 round 3, high 4: a restored project has no pyproject.toml of its own; its first hook from the host whose
+    plugin environment is not built binds the session like any other."""
+    claude, codex = lab.plugin("claude", "ffff-claude"), lab.plugin("codex", "ffff-codex")
+    lab.fake_uv()
+    shutil.rmtree(lab.home / "env-ffff-claude")
+    lab.records(marker=2)  # no lab.own_env(): no pyproject.toml, no .venv
+    lab.pin(codex)
+    event = json.dumps({"cwd": str(lab.project), "session_id": "conv-restored"})
+    done, lines = lab.run(claude, "hook", "session-start", "--host", "claude", stdin=event)
+    assert done.returncode == 0 and where(lines) == "plugin" and lines[0]["stdin"] == event
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (lab.home / "env-ffff-claude" / ".ready").exists():
+        time.sleep(0.05)
+    assert (lab.home / "env-ffff-claude" / ".ready").exists()  # its own environment is being built meanwhile
+    shutil.rmtree(lab.home / "env-ffff-claude")
+    calls = len(lab.uv_calls())
+    done, lines = lab.run(claude, "--read-only", "hook", "stop", "--host", "claude", stdin="{}")
+    assert where(lines) == "plugin"
+    time.sleep(0.5)
+    assert len(lab.uv_calls()) == calls and not (lab.home / "env-ffff-claude").exists()  # --read-only: nothing is built

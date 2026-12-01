@@ -95,7 +95,7 @@ def L(value) -> list[str]:
 
 
 def cmd_init(args):
-    return research.init_config(Path(args.dir or "."))
+    return research.init_config(Path(args.dir or ".").expanduser())  # as bin/rl reads it: ~ is the home directory
 
 
 def _commit_all(root: Path) -> str:
