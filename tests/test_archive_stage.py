@@ -70,7 +70,7 @@ def test_the_second_publisher_of_one_commit_does_not_publish_an_empty_directory_
     assert slow.returncode == 0, err
     assert b"already staged" in out and b"the same files as this commit" in out
     assert (snap / "src/avg/sim.py").read_text() == "def error(): pass\n" and (snap / "README.md").is_file()
-    assert snapshots(ws) == [SHA, f"{SHA}.ok"]  # nobody left a directory of their own
+    assert snapshots(ws) == [SHA]  # nobody left a directory of their own, and no note of an earlier time
     c = run(ssh_script(ws), sent(whole))  # a reader of the staged commit: nothing to do
     assert c.returncode == 0 and b"already staged" in c.stdout
     assert not (snap / "README.md").stat().st_mode & 0o222  # read-only, as before
@@ -86,16 +86,16 @@ def test_a_directory_that_is_there_without_the_project_is_put_aside_and_replaced
     assert not list(aside.iterdir())  # what was there is kept, not deleted
 
 
-def test_a_directory_that_holds_the_files_of_the_commit_is_used_and_noted(tmp_path):
+def test_a_directory_that_holds_the_files_of_the_commit_is_used(tmp_path):
     ws = tmp_path / "ws"
     files = {"proj/x": "x\n", "README": "r\n"}
     snap = ws / "snapshots" / SHA
-    for name, text in files.items():  # staged by an earlier build: the files, read-only, and no note
+    for name, text in files.items():  # staged by an earlier build: the files, read-only
         (snap / name).parent.mkdir(parents=True, exist_ok=True)
         (snap / name).write_text(text)
     subprocess.run(["chmod", "-R", "a-w", str(snap)], check=True)
     done = run(ssh_script(ws, "proj"), sent(tar_bytes(files)))
-    assert done.returncode == 0 and b"already staged" in done.stdout and (ws / "snapshots" / f"{SHA}.ok").exists()
+    assert done.returncode == 0 and b"already staged" in done.stdout
     assert not [p for p in (ws / "snapshots").iterdir() if ".incomplete." in p.name]
     # the same names and as many files, but a file written short (an earlier build's publisher stopped in it): replaced
     short = tmp_path / "ws2"
@@ -182,7 +182,7 @@ def test_the_upload_variant_extracts_its_own_file_and_removes_it_whatever_happen
     assert failed.returncode == 1 and not cut.exists()  # it failed, and its upload is not left on the host
     assert not (ws / "snapshots" / sha_b).exists() and not [p for p in (ws / "snapshots").iterdir() if p.name.startswith(".")]
     already = ws / "snapshots" / f"{SHA}.444-4.tar"  # staged already: the upload of a later run goes too
-    already.write_bytes(tar_bytes({"README.md": "x\n"}))
+    already.write_bytes(tar_bytes({"README.md": "mine\n"}))  # the same commit: the same files
     again = subprocess.run(["sh", "-c", "set -eu\n" + compute.snapshot_script(str(ws), SHA, "", "file", tar=str(already))],
                            capture_output=True, timeout=30)
     assert again.returncode == 0 and b"already staged" in again.stdout and not already.exists()
@@ -232,7 +232,7 @@ def test_the_printed_ssh_command_stages_a_real_commit_through_the_layers_of_quot
     env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
     done = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=60, env=env)
     assert done.returncode == 0 and "staged:" in done.stdout, (done.stdout, done.stderr)
-    assert (ws / "snapshots" / sha / "proj" / "a.py").read_text() == "proj/a.py\n" and (ws / "snapshots" / f"{sha}.ok").exists()
+    assert (ws / "snapshots" / sha / "proj" / "a.py").read_text() == "proj/a.py\n"
     again = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=60, env=env)
     assert again.returncode == 0 and "already staged" in again.stdout, (again.stdout, again.stderr)
 
@@ -384,3 +384,43 @@ def test_a_producer_that_fails_sends_nothing_and_two_that_meet_each_make_their_o
     assert (ws / "snapshots" / sha / "proj" / "z.dat").read_text() == "z\n"
     cache = repo / "research" / "artifacts" / "snapshots" / f"{sha}.archive.tar"  # (the project of steps_of is the repo)
     assert cache.is_file() and not list(cache.parent.glob("*.part.*"))
+
+
+
+def test_a_tree_with_a_link_to_what_is_only_on_the_compute_side_is_the_same_tree_for_the_second_publisher(tmp_path):
+    """The archive of a commit holds `corpus -> ../datasets/installed-on-worker`; the host that stages it does not have the
+    target. Two whole publishers: the second one finds the same files (a link is compared by its value, never followed)
+    and leaves the tree a reader is using where it is."""
+    ws = tmp_path / "ws"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        data = b"print(1)\n"
+        info = tarfile.TarInfo("model.py")
+        info.size = len(data)
+        t.addfile(info, io.BytesIO(data))
+        link = tarfile.TarInfo("corpus")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../datasets/installed-on-worker"
+        t.addfile(link)
+    whole = buf.getvalue()
+    first = run(ssh_script(ws), sent(whole))
+    assert first.returncode == 0 and b"staged:" in first.stdout, first.stderr
+    inode = (ws / "snapshots" / SHA).stat().st_ino
+    second = run(ssh_script(ws), sent(whole))
+    assert second.returncode == 0 and b"already staged" in second.stdout, second.stderr
+    assert snapshots(ws) == [SHA] and (ws / "snapshots" / SHA).stat().st_ino == inode  # nobody moved it
+
+
+def test_a_tree_that_cannot_be_compared_is_kept_and_nothing_is_staged(tmp_path):
+    ws = tmp_path / "ws"
+    snap = ws / "snapshots" / SHA
+    (snap / "dir").mkdir(parents=True)
+    (snap / "dir" / "a").write_text("a\n")
+    (snap / "b").write_text("b\n")
+    os.chmod(snap / "dir", 0)  # a directory that cannot be read: the comparison has no answer
+    try:
+        done = run(ssh_script(ws), sent(tar_bytes({"dir/a": "a\n", "b": "b\n"})))
+    finally:
+        os.chmod(snap / "dir", 0o755)
+    assert done.returncode == 1 and b"cannot be compared" in done.stderr, (done.stdout, done.stderr)
+    assert snapshots(ws) == [SHA] and (snap / "b").exists()  # what is published is where it was, whole

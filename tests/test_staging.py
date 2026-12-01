@@ -548,7 +548,8 @@ def test_a_removal_step_that_fails_keeps_the_marker_and_the_stage(project, rl, s
 def test_a_repository_that_cannot_be_read_keeps_the_removal_marked_until_it_can(project, rl, shared):
     store, _ = shared
     _, src, cleanup = _interrupted_removal(project, rl, "emptied")
-    unreadable = cleanup.replace('common=$(git -C "$repo" rev-parse', 'common=$(false "$repo" rev-parse')
+    unreadable = cleanup.replace('common=$(git -C "$r" rev-parse', 'common=$(false "$r" rev-parse')
+    assert unreadable != cleanup  # (the patched line is there)
     kept = sh(unreadable)
     assert kept.returncode != 0 and "cannot read" in kept.stderr and Path(f"{src}.staging").exists()
     assert sh(cleanup).returncode == 0

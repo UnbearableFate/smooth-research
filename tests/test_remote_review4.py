@@ -256,13 +256,45 @@ def test_a_stage_another_project_removed_leaves_no_record_in_the_way_of_staging_
     kept = sh(compute.cleanup_script(where_b, sha))
     assert src.exists() and "kept" in kept.stdout
     (Path(f"{src}.users") / "b-use").unlink()
-    gone = sh(compute.cleanup_script(where_b, sha))  # B, the last, removes it: its own repository has no record of it
+    gone = sh(compute.cleanup_script(where_b, sha))  # B, the last, removes it, and the record in the repository that made it
     assert gone.returncode == 0 and not src.exists(), gone.stderr
     listed = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=project.project.root, capture_output=True,
                             text=True).stdout
-    assert f"worktree {src}" in listed and "prunable" in listed  # A's repository still names it
+    assert f"worktree {src}" not in listed  # A's repository does not name it any more
     again = stage(rl, a)  # A stages the same commit again: the first try is the one that works
     assert again.returncode == 0 and src.exists(), again.stderr
+
+
+def test_a_stage_that_is_not_in_sight_for_a_while_keeps_its_record_in_git_and_a_locked_one_is_never_forgotten(
+        project, rl, shared, tmp_path):
+    store, ws = shared
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    src = Path(placed(project, a)["source"])
+    sha = src.name
+    moved = tmp_path / "ws-aside"
+    ws.rename(moved)  # the workspace is somewhere else for a while (a mount that was switched, a directory that was moved)
+    ws.mkdir()
+    b = register(rl, "b")
+    second = stage(rl, b)  # another job stages the same commit on the empty path: git says the path is registered
+    assert second.returncode != 0
+    moved_src = moved / "src" / sha
+    assert subprocess.run(["git", "-C", str(moved_src), "rev-parse", "HEAD"], capture_output=True).returncode == 0
+    import shutil
+    shutil.rmtree(ws)  # (what the failed try left in the empty path)
+    moved.rename(ws)
+    assert subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True).returncode == 0  # still a worktree
+    # a record git was told to keep is kept when the last use is gone and the directory is removed
+    subprocess.run(["git", "worktree", "lock", "--reason", "on a removable disk", str(src)], cwd=project.project.root,
+                   check=True, capture_output=True)
+    for att in (a,):
+        (Path(f"{src}.users") / placed(project, att)["claim"]).unlink(missing_ok=True)
+    where = {"source": str(src), "repo": str(project.project.root)}
+    done = sh(compute.cleanup_script(where, sha))
+    assert not src.exists(), done.stderr
+    listed = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=project.project.root, capture_output=True,
+                            text=True).stdout
+    assert f"worktree {src}" in listed and "locked" in listed  # kept: git was told to
 
 
 def test_a_run_with_no_resource_chosen_yet_is_checked_in_the_task_worktree_not_in_the_checkout_it_was_typed_in(
@@ -273,3 +305,11 @@ def test_a_run_with_no_resource_chosen_yet_is_checked_in_the_task_worktree_not_i
     args = ("run", "register", "--task", "T-0002", "--arm", "single", "--seed", 0, "--config", json.dumps({"k": 1}),
             "--minutes", 1, "--request-id")
     ok(rl(*args, "late-1", who=R))  # the resource is chosen later (rl compute steps <resource> --attempt): registered
+
+
+def test_a_module_path_with_a_double_quote_is_read_as_it_is_not_as_git_shows_it(tmp_path):
+    from smooth_research import gitops
+    repo = make_repo(tmp_path, submodule='Study "A"', init=False)
+    (repo / 'Study "A"' / "smoke.sh").write_text("exit 0\n")
+    assert source_check(repo, "--untracked-files=all") == "mismatch: files in a submodule that is not checked out"
+    assert gitops.source_state(repo).untracked == ['Study "A"/smoke.sh']  # the local check says the same

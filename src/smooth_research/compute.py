@@ -467,17 +467,23 @@ OWN = """own() {
   [ -d "$src" ] && [ ! -L "$src" ] && [ -f "$id" ] || return 1
   [ "$(ls -di "$src" | awk '{print $1}')" = "$(cat "$id")" ]
 }
-forget() {  # git's record of the worktree at $src (by the path it noted, as given or resolved), and no other
-  [ -e "$repo" ] || return 0  # (no repository left: nothing records it)
-  common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
-    echo "cannot read $repo now: git's record of $src is kept, and so is $mark; run this again" >&2; return 1; }
+forget() {  # git's record of the worktree at $src (by the path it noted, as given or resolved), and no other, in the
+  # repository this is run for and in the one that made the stage (noted beside it: another project's may have staged it);
+  # a record git was told to keep (a locked worktree), and one of a worktree that is there, stay
   base="$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")"
-  for d in "$common"/worktrees/*; do
-    [ -f "$d/gitdir" ] || continue
-    g=$(cat "$d/gitdir")
-    [ "$g" = "$src/.git" ] || [ "$g" = "$base/.git" ] || continue
-    [ ! -e "$g" ] || continue  # a worktree is there now (the stage was emptied first): its record is its own
-    rm -rf "$d" || return 1
+  made=$(sed -n 1p "$src.repo" 2>/dev/null || true)
+  for r in "$repo" "$made"; do
+    [ -n "$r" ] && [ -e "$r" ] || continue
+    common=$(git -C "$r" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
+      echo "cannot read $r now: git's record of $src is kept, and so is $mark; run this again" >&2; return 1; }
+    for d in "$common"/worktrees/*; do
+      [ -f "$d/gitdir" ] || continue
+      g=$(cat "$d/gitdir")
+      [ "$g" = "$src/.git" ] || [ "$g" = "$base/.git" ] || continue
+      [ ! -e "$g" ] || continue  # a worktree is there now (the stage was emptied first): its record is its own
+      [ ! -e "$d/locked" ] || continue
+      rm -rf "$d" || return 1
+    done
   done
   return 0
 }
@@ -501,7 +507,7 @@ remove_own() {  # the directory rl made (at $src, own() said so, or already move
     forget || return 1
     echo forgotten >> "$mark" || return 1
   fi
-  rm -f "$id" "$ready" "$mark" || return 1
+  rm -f "$id" "$ready" "$mark" "$src.repo" || return 1
   if [ -d "$gone" ]; then rmdir "$gone" || true; fi  # (an empty directory left by an interruption is harmless)
 }
 recover() {  # what an interrupted staging or removal left marked; 1 when what is at $src is kept
@@ -542,7 +548,7 @@ def stage_script(where: dict, sha: str, att: str | None) -> str:
               'for inspection" >&2; exit 1; fi\n'
               '  : > "$mark"\n'
               '  mkdir "$src"; ls -di "$src" | awk \'{print $1}\' > "$id"  # this directory is rl\'s from now on\n'
-              '  forget || exit 1  # a record of a worktree that was here before (another project removed it) is not in the way\n'
+              '  git -C "$repo" rev-parse --path-format=absolute --git-common-dir > "$src.repo"  # who made it (for its removal)\n'
               '  git -C "$repo" worktree add --detach "$src" "$sha"\n'
               '  git -C "$src" submodule update --init --recursive\n'
               '  chmod -R a-w "$src"\n'
@@ -624,9 +630,9 @@ def end_wrapper(att: str, run_dir: str, source: str, deliver: str | None = None,
 SOURCE_CHECK = """gl() {  # what is in the folders of the submodules of $1 that git does not see: one that is not checked out, whatever
   # is in its folder (a link included); one that is, the same in its own submodules
   tab=$(printf '\\t')
-  list=$(git -C "$1" -c core.quotePath=false ls-files --stage -- ':/') || { echo "?"; return; }
+  list=$(git -C "$1" ls-files --stage -z -- ':/' | tr '\\0' '\\n') || { echo "?"; return; }  # (-z: paths as they are)
   printf '%s\\n' "$list" | sed -n "s/^160000 [0-9a-f]* [0-9]*$tab//p" | while IFS= read -r p; do
-    if [ -e "$1/$p/.git" ]; then gl "$1/$p"; else find "$1/$p" ! -type d -print -quit 2>/dev/null; fi
+    if [ -e "$1/$p/.git" ]; then gl "$1/$p"; else find "$1/$p" ! -type d -print -quit 2>/dev/null || echo "?"; fi
   done
 }
 sc() {
@@ -760,13 +766,13 @@ def snapshot_script(ws: str, sha: str, sub: str, how: str, tar: str | None = Non
     nothing is published but what is whole: the archive comes whole (an ssh stream announces its length first, and the
     producer finished before it was sent; a file ends with its end marker), it is unpacked, the files found are as many as
     the archive lists, the project's directory is in it, and it is made read-only before it is renamed into place, never
-    after. A directory already there is used when it is the same files (diff -r against the candidate) and nothing in it is
-    writable; one that is not (an earlier build's, a cut-off unpack) is put aside and replaced. `<snap>.ok` notes a
-    verified one. Paths are values of variables, quoted once.
+    after. A directory already there is used when it holds the same files (the same names, types, contents and link
+    values; a link is not followed) and nothing in it is writable; one that holds other files (an earlier build's, a
+    cut-off unpack) is put aside and replaced; one that cannot be compared is kept as it is and nothing is staged.
+    Whether it is staged is judged each time, from the archive that is at hand: no note of an earlier time is trusted.
+    Paths are values of variables, quoted once.
     how: stream (the length, a line, then the archive come on the standard input), file (an upload, tar), local (produce, a
-    command that writes an archive to stdout, is run on this host). fetch: lines run before it is unpacked, not when it
-    is staged already."""
-    drain = "cat >/dev/null; " if how == "stream" else ""
+    command that writes an archive to stdout, is run on this host). fetch: lines run before it is unpacked."""
     receive = {"stream": ['IFS= read -r len; case "$len" in ""|*[!0-9]*) echo "no length was announced before the archive: '
                           'nothing staged" >&2; exit 1;; esac',
                           'head -c "$len" > "$tmp/.in.tar"; in="$tmp/.in.tar"',
@@ -776,11 +782,15 @@ def snapshot_script(ws: str, sha: str, sub: str, how: str, tar: str | None = Non
                "local": [f'{produce} > "$tmp/.in.tar"; in="$tmp/.in.tar"']}[how]
     marker = ['[ "$(tail -c 1024 "$in" | tr -d \'\\000\' | wc -c)" = 0 ] || { echo "the archive ended before its end '
               'marker (cut off): nothing staged" >&2; exit 1; }'] if how != "stream" else []
-    lines = [f"ws={_sh(ws)}; sha={sha}; sub={_sh(sub)}; up={_sh(tar or '')}; snap=\"$ws/snapshots/$sha\"; "
-             "ok=\"$snap.ok\"; tmp=",
+    # same A B: 0 when B holds the files of A (names, types, contents, link values), 1 when it does not, 2 when that cannot be told
+    same = ('same() { l1=$(cd "$1" && find . ! -type d) || return 2; l2=$(cd "$2" && find . ! -type d) || return 2; '
+            '[ "$(printf %s "$l1" | grep -c \'^\' || true)" = "$(printf %s "$l2" | grep -c \'^\' || true)" ] || return 1; '
+            'd=$(cd "$1" && find . ! -type d -exec sh -c \'b=$0; for f; do if [ -L "$f" ]; then [ -L "$b/$f" ] && '
+            '[ "$(readlink "$f")" = "$(readlink "$b/$f")" ] || echo "$f"; elif [ -f "$b/$f" ] && [ ! -L "$b/$f" ] && '
+            'cmp -s "$f" "$b/$f"; then :; else echo "$f"; fi; done\' "$2" {} +) || return 2; [ -z "$d" ]; }')
+    lines = [f"ws={_sh(ws)}; sha={sha}; sub={_sh(sub)}; up={_sh(tar or '')}; snap=\"$ws/snapshots/$sha\"; tmp=",
              "trap '[ -z \"$up\" ] || rm -f \"$up\"; [ -z \"$tmp\" ] || { chmod -R u+w \"$tmp\" 2>/dev/null; rm -rf \"$tmp\"; }' "
-             "EXIT", "trap 'exit 143' TERM", "trap 'exit 130' INT", "trap 'exit 129' HUP",
-             f'if [ -d "$snap/$sub" ] && [ -e "$ok" ]; then {drain}echo "already staged: $snap/$sub"; exit 0; fi']
+             "EXIT", "trap 'exit 143' TERM", "trap 'exit 130' INT", "trap 'exit 129' HUP", same]
     lines += [x for x in fetch.splitlines() if x]
     lines += ['mkdir -p "$ws/snapshots" "$ws/runs"',
               'tmp="$ws/snapshots/.$sha.partial.$$.$(date +%s)"; mkdir "$tmp"', *receive, *marker,
@@ -790,13 +800,15 @@ def snapshot_script(ws: str, sha: str, sub: str, how: str, tar: str | None = Non
               'unpacked is not the $n files the archive lists: nothing staged" >&2; exit 1; }',
               '[ -d "$tmp/$sub" ] || { echo "$sub is not in the archive of this commit: nothing staged" >&2; exit 1; }',
               'chmod -R a-w "$tmp"',
-              'if [ ! -e "$snap" ] && mv -T "$tmp" "$snap" 2>/dev/null; then tmp=; : > "$ok"; echo "staged: $snap"',
-              'elif [ -d "$snap/$sub" ] && diff -rq "$tmp" "$snap" >/dev/null 2>&1 && [ -z "$(find "$snap" ! -type l -perm '
-              '/222 -print -quit)" ]; then : > "$ok"; echo "already staged: $snap/$sub (the same files as this commit\'s)"',
-              'else aside="$snap.incomplete.$(date +%s)"; mv "$snap" "$aside" && mv -T "$tmp" "$snap" && tmp= && '
-              ': > "$ok" && echo "staged: $snap (what was there was not this commit\'s files, or was writable: kept as '
-              '$aside)" || { echo "could not publish $tmp as $snap" >&2; exit 1; }',
-              'fi']
+              'if [ ! -e "$snap" ] && mv -T "$tmp" "$snap" 2>/dev/null; then tmp=; echo "staged: $snap"; exit 0; fi',
+              'rc=0; same "$tmp" "$snap" || rc=$?',
+              '[ "$rc" != 2 ] || { echo "$snap cannot be compared with this archive: it is kept as it is, and nothing was '
+              'staged" >&2; exit 1; }',
+              'if [ "$rc" = 0 ] && [ -d "$snap/$sub" ] && [ -z "$(find "$snap" ! -type l -perm /222 -print -quit)" ]; then '
+              'echo "already staged: $snap/$sub (the same files as this commit\'s)"; exit 0; fi',
+              'aside="$snap.incomplete.$(date +%s)"; mv "$snap" "$aside" && mv -T "$tmp" "$snap" && tmp= && '
+              'echo "staged: $snap (what was there was not this commit\'s files, or was writable: kept as $aside)" || '
+              '{ echo "could not publish $tmp as $snap" >&2; exit 1; }']
     return "\n".join(lines) + "\n"
 
 
@@ -829,8 +841,8 @@ def _snapshot_steps(project: Project, res: Resource, commit: str | None, facts: 
     # written is not taken for it.)
     tar = project.research_root / "artifacts" / "snapshots" / f"{sha}.archive.tar"
     part = _sh(f"{tar}.part.") + "$$"  # (the process id outside the quotes: each producer has a file of its own)
-    make = (f"mkdir -p {_sh(str(tar.parent))} && {{ [ -f {_sh(str(tar))} ] || {{ {archive} -o {part} && "
-            f"mv {part} {_sh(str(tar))} || {{ rm -f {part}; false; }}; }}; }}")
+    make = (f"mkdir -p {_sh(str(tar.parent))} && {{ [ -f {_sh(str(tar))} ] || ( p={part}; "
+            f"trap 'rm -f \"$p\"' EXIT HUP INT TERM; {archive} -o \"$p\" && mv \"$p\" {_sh(str(tar))} ); }}")
     if res.connect == "ssh":
         script = "; ".join(("set -eu\n" + snapshot_script(ws, sha, sub, "stream")).splitlines())  # one line to copy
         # the archive is finished before it is sent, and its length goes first: a stream that stops short is no archive.
@@ -842,7 +854,9 @@ def _snapshot_steps(project: Project, res: Resource, commit: str | None, facts: 
     script = "set -eu\n" + snapshot_script(ws, sha, sub, "file", tar=remote_tar)
     lines += [f"   a. Locally (kept for the next run of this commit): {make}",
               f"   b. pi-env-mcp upload (server {res.server or 'pi-env-mcp'}, host {res.host}): {tar} -> {remote_tar}",
-              "   c. Extract it (the upload is removed whatever happens):", _remote(res, script)]
+              "   c. Extract it (the upload is removed whatever happens; if you do not know that the upload finished, upload "
+              "it again in full first: this checks that the archive ends as an archive does, not how long it was to be):",
+              _remote(res, script)]
     return lines
 
 
@@ -1219,7 +1233,7 @@ def _removal_parts(project: Project, rec: dict, group: list[dict]) -> dict:
             on += f" (pi-env-mcp server {_server(rec)})"
         return {"res": res, "src": src, "ids": ids,
                 "say": f"{src} ({ids}; a snapshot, no record of its users): once you have made sure no job uses it, "
-                       f"remove it on {on}: chmod -R u+w {_sh(src)} && rm -rf {_sh(src)} {_sh(src + '.ok')}"}
+                       f"remove it on {on}: chmod -R u+w {_sh(src)} && rm -rf {_sh(src)}"}
     where = {k: rec[k] for k in PLACED if rec.get(k)}
     return {"res": res, "src": src, "ids": ids, "script": cleanup_script(where, src.rsplit("/", 1)[1]),
             "say": f"{src} is used by no attempt the records have open ({ids})",
