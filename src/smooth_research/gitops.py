@@ -527,6 +527,13 @@ def dirty_known(project: Project, task_id: str) -> list[str] | None:
     return probe(f"dirty {task_id}", lambda: _quietly(lambda: dirty(project, task_id)))
 
 
+def rev_known(project: Project, ref: str) -> str | None:
+    """The commit a name that is not a full id stands for (a short id an older flag's text carries, a branch), for a
+    reader under the lock: None when git cannot say or has not been asked (probe: asked while warm runs the rules,
+    outside the lock)."""
+    return probe(f"rev {ref}", lambda: _quietly(lambda: rev(project, ref)))
+
+
 def parents_of(project: Project, commit: str) -> list[str] | None:
     """The parents of a commit (it never changes): None when git cannot say or has not been asked."""
     def ask():

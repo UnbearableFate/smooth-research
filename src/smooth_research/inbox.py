@@ -377,6 +377,9 @@ class Rules:
         from .tasks import acceptance_made_merge, decider, merge_flag, merge_state, refuted
         if self.project is None:
             return
+        owed = merge_flag(t)
+        if owed:  # a check is owed: what it may need of git is all named now, in the first pass of the warm-up
+            self.want_git_for_merge_check(t, owed["about"]["commit"])
         state = merge_state(self.tx, self.project, t)
         if state is None or state.outcome in ("pass", "unknown"):
             return
@@ -403,6 +406,22 @@ class Rules:
                  ask=f"test the mainline: {t['id']}'s merge commit "
                  f"{m[:12]} has no passing test", cmd=f"rl task test {t['id']}", since=self.since([t["id"]]),
                  frm="cli", note=merge_check_steps(self.project, t, m))
+
+    def want_git_for_merge_check(self, t: dict, merge_commit: str) -> None:
+        """Everything a merge check that is owed can come to need of git, asked for in one pass (design 2026-12-01, A3): the
+        tree of the merge commit and of every commit a test of the task was recorded at (which results count is decided
+        by comparing them), where the mainline is, and the worktree's head and changes. Each is known, or collected for the
+        warm-up to ask outside the lock, or answered unknown: the rule does not find them one link of the chain per
+        pass, so a cold command computes the to-do list twice, not three times."""
+        from .project import tests_mode
+        gitops.tree_of(self.project, merge_commit)
+        for done in t.get("tests") or []:
+            if done.get("commit"):
+                gitops.tree_of(self.project, done["commit"])
+        gitops.mainline_known(self.project)
+        if tests_mode(self.project.config) != "job" and gitops.worktree_path(self.project, t["id"]).is_dir():
+            gitops.head_known(self.project, t["id"])
+            gitops.dirty_known(self.project, t["id"])
 
     def cleanup_worktree(self, t: dict) -> None:
         """An accepted task's worktree that the records need nothing from any more (design 2026-11-30 bugfix

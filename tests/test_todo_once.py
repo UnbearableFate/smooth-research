@@ -6,6 +6,8 @@ import json
 
 import flow
 import pytest
+from flow import ok
+from test_accept_merge import R, S, move_mainline, prep
 from test_git_in_lock import busy  # noqa: F401  (a project with merge checks owed and a branch behind)
 
 from smooth_research import gitops, hooks, inbox
@@ -34,6 +36,61 @@ def test_a_command_computes_the_todo_at_most_twice_once_for_the_facts_git_must_b
     code, _, err = rl(*command)
     assert code == 0, err
     assert 1 <= len(runs) <= 2, len(runs)
+
+
+@pytest.fixture
+def owed(project, rl):
+    """A task accepted onto a mainline that moved since its delivery: a real merge commit nobody tested, a merge check owed."""
+    prep(project, rl)
+    ok(rl("task", "test", "T-0002", who=R))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
+    move_mainline(project)
+    assert "[untested]" in ok(rl("task", "accept", "T-0002", who=S))
+    return project
+
+
+@pytest.mark.parametrize("command", [*COMMANDS, ("inbox", "--for", "scientist-H1"), ("pack", "--for", "scientist-H1")])
+def test_a_cold_command_asks_git_for_all_it_will_need_in_its_first_pass(owed, rl, runs, command):
+    """With nothing known of git (the kept facts gone, a new process): the first pass collects what the merge check may
+    need (the trees of the merge commit and of the commits tested, where the mainline and the worktree are), git is asked
+    for all of it outside the lock, and the second pass is the complete one. (It was a pass per link of the chain.)"""
+    (owed.project.state_dir / "git-facts.json").unlink(missing_ok=True)
+    gitops._known.clear()
+    runs.clear()
+    code, out, err = rl(*command)
+    assert code == 0, err
+    assert 1 <= len(runs) <= 2, len(runs)
+    if command == ("inbox", "--for", "scientist-H1"):
+        assert "merge-check" in out and "rl task test T-0002" in out  # (the steps are written from what git said)
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_a_warm_command_keeps_what_never_changes_and_computes_at_most_twice_for_what_moves(owed, rl, runs, command):
+    (owed.project.state_dir / "git-facts.json").unlink(missing_ok=True)
+    gitops._known.clear()
+    code, _, err = rl("status")  # the first command: the trees are asked, and kept for good
+    assert code == 0, err
+    kept = json.loads((owed.project.state_dir / "git-facts.json").read_text())
+    assert any(k.startswith("tree ") for k in kept)
+    runs.clear()
+    code, _, err = rl(*command)  # the next: only where the mainline and the worktree are is asked again (they move)
+    assert code == 0, err
+    assert 1 <= len(runs) <= 2, len(runs)
+
+
+def test_one_item_of_the_list_is_written_from_the_same_git_facts_as_the_list(owed, rl):
+    import re
+    (owed.project.state_dir / "git-facts.json").unlink(missing_ok=True)
+    gitops._known.clear()
+    code, listed, err = rl("inbox", "--for", S)
+    assert code == 0, err
+    n = re.search(r"^(\d+) merge-check", listed, re.M)[1]
+    assert "git cannot say more here" not in listed
+    (owed.project.state_dir / "git-facts.json").unlink(missing_ok=True)
+    gitops._known.clear()
+    code, one, err = rl("inbox", "--for", S, "--item", n)  # asks git outside the lock first, as the list does
+    assert code == 0, err
+    assert "git cannot say more here" not in one and "rl task test T-0002" in one
 
 
 def test_with_nothing_for_git_to_say_the_computation_is_one(project, rl, runs):

@@ -198,9 +198,9 @@ def cmd_pack(args):
 def cmd_inbox(args):
     store = _store(args)
     who = pack.who_for(_actor(args), args.for_).name if (args.for_ or _actor(args)) else "user"
+    gitops.warm(store)  # the list and one item of it alike: what git must say is asked before the records' lock is taken
     if args.item:
         return pack.item(store, who, args.item)
-    gitops.warm(store)
     with store.read() as tx:
         items = inbox.for_recipient(tx, store.project.config, who)
     return {"items": [i.__dict__ for i in items], "summary": inbox.render(items, who)}

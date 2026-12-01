@@ -22,6 +22,12 @@ def busy(project, rl):
                            "branch": gitops.branch_name(project.project, "T-0300"),
                            "worktree": str(gitops.worktree_path(project.project, "T-0300"))})
         tx.link("depends_on", "T-0300", "T-0010")  # the first grown task: accepted, with its merge commit
+        # a flag of an older record: it names its commit by twelve digits in its text, and no test record has that commit
+        old = tx.require("T-0002")
+        sha = gitops.mainline_tip(project.project)
+        tx.update("T-0002", {"flags": [*(old.get("flags") or []), {
+            "code": "untested", "text": f"no passing test of `make check` at {sha[:12]}",
+            "at": "2026-11-20T00:00:00+00:00", "by": "cli"}]})
     return project
 
 

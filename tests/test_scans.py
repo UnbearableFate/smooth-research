@@ -65,6 +65,18 @@ def grow(store, units: int, first: int = 10) -> None:
                                            "task_id": f"T-{n + 2:04d}", "author": who})
 
 
+def stopped(store, units: int, first: int = 400) -> None:
+    """units more tasks that were cancelled and whose researcher sessions are still open (C4: each is told once to stop,
+    and is no work): the rule that tells them asks what else each session holds."""
+    with store.write() as tx:
+        for n in range(first, first + units):
+            tid, who = f"T-{n:04d}", f"researcher-T-{n:04d}"
+            tx.create("Task", {"id": tid, "title": f"stopped {n}", "kind": "execute", "state": "cancelled", "revision": 3,
+                               "creator": "scientist-H1", "holder": who, "cancel_reason": "not needed"})
+            tx.create("Session", {"id": tx.next_id("Session"), "name": who, "role": "researcher", "subject": tid,
+                                  "host": "claude", "entry": "claude:x", "status": "open", "cwd": "."})
+
+
 def entry_points(store, rl):
     """The computations the guard watches, each as a function of the store."""
     return {
@@ -98,9 +110,31 @@ def measure(store, rl, units: int) -> dict[str, dict]:
 
 def test_the_scans_of_the_todo_pack_and_page_do_not_grow_with_tasks_and_records(grown, rl):
     grow(grown, 3)
+    stopped(grown, 3)
     small = measure(grown, rl, 3)
     grow(grown, 3, first=60)  # twice the tasks, results and usage
+    stopped(grown, 3, first=460)  # and twice the cancelled tasks whose sessions are still open
     large = measure(grown, rl, 6)
     grew = {name: {k: (small[name].get(k, 0), large[name].get(k, 0)) for k in {*small[name], *large[name]}
                    if small[name].get(k, 0) != large[name].get(k, 0)} for name in small}
     assert not any(grew.values()), grew  # entry point -> (label, how) -> (scans at N, scans at 2N)
+
+
+def count_queries(store) -> int:
+    """Every query one computation of the to-do list makes (not the kept one: the rules run)."""
+    with scans.queries() as count:
+        _read(store, lambda tx: inbox.Rules(tx, store.project.config).run())
+    return count[0]
+
+
+def test_the_queries_of_the_todo_grow_with_the_records_not_with_tasks_times_usage_events(grown, rl):
+    """Hypothesis tasks that cross lines of their envelopes replay the usage events; each event is read once for the
+    pass, not once per task: twice the units cost about twice the queries (a replay per task cost four times as much at each
+    doubling, and no scan of a label shows it: every read is by an id)."""
+    grow(grown, 3)
+    small = count_queries(grown)
+    grow(grown, 3, first=60)
+    large = count_queries(grown)
+    grow(grown, 6, first=120)
+    larger = count_queries(grown)
+    assert large <= 2.4 * small and larger <= 2.4 * large, (small, large, larger)

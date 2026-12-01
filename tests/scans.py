@@ -80,3 +80,21 @@ def counting():
         yield scans
     finally:
         store_mod.Tx.all, store_mod.Tx.q, store_mod.Tx.meta = real_all, real_q, real_meta
+
+
+@contextmanager
+def queries():
+    """The number of every query made inside the block, however it was reached (one list item). counting() sees the scans of
+    a label; a rule that asks the records by id once per task and per event makes no scan, and still grows with tasks
+    times events: this is the count that sees it (design 2026-12-01, A5)."""
+    count = [0]
+    real_q = store_mod.Tx.q
+
+    def q(self, cypher, **params):
+        count[0] += 1
+        return real_q(self, cypher, **params)
+    store_mod.Tx.q = q
+    try:
+        yield count
+    finally:
+        store_mod.Tx.q = real_q

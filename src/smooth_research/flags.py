@@ -145,7 +145,9 @@ def settled(tx: Tx, project, rec: dict, f: dict) -> str | None:
 
 
 def _full_commit(project, rec: dict, commit: str | None) -> str | None:
-    """A commit named by a prefix (older flag texts) as the full id a test record has, else as git knows it."""
+    """A commit named by a prefix (older flag texts) as the full id a test record has, else as git knows it: asked of
+    git outside the records' lock (gitops.rev_known: the readers that settle flags run under it), so a flag whose
+    short id git has not been asked about yet stays unsettled for that reading."""
     if not commit or len(commit) >= 40:
         return commit
     for t in rec.get("tests") or []:
@@ -153,9 +155,9 @@ def _full_commit(project, rec: dict, commit: str | None) -> str | None:
             return t["commit"]
     if project is None:
         return None
-    from .gitops import rev
+    from .gitops import rev_known
     try:
-        return rev(project, commit)
+        return rev_known(project, commit)
     except Exception:
         return None
 
