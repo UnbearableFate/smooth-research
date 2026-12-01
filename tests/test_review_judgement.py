@@ -239,6 +239,8 @@ def test_two_answers_in_the_same_second_stand_in_the_order_they_were_recorded(pr
         assert j["round"]["id"] == "RV-0001" and not j["passed"] and reviews.conclusion_passed(tx, d1) is None
         assert "unreviewed" in codes(reviews.conclusion_flags(tx, d1))
         assert "unreviewed" in codes(reviews.review_flags(tx, "T-0002", c1, for_evidence=False))  # the commit too
+        why = dict(reviews.review_flags(tx, "T-0002", c1, for_evidence=False))["unreviewed"]
+        assert why.startswith("RV-0003 did not pass") and "(fail)" in why and "RV-0004" not in why  # the review that decided
     ok(rl("decide", "--final", d1, who=S))
     with project.read() as tx:
         assert "RV-0001" in [e["id"] for e in tx.out(d1, "based_on")]  # the edge is the review that was answered last

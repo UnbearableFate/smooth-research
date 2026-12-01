@@ -179,31 +179,35 @@ def _latest(tx: Tx, passes: list[tuple[int, dict, dict]]) -> tuple[dict, dict] |
     return t, p
 
 
+def _deciding(tx: Tx, rounds: list[dict], commit: str, design: str | None) -> tuple[dict, dict] | None:
+    """The round and review that decide whether exactly this commit (and this experiment revision) is reviewed: the
+    review of it that was answered last (F2: a later fail stands over an earlier pass); None when none was answered."""
+    return _latest(tx, [(i, t, p) for i, t in enumerate(rounds) for p in t.get("passes") or []
+                        if p.get("verdict") and p.get("commit") == commit
+                        and (not design or p.get("design") == design)])
+
+
 def _covering(tx: Tx, rounds: list[dict], commit: str, design: str | None) -> dict | None:
     """The round whose latest review of exactly this commit (and this experiment revision) passed it; None when no
-    review of it passed, or when a later one failed it (F2: a later fail stands over an earlier pass)."""
-    found = _latest(tx, [(i, t, p) for i, t in enumerate(rounds) for p in t.get("passes") or []
-                         if p.get("verdict") and p.get("commit") == commit
-                         and (not design or p.get("design") == design)])
-    if found is None:
-        return None
-    t, p = found
-    return t if p["verdict"] == "pass" else None
+    review of it passed, or when a later one failed it."""
+    found = _deciding(tx, rounds, commit, design)
+    return found[0] if found and found[1]["verdict"] == "pass" else None
 
 
-def _unreviewed_why(rounds: list[dict], task_id: str, commit: str, design: str | None) -> str:
+def _unreviewed_why(tx: Tx, rounds: list[dict], task_id: str, commit: str, design: str | None) -> str:
     if not rounds:
         return f"no review of {task_id} yet"
     t = rounds[-1]
     p = (t.get("passes") or [{}])[-1]
     if t["status"] == "waiting" and p.get("commit") == commit:
         return f"{t['id']} still waits for its reviewer at {commit[:12]}"
+    found = _deciding(tx, rounds, commit, design)  # the review that decides is the one named, whichever round it is of
+    if found:
+        return f"{found[0]['id']} did not pass {commit[:12]} ({found[1].get('verdict')})"
     lp = last_pass(t)
     if lp and lp.get("commit") == commit and design and lp.get("design") != design:
         return (f"{t['id']} reviewed {lp.get('design') or 'another design'}, and the experiment is {design} now "
                 "(another revision, or the draft changed since)")
-    if lp and lp.get("commit") == commit:
-        return f"{t['id']} did not pass {commit[:12]} ({lp.get('verdict')})"
     last = lp["commit"][:12] if lp and lp.get("commit") else "nothing yet"
     return f"{t['id']} last reviewed {last}, not {commit[:12]}"
 
@@ -240,7 +244,7 @@ def review_flags(tx: Tx, task_id: str, commit: str, for_evidence: bool, project=
     now = design_id(tx, task_id)
     out = []
     if _covering(tx, rounds, commit, now) is None:
-        why = _unreviewed_why(rounds, task_id, commit, now)
+        why = _unreviewed_why(tx, rounds, task_id, commit, now)
         note = protected_note(tx, project, task_id, commit) if project is not None else None
         out.append(("unreviewed", why + (f"; {note}" if note else "")))
     named = [_names(t, _matter(open_findings(t), for_evidence)) for t in rounds

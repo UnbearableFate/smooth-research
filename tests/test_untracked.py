@@ -238,3 +238,39 @@ def test_a_test_command_is_ended_with_the_cli_that_a_ctrl_c_interrupts(project, 
     except ProcessLookupError:
         alive = False
     assert child.returncode != 0 and not alive  # the CLI is gone, and the command it started with it
+
+
+def test_a_script_inside_a_submodule_that_nobody_committed_proves_no_commit_of_the_project(project, rl, tmp_path):
+    """The submodule's own files are not the project's tracked or untracked files to git: its checkout is one changed
+    entry. A prep whose done check runs a script that only exists there is a pass that proves nothing."""
+    import os
+    import subprocess
+    sub = tmp_path / "evalrepo"
+    sub.mkdir()
+    git(sub, "init", "-q", "-b", "main")
+    (sub / "README").write_text("evaluation\n")
+    git(sub, "add", "-A")
+    git(sub, "commit", "-qm", "init")
+    root = project.project.root
+    subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "evaluation"],
+                   cwd=root, check=True, capture_output=True, env={**os.environ})
+    git(root, "commit", "-qm", "the evaluation submodule")
+    ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check",
+          "sh evaluation/smoke.sh", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    wt = flow.worktree(project, "T-0001")
+    subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"], cwd=wt,
+                   check=True, capture_output=True)
+    (wt / "f.txt").write_text("x")
+    git(wt, "add", "f.txt")
+    git(wt, "commit", "-qm", "work")
+    (wt / "evaluation" / "smoke.sh").write_text("exit 0\n")  # in the submodule, committed nowhere
+    ok(rl("task", "test", "T-0001", who=R))
+    head = flow.head(project, "T-0001")
+    with project.read() as tx:
+        t = tx.require("T-0001")
+        assert t["tests"][-1]["outcome"] == "pass" and t["tests"][-1]["source_check"].startswith("mismatch")
+        assert "evaluation" in t["tests"][-1]["source_check"]
+        assert tasks.test_state(tx, project.project, t, head).outcome == "none"
+    out = ok(rl("task", "deliver", "T-0001", "--conclusion", "made", "--limitations", "none", who=R))
+    assert "not accepted on delivery" in out

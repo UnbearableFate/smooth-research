@@ -1136,7 +1136,9 @@ def deliver(store: Store, actor: Actor, tid: str, conclusion: str | None = None,
     work = task["kind"] in ("execute", "prep")
     fl = _check(actor, "researcher" if work else "scientist", what=f"delivering a {task['kind']} task")
     _note(note, fl)
-    outputs = list(dict.fromkeys(gitops.output_path(o) or o for o in outputs))  # as they are written plainly, once
+    here = gitops.checkout_in(store.project, tid)  # where a link in an output's path leads is read there
+    outputs = list(dict.fromkeys(gitops.output_path(o, here if here.is_dir() else None) or o
+                                 for o in outputs))  # as they are written plainly, once
     replaces = task["state"] in ("delivered", "merging")
     if not (task["state"] in ("active", "blocked") or replaces) or not task.get("worktree"):
         raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is delivered while it is worked on, or again while "

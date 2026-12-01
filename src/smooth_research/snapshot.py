@@ -94,6 +94,15 @@ def export(store: Store, out: str | None = None, records_only: bool = False) -> 
                                              f"relations, {len(revisions)} sealed documents, data_version {meta['data_version']}"}
 
 
+def _free_name(path: Path, tag: str) -> Path:
+    """A name beside path for what is put aside, that no earlier restore used: path.<tag>, then path.<tag>.1, .2 …"""
+    aside, n = path.with_name(f"{path.name}.{tag}"), 0
+    while aside.exists():
+        n += 1
+        aside = path.with_name(f"{path.name}.{tag}.{n}")
+    return aside
+
+
 def restore(snapshot: str, into: str) -> dict:
     """Rebuild a project from a snapshot into a directory that has no research database yet; what the directory holds
     (a .git, the user's files, a configuration) stays. The library is built beside its place and renamed there last
@@ -113,9 +122,13 @@ def restore(snapshot: str, into: str) -> dict:
                                  "exported while the project was upgraded and is not whole; export it again")
     root = Path(into).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    if not (root / CONFIG_NAME).exists():
-        atomic_write(root / CONFIG_NAME, (source / CONFIG_NAME).read_bytes(), shared=True)  # whole or not there
-    project = Project(root, load_config(root))
+    # the configuration the project will have: the one the directory holds, else the snapshot's. Nothing is put in the
+    # directory until the snapshot is known whole, and the configuration goes in with the library (review point 3): a
+    # restore that stops early leaves nothing that a later one would take for the user's own
+    own_config = (root / CONFIG_NAME).exists()
+    if not own_config and not (source / CONFIG_NAME).is_file():
+        raise RLError("CORRUPT", f"{snapshot} is not whole: it has no {CONFIG_NAME}; nothing was restored")
+    project = Project(root, load_config(root if own_config else source, remember=False))
     if project.db_path.exists():
         raise RLError("CONFLICT", f"{root} already has a research database; restore into a new directory")
     sealed = {rev["object_path"].rsplit("/", 1)[-1]: rev for rev in data["nodes"].get("DocRevision", [])}
@@ -127,6 +140,7 @@ def restore(snapshot: str, into: str) -> dict:
     work = root / f".restore-{os.getpid()}-{time.time_ns()}"  # beside the place it goes to: the same file system
     shutil.rmtree(work, ignore_errors=True)
     stray: list[str] = []
+    moved: set[Path] = set()
     try:
         shadow = Project(work, project.config)
         # the Meta record as the snapshot had it, and nothing added to it: a project restored from an older snapshot
@@ -154,39 +168,57 @@ def restore(snapshot: str, into: str) -> dict:
         if wrong:
             raise RLError("CORRUPT", f"the restored records differ from the snapshot's ({'; '.join(wrong)}): nothing "
                                      "was restored; run it again")
-        # published: the sealed objects first (an object already there is reused when it is the one sealed, and put
-        # aside, said, when it is another), then the library, last, and its storage-format marker
-        project.objects_dir.mkdir(parents=True, exist_ok=True)
-        for name, rev in sealed.items():
-            dst = project.objects_dir / name
-            if dst.exists() and digest_file(dst) != rev["digest"]:
-                aside, n = dst.with_name(f"{dst.name}.not-{rev['digest'][:12]}"), 0
-                while aside.exists():  # what an earlier restore put aside is never replaced by another
-                    n += 1
-                    aside = dst.with_name(f"{dst.name}.not-{rev['digest'][:12]}.{n}")
-                os.replace(dst, aside)
-                stray.append(f"{project.rel(dst)} held other content than {rev['id']} sealed: kept as {project.rel(aside)}")
-            if not dst.exists():  # copied whole beside its place and renamed in: a copy that stops leaves no half object
-                part = dst.with_name(f".{dst.name}.part-{os.getpid()}")
-                try:
-                    shutil.copyfile(source / "objects" / name, part)
-                    part.chmod(0o444)
-                    os.replace(part, dst)
-                finally:
-                    part.unlink(missing_ok=True)
-        project.state_dir.mkdir(parents=True, exist_ok=True)
-        # the library goes in last, and onto nothing: a link is made only where there is no file, so a restore that
-        # meets another one that got there first stops and does not replace a library already in use
-        try:
-            wal = shadow.db_path.with_name(shadow.db_path.name + "-wal")
-            if wal.exists():
-                os.link(wal, project.db_path.with_name(project.db_path.name + "-wal"))
-            os.link(shadow.db_path, project.db_path)
-        except FileExistsError as exc:
-            raise RLError("CONFLICT", f"{root} got a research database meanwhile (another restore?), or an earlier "
-                                      "restore left a file in research/state/: nothing was replaced; look at what is "
-                                      "there, then run this again") from exc
-        switch.write_format(project)
+        # published under the project's own write lock, so that a restore that comes meanwhile waits and then finds the
+        # library: the sealed objects first (an object already there is reused when it is the one sealed, and put
+        # aside, said, when it is another), then the configuration, then the library, last, and its storage-format
+        # marker. What a restore put aside stays, and a later restore says so.
+        with Store(project, "restore")._lock(exclusive=True):
+            if project.db_path.exists():
+                raise RLError("CONFLICT", f"{root} got a research database meanwhile (another restore?): nothing was "
+                                          "replaced")
+            wal_there = project.db_path.with_name(project.db_path.name + "-wal")
+            if wal_there.exists():  # a log with no library (a restore that was killed between its two links): kept
+                aside = _free_name(wal_there, "stray")
+                os.replace(wal_there, aside)
+                stray.append(f"{project.rel(wal_there)} was there without a database: kept as {project.rel(aside)}")
+            project.objects_dir.mkdir(parents=True, exist_ok=True)
+            for name, rev in sealed.items():
+                dst = project.objects_dir / name
+                if dst.exists() and digest_file(dst) != rev["digest"]:
+                    aside = _free_name(dst, f"not-{rev['digest'][:12]}")  # never one an earlier restore used
+                    os.replace(dst, aside)
+                    stray.append(f"{project.rel(dst)} held other content than {rev['id']} sealed: kept as "
+                                 f"{project.rel(aside)}")
+                    moved.add(aside)
+                if not dst.exists():  # copied whole beside its place, as sealed, and renamed in: no half object
+                    part = dst.with_name(f".{dst.name}.part-{os.getpid()}")
+                    try:
+                        shutil.copyfile(source / "objects" / name, part)
+                        if digest_file(part) != rev["digest"]:  # the snapshot changed since it was checked
+                            raise RLError("CORRUPT", f"the object of {rev['id']} ({name}) changed while it was copied "
+                                                     "(is the snapshot still being written?): nothing was published; "
+                                                     "run it again when it is whole")
+                        part.chmod(0o444)
+                        os.replace(part, dst)
+                    finally:
+                        part.unlink(missing_ok=True)
+            for earlier in sorted(project.objects_dir.glob("*.not-*")):
+                if earlier not in moved:
+                    stray.append(f"{project.rel(earlier)} was put aside by an earlier restore: other content than the "
+                                 "sealed object's")
+            if not (root / CONFIG_NAME).exists():
+                atomic_write(root / CONFIG_NAME, (source / CONFIG_NAME).read_bytes(), shared=True)  # whole or not there
+            # the library goes in last, and onto nothing: a link is made only where there is no file
+            try:
+                wal = shadow.db_path.with_name(shadow.db_path.name + "-wal")
+                if wal.exists():
+                    os.link(wal, wal_there)
+                os.link(shadow.db_path, project.db_path)
+            except FileExistsError as exc:
+                raise RLError("CONFLICT", f"{root} got a research database meanwhile, or a file of one is in "
+                                          "research/state/: nothing was replaced; look at what is there, then run "
+                                          "this again") from exc
+            switch.write_format(project)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     store = Store(project, "restore")  # an older snapshot is upgraded on this first open

@@ -62,6 +62,36 @@ def test_a_finding_that_is_not_there_is_refused_and_what_is_saved_expands(projec
     assert "revision 1" in lines[2] and "gone" not in " ".join(lines)
 
 
+def test_a_registered_output_is_a_reference_whatever_its_name_looks_like(project, rl):
+    """A time with colons in a file name reads as <commit>:<path>, a directory called H42 as a record: neither is, when a
+    delivery registered it (review point 3, second round)."""
+    from conftest import git
+    flow.dispatched(project, rl)
+    flow.run_arm(project, rl, "single")
+    wt = flow.worktree(project, "T-0002")
+    (wt / "metrics").mkdir()
+    (wt / "metrics" / "2026-12-01T10:30:00.csv").write_text("a,1\n")
+    (wt / "H42").mkdir()
+    (wt / "H42" / "notes.txt").write_text("n\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "results")
+    ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "l", "--outputs",
+          "metrics/2026-12-01T10:30:00.csv,H42", who="researcher-T-0002"))
+    names = ["metrics/2026-12-01T10:30:00.csv", "H42"]
+    with project.read() as tx:
+        saved = refs.check(tx, project.project, names)
+        assert saved == names
+        assert all("registered output" in line for line in refs.expand(tx, project.project, saved))
+    assert "registered output" in ok(rl("refs", "metrics/2026-12-01T10:30:00.csv"))
+    assert "registered output" in ok(rl("refs", "H42"))
+    with pytest.raises(RLError):  # a name nothing registered stays what it was: no such hypothesis
+        with project.read() as tx:
+            refs.check(tx, project.project, ["H43"])
+    with project.read() as tx:  # a record that exists is a record
+        assert refs.check(tx, project.project, ["T-0002"]) == ["T-0002"]
+
+
 def test_an_output_registered_anywhere_in_the_project_is_a_reference_and_the_outputs_are_read_once(project, rl):
     from conftest import git
     flow.dispatched(project, rl)

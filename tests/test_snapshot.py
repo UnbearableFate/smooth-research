@@ -206,23 +206,109 @@ def test_a_restore_that_meets_another_one_stops_and_leaves_the_library_already_i
     from smooth_research.project import Project, load_config
     snap = exported(project, rl, tmp_path)
     dest = tmp_path / "dest"
-    real, fired = os.link, []
+    real, fired = Store.create, []
 
-    def other_restore_first(src, dst, **kw):  # A is about to put its library in place; B restored and has been working
-        if "research/state" in str(dst) and not fired:  # the first thing A puts there: B's restore has finished by then
+    def other_restore_first(shadow, *a, **kw):  # A has begun to build its library; B restores and has been working
+        if not fired:
             fired.append(1)
-            monkeypatch.setattr(snapshot.os, "link", real)
+            monkeypatch.setattr(snapshot.Store, "create", staticmethod(real))
             snapshot.restore(str(snap), str(dest))
             with Store(Project(dest.resolve(), load_config(dest.resolve())), "b").write() as tx:
                 tx.event("fixture.b", None, "written by the restore that finished first")
-        return real(src, dst, **kw)
-    monkeypatch.setattr(snapshot.os, "link", other_restore_first)
+        return real(shadow, *a, **kw)
+    monkeypatch.setattr(snapshot.Store, "create", staticmethod(other_restore_first))
+    config = (dest / "smooth-research.yaml")
     with pytest.raises(RLError) as exc:
         snapshot.restore(str(snap), str(dest))
     assert exc.value.code == "CONFLICT" and "nothing was replaced" in exc.value.message
     with Store(Project(dest.resolve(), load_config(dest.resolve())), "b").read() as tx:  # what B wrote is still there
         assert [e for e in tx.all("Event") if e["type"] == "fixture.b"]
-    assert not list(dest.glob(".restore-*"))
+    assert config.read_bytes() == (snap / "smooth-research.yaml").read_bytes() and not list(dest.glob(".restore-*"))
+
+
+def test_a_restore_that_comes_while_another_publishes_waits_for_it_and_then_stops(project, rl, tmp_path, monkeypatch):
+    import threading
+    from smooth_research.project import Project, load_config
+    snap = exported(project, rl, tmp_path)
+    dest = tmp_path / "dest"
+    root = dest.resolve()
+    objects = root / "research" / "documents" / "objects"
+    objects.mkdir(parents=True)
+    victim = sorted((snap / "objects").glob("*"))[0]
+    (objects / victim.name).write_text("ORIGINAL\n")
+    hold = Store(Project(root, load_config(snap, remember=False)), "b")
+    outcome: list = []
+    with hold._lock(exclusive=True):  # another restore is publishing: the project's write lock is held
+        monkeypatch.setattr("smooth_research.store.LOCK_TIMEOUT_S", 30)
+
+        def second():
+            try:
+                outcome.append(snapshot.restore(str(snap), str(dest)))
+            except RLError as exc:
+                outcome.append(exc)
+        thread = threading.Thread(target=second)
+        thread.start()
+        thread.join(1.0)
+        assert thread.is_alive() and not outcome  # it waits: it has changed nothing
+        assert (objects / victim.name).read_text() == "ORIGINAL\n" and not (root / "smooth-research.yaml").exists()
+        (root / "research" / "state" / "research.lattice").write_bytes(b"the library the first one made")
+    thread.join(30)
+    [exc] = outcome
+    assert isinstance(exc, RLError) and exc.code == "CONFLICT"
+    assert (objects / victim.name).read_text() == "ORIGINAL\n" and not list(objects.glob("*.not-*"))
+    assert (root / "research/state/research.lattice").read_bytes() == b"the library the first one made"
+
+
+def test_a_restore_that_stops_early_leaves_no_configuration_for_the_next_one_to_keep(project, rl, tmp_path):
+    snap = exported(project, rl, tmp_path)
+    (snap / "smooth-research.yaml").write_text("compute:\n  tests: local\n")
+    victim = sorted((snap / "objects").glob("*"))[0]
+    whole = victim.read_bytes()
+    victim.write_bytes(b"")  # the snapshot is still being copied here: its object is not there yet
+    dest = tmp_path / "dest"
+    with pytest.raises(RLError) as exc:
+        snapshot.restore(str(snap), str(dest))
+    assert exc.value.code == "CORRUPT" and not (dest / "smooth-research.yaml").exists()
+    victim.write_bytes(whole)  # the copy is finished, and its configuration is the one that counts
+    (snap / "smooth-research.yaml").write_text("compute:\n  tests: job\n")
+    out = snapshot.restore(str(snap), str(dest))
+    assert out["problems"] == [] and "tests: job" in (dest / "smooth-research.yaml").read_text()
+
+
+def test_a_log_left_without_a_library_is_kept_aside_and_the_restore_goes_on(project, rl, tmp_path):
+    snap = exported(project, rl, tmp_path)
+    dest = tmp_path / "dest"
+    state = dest / "research" / "state"
+    state.mkdir(parents=True)
+    (state / "research.lattice-wal").write_bytes(b"a log some earlier restore linked and was killed after")
+    out = snapshot.restore(str(snap), str(dest))
+    assert out["problems"] == [] and (state / "research.lattice").is_file()
+    [aside] = list(state.glob("research.lattice-wal.stray*"))
+    assert aside.read_bytes().startswith(b"a log some earlier") and aside.name in "\n".join(out["kept"])
+
+
+def test_an_object_that_changed_after_the_snapshot_was_checked_stops_the_restore_before_anything_is_published(
+        project, rl, tmp_path, monkeypatch):
+    snap = exported(project, rl, tmp_path)
+    dest = tmp_path / "dest"
+    victim = sorted((snap / "objects").glob("*"))[0]
+    real, calls = snapshot.shutil.copyfile, []
+
+    def partial(src, dst, **kw):  # the snapshot is copied over in place while this reads it: the first bytes only
+        if victim.name in str(dst) and not calls:
+            calls.append(1)
+            Path(dst).write_bytes(Path(src).read_bytes()[:4])
+            return dst
+        return real(src, dst, **kw)
+    monkeypatch.setattr(snapshot.shutil, "copyfile", partial)
+    with pytest.raises(RLError) as exc:
+        snapshot.restore(str(snap), str(dest))
+    assert exc.value.code == "CORRUPT" and "changed while it was copied" in exc.value.message
+    assert not (dest / "research/state/research.lattice").exists() and not (dest / "smooth-research.yaml").exists()
+    assert not (dest / "research/documents/objects" / victim.name).exists()
+    monkeypatch.setattr(snapshot.shutil, "copyfile", real)
+    out = snapshot.restore(str(snap), str(dest))  # whole now: the same command again
+    assert out["problems"] == [] and digest_file(dest / "research/documents/objects" / victim.name) == digest_file(victim)
 
 
 def test_a_copy_that_stops_leaves_no_half_object_and_the_original_put_aside_stays_when_it_is_run_again(
@@ -251,6 +337,7 @@ def test_a_copy_that_stops_leaves_no_half_object_and_the_original_put_aside_stay
     out = snapshot.restore(str(snap), str(dest))
     assert out["problems"] == [] and digest_file(objects / victim.name) == digest_file(victim)
     assert aside.read_text() == "ORIGINAL\n" and len(list(objects.glob(f"{victim.name}.not-*"))) == 1
+    assert aside.name in "\n".join(out["kept"]) and "earlier restore" in out["summary"]  # where the original is, said again
 
 
 def test_a_configuration_copy_that_stops_leaves_none_and_the_retry_has_the_whole_of_it(project, rl, tmp_path, monkeypatch):

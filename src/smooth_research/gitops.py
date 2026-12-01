@@ -185,7 +185,32 @@ def source_state(path: Path, sha: str | None = None) -> SourceState:
         untracked = [x for x in listed.stdout.split("\0") if x]
     else:
         untracked = ["(git could not list the files it does not track)"]
+    untracked += _submodule_untracked(path)
     return SourceState(head, sha is None or head == sha, dirty, untracked)
+
+
+def _submodule_untracked(path: Path) -> list[str]:
+    """The files git does not track inside the checkouts of submodules, as seen from the top of the checkout: the
+    listing of the project's own checkout stops at the submodule, whose scripts are no more a commit's than any file
+    there. Nothing is run where the checkout has no .gitmodules."""
+    top = git(path, "rev-parse", "--show-toplevel", check=False)
+    if not top or not (Path(top) / ".gitmodules").is_file():
+        return []
+    names = subprocess.run(["git", "submodule", "--quiet", "foreach", "--recursive", "echo $displaypath"], cwd=top,
+                           capture_output=True, text=True, errors="replace", timeout=120)
+    if names.returncode != 0:
+        return ["(git could not list the files a submodule does not track)"]
+    found: list[str] = []
+    for sub in names.stdout.split("\n"):
+        if not sub:
+            continue
+        listed = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=Path(top) / sub,
+                                capture_output=True, text=True, errors="replace", timeout=120)
+        if listed.returncode != 0:
+            found.append(f"({sub}: git could not list the files it does not track)")
+        else:
+            found += [f"{sub}/{x}" for x in listed.stdout.split("\0") if x]
+    return found
 
 
 def untracked_text(names: list[str], most: int = 5) -> str:
@@ -371,13 +396,29 @@ def fork_point(project: Project, task_id: str) -> str | None:
     return git(top(project), "merge-base", mainline(project), branch_name(project, task_id), check=False) or None
 
 
-def output_path(path: str) -> str | None:
+def output_path(path: str, root: Path | None = None) -> str | None:
     """The project-relative path an output is saved and checked by (design 12-01, D1b): written plainly (./a//b/ is a/b,
     a/x/../b is a/b), so the name the delivery keeps is the name that opens; None when it is none (empty, absolute,
-    outside the project)."""
+    outside the project). With root, the directory the path is relative to, a `..` that follows a link is taken as
+    the system takes it: results/latest/../m.csv is where results/latest leads, then up, not results/m.csv."""
     norm = posixpath.normpath(path) if path.strip() else ""
     if not norm or norm in (".", "..") or norm.startswith(("/", "../")):
         return None
+    if root is not None and ".." in path.split("/"):
+        here = root.resolve()
+        cur, parts = here, [x for x in path.split("/") if x not in ("", ".")]
+        for i, part in enumerate(parts):
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if i < len(parts) - 1 and cur.is_symlink():  # a link inside the path is followed; the last name stays itself
+                cur = cur.resolve()
+        try:
+            rel = cur.relative_to(here).as_posix()
+        except ValueError:
+            return None
+        return None if rel in ("", ".") else rel
     return norm
 
 

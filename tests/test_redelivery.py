@@ -365,3 +365,27 @@ def test_an_output_is_kept_by_its_plain_name(project, rl):
     assert git(wt, "cat-file", "-e", f"{t['delivered_commit']}:{t['outputs'][0]['path']}") == ""
     assert gitops.output_path("a/x/../b") == "a/b" and gitops.output_path("../x") is None and gitops.output_path("/x") is None
     del out
+
+
+def test_an_output_whose_path_goes_up_after_a_link_is_kept_by_the_name_the_system_opens(project, rl):
+    """results/latest is a link to run-42/checkpoints: results/latest/../metrics.csv is results/run-42/metrics.csv,
+    the single run's file, not results/metrics.csv, which is another file with the same name."""
+    delivered_once(project, rl)
+    wt = flow.worktree(project, "T-0002")
+    results = wt / "research" / "work" / "T-0002" / "results"
+    (results / "run-42" / "checkpoints").mkdir(parents=True)
+    (results / "run-42" / "checkpoints" / "step-1.pt").write_text("w\n")
+    (results / "run-42" / "metrics.csv").write_text("run42,0.2\n")
+    (results / "metrics.csv").write_text("aggregate,0.8\n")
+    (results / "latest").symlink_to("run-42/checkpoints")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "results and a link to the latest checkpoints")
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "again", "--limitations", "x", "--outputs",
+          "research/work/T-0002/results/latest/../metrics.csv,research/work/T-0002/results/latest", who=R))
+    t = task(project)
+    kept = [o["path"] for o in t["outputs"]]
+    assert kept == ["research/work/T-0002/results/run-42/metrics.csv", "research/work/T-0002/results/latest"]
+    shown = git(wt, "show", f"{t['delivered_commit']}:{kept[0]}")
+    assert shown == "run42,0.2"  # the file the program wrote, in the delivered commit
+    assert gitops.output_path("a/x/../b", wt) == "a/b"  # no link in the way: the plain name, as before
+    assert gitops.output_path("results/latest/../../../x", wt) is None  # it leaves the directory it is relative to

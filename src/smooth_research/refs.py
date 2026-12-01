@@ -84,15 +84,15 @@ def check(tx: Tx, project: Project, refs: list[str], note: str | None = None, no
     outputs = None
     for ref in refs:
         found, why = canonical(tx, ref)
-        if why:
-            bad.append(f"{ref}: {why}")
-            continue
         if found:
             out.append(found)
             continue
         outputs = outputs if outputs is not None else _outputs(tx)
-        if ref in outputs:  # an output a delivery registered, wherever in the project it is (src/…, research/work/…)
-            out.append(ref)
+        if ref in outputs:  # an output a delivery registered, wherever in the project it is (src/…, research/work/…):
+            out.append(ref)  # whatever its name looks like (a record's label, a time with colons in it)
+            continue
+        if why:
+            bad.append(f"{ref}: {why}")
             continue
         if ref.startswith("research/") or ref.startswith("docs/"):
             if tx.all("Document", path=ref):
@@ -152,12 +152,14 @@ def expand(tx: Tx, project: Project, refs: list[str], since: str | None = None) 
                     line = brief(rec) + (f"  @{m[2]}" if m[2] else "")
                     if since and rec.get("updated_at", "") > since:
                         line += "  (changed since)"
+            elif ref in _outputs(tx):  # as it was checked: a registered output is a path, whatever its name looks like
+                line = "registered output"
             else:
                 cm = CODE.match(ref)
                 if cm and not ref.startswith("research/"):
                     line = _code_line(tx, project, cm[1], cm[2])
                 else:
-                    line = "registered output" if ref in _outputs(tx) else "document"
+                    line = "document"
         except RLError as e:
             line = f"unreadable: {e.message}"
         lines.append(f"{ref:<{width}}  {line}")
