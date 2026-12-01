@@ -1,0 +1,37 @@
+# 010–012 recheck, series 3 round 2
+
+**Changes required.** The source assessment now follows an execution across manifest revisions and retries. The two release blockers I found are in publication and cleanup. Following the steps for one resource can publish its candidate to a second repository. Resuming cleanup can destroy the Git index of a replacement worktree while reporting success.
+
+Reviewed `b349e86..11fd37e` against the round-1 report and design §10.11. Source locations below are at `11fd37e`, relative to `src/smooth_research/`.
+
+## High severity
+
+1. **Candidate steps authorize more destinations than they check (round-1 #4).** I configured two Git resources with separate bare repositories and registered a legacy merge-test attempt for A. Its steps printed `rl compute sync`. Running that command put the candidate commit in both A and B. No configuration drift was necessary. `_sync_reaches` checks the selected resource, but the emitted command omits the resource name, and sync reconciles all pending candidates at every selected destination. Scope the instruction to the resource and reconcile candidates against their recorded destinations. A two-resource regression should verify the candidate ref in A and the absence of that ref in B. `compute.py:264–275,675–677,940–958,977–981,1040–1041`
+
+2. **Resumed cleanup removes a replacement worktree’s Git administration entry (round-1 #1/#8).** I interrupted the printed cleanup immediately after it had forgotten the old stage. At that point an ordinary `git worktree add` succeeded at the vacant source path. The replacement passed `git status`. Resuming cleanup preserved its files but deleted its administration directory, including its index. Cleanup reported success and Git could no longer open the worktree. The second `forget` matches the original pathname again, which now legitimately belongs to the replacement. Make forgetting idempotent for the particular registration that was moved. Preserve the replacement’s entry whenever ownership is ambiguous. `compute.py:462–478,480–487`
+
+## Medium severity
+
+3. **A failed removal step can discard the information needed to retry (round-1 #1/#8).** Both callers use `recover || exit 1`, which suppresses shell `errexit` inside the function and its helpers. With a failed move injected, cleanup printed “removed”, left the source in place, and deleted its Git registration and markers. With a failed emptying operation, cleanup returned an error but left a populated moved directory that the next cleanup could no longer find. I also resumed a moved stage while its repository was temporarily unavailable. Cleanup returned success, the stale registration survived, and restaging failed after the repository returned. Check each state-changing operation explicitly and keep the marker until the directory is empty and the Git entry is accounted for. `compute.py:462–478,497–500,535–543`
+
+4. **The first mismatching result can leave an existing decision unmarked (round-1 #7).** I cited an ended attempt directly before its first manifest arrived and based a route decision on that evidence. The first import recorded a source mismatch and made the result unusable. The decision received no `needs_recheck`, even after replay with both request-ID forms. If an earlier usable result existed, the same sequence correctly marked the decision. The attempt-level traversal is gated on updating an existing Result. Trigger it when a source mismatch first becomes durable for the attempt, including during creation of its first Result. `runs.py:685–701,740–754`
+
+5. **A split remote can supply a lease from the wrong repository or a false “Already on” (round-1 #4/#6).** I verified both directions with local Git transfers.
+
+   - After reconfiguring a candidate’s resource, the fallback used its old remote name. That name fetched from A and pushed to B. The listing read A’s ref, so the lease rejected the intended replacement in B as stale. Listing and pushing to the same explicit destination worked for a divergent candidate.
+   - For an ordinary attempt whose host clones A, a successful push through that remote to B updated the local tracking ref. Steps then reported “Already on” although A was empty, and the generated host script failed. Comparing the fetch URL with the clone URL cannot establish which endpoint last updated the tracking ref.
+
+   Resolve each push URL for the lease. Use the tracking shortcut only when the fetch, push and clone identities agree, or verify availability at the clone endpoint. `compute.py:69–73,86–89,671–682`
+
+6. **Partial mirror publication still disappears from the audit record (round-1 #9).** Sync updated A, then B rejected the branch as a non-fast-forward. I verified the new ref in A. Sync reported the failure, returned an empty `pushed` list and wrote no `compute.push` event. The porcelain parser only runs on aggregate success. In the successful control where A was current and B changed, the event and human summary correctly named only B, but `pushed[0].url` still named both. Record each confirmed update even when another destination fails, and use the same changed-destination set in the structured response. `compute.py:853–863,1023–1039`
+
+7. **A decoded file-transport query can still appear in diagnostics (round-1 #5).** The original literal-query case passed for both the branch push and the candidate lookup. With a harmless query containing an encoded space, Git printed its decoded value in both problems. The scrubber compares the original URL and literal query with Git’s rendered text. A credential in that query would accompany the diagnostic. Report the sanitized destination, operation and exit status when transport stderr cannot be rendered safely. The verified exposure is limited to this failure path. `compute.py:821–836,896–904,1023–1025,1037–1039`
+
+## Remaining dispositions
+
+- **Round-1 #2 and #3 close.** I verified partial-to-complete imports with a late mismatch, persistence after the check file disappeared, both duplicate-import paths, and flags on direct attempt citations. Clean retries retain their own assessment.
+- **The original inode-reuse and workspace-alias cases pass.** The moved directory holds its inode until the marker is cleared. Cleanup through the alias removed the canonical Git entry and a fresh stage succeeded. One **Low** hardening opportunity remains in `compute.py:473–487`: the recursive operation trusts the moved path from the marker once that path exists. Validate its expected parent and its recorded inode before emptying it. This matters if the moved directory or marker was independently replaced during recovery.
+- **The local path fix passes.** A repository named `runs#v2` retained its full identity in the attempt and sync response. I accept both declined migrations given the stated unreleased status of the two development builds.
+- **Architecture.** Keep the shared recovery and push-step functions. Carry the verified Git registration through deletion, the concrete endpoint through each push, and the first source refutation through its recording transaction. Those boundaries also supply the regression tests above.
+
+**Validation.** All 484 repository tests passed. I ran 25 additional disposable checks using real shell scripts and local Git repositories, including two injected filesystem-operation failures. Ruff checks `E9,F63,F7,F82` and `git diff --check b349e86..11fd37e` passed. Cluster-specific filesystem behavior was outside this review.
