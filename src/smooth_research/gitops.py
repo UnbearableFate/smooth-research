@@ -248,20 +248,6 @@ def show(project: Project, commit: str, path: str) -> str | None:
         return out.stdout.decode("utf-8", errors="surrogateescape")
 
 
-def same_file(project: Project, commit: str, path: str, file: Path) -> bool:
-    """Whether a file on disk is the file the commit has at the project-relative path (the same blob, as git would
-    commit it): the answer for what a pack may point at as the delivered file. False when either cannot be read."""
-    try:
-        want = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{commit}:{prefix(project)}{path}"],
-                              cwd=top(project), capture_output=True, text=True, timeout=30)
-        have = subprocess.run(["git", "hash-object", "--", str(file)], cwd=file.parent, capture_output=True, text=True,
-                              timeout=30)
-    except (OSError, subprocess.SubprocessError, RLError):
-        return False
-    return want.returncode == 0 and have.returncode == 0 and bool(want.stdout.strip()) \
-        and want.stdout.strip() == have.stdout.strip()
-
-
 def exists(project: Project, commit: str) -> bool:
     return rev(project, commit) is not None
 

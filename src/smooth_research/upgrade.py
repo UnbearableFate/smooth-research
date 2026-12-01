@@ -212,13 +212,20 @@ def same_source(last: str | None, current: str) -> bool:
 
 
 def _docs() -> str:
-    """Where the configuration reference is for this plugin: in its package when it is there (a plugin installed from
-    its archive has it beside its README), else its place in a source checkout."""
+    """Where the configuration reference is for this plugin: beside its README in the package (the plugin root is above the
+    bin/rl that started this process: the launcher names it, and the interpreter of a plugin's own environment has
+    this module installed elsewhere), else its place in a source checkout, else its name."""
+    roots = []
+    rl = os.environ.get("SMOOTH_RESEARCH_RL")
+    if rl:
+        roots.append(Path(rl).resolve().parent.parent)
     here = Path(__file__).resolve()
-    for root in (here.parents[2], here.parents[3]):
-        found = root / "docs" / "configuration.md"
-        if found.is_file():
-            return str(found)
+    roots += [here.parents[2], here.parents[3]]
+    for root in roots:
+        for base in (root, root.parent):  # (a source checkout's plugin/ has the reference one level up)
+            found = base / "docs" / "configuration.md"
+            if found.is_file():
+                return str(found)
     return "docs/configuration.md"
 
 

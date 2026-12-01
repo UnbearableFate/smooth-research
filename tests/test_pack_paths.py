@@ -34,32 +34,36 @@ def test_a_missing_shared_file_is_said_to_be_missing(project, rl):
     assert re.search(r"constraints: \S+ \(not found\)", ok(rl("pack", who=S)))
 
 
-def test_an_output_of_a_task_the_work_depends_on_is_the_delivered_file_and_its_checkout_copy_only_while_it_is_the_same(
-        project, rl):
+def test_an_output_of_a_task_the_work_depends_on_is_named_as_delivered_whatever_directory_it_is_read_from(project, rl):
     flow.dispatched(project, rl)
     for arm in ("single", "mean3"):
         flow.run_arm(project, rl, arm)
     wt = flow.worktree(project, "T-0002")
+    (wt / "research" / "work" / "T-0002" / "figure data.csv").write_text("x,1\n")  # a name with a space
     git(wt, "add", "research/work/T-0002")
     git(wt, "commit", "-qm", "results")
     ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "l", "--outputs",
-          "research/work/T-0002/mean3-0.json", who="researcher-T-0002"))
+          "research/work/T-0002/mean3-0.json,research/work/T-0002/figure data.csv", who="researcher-T-0002"))
     ok(rl("task", "create", "--kind", "execute", "--title", "after", "--experiment", "E-0001", "--depends-on", "T-0002",
-          "--estimate", "0.02 cpu·h", who=S))  # T-0003 waits on T-0002, whose output is in T-0002's checkout
+          "--estimate", "0.02 cpu·h", who=S))  # T-0003 waits on T-0002
     delivered = flow.head(project, "T-0002")
     pack = ok(rl("pack", who="researcher-T-0003"))
-    mine = gitops.checkout_in(project.project, "T-0002") / "research/work/T-0002/mean3-0.json"
-    assert f"git show {delivered[:12]}:./research/work/T-0002/mean3-0.json" in pack  # what was delivered, by its commit
-    assert f"the same file in T-0002's checkout: {mine}" in pack and mine.is_file()
-    # the producer's worktree goes on (another analysis of the same output): its file is not what was delivered any more
-    mine.write_text('{"abs_error": 9.75}\n')
+    shown = f"{delivered[:12]}:research/work/T-0002/mean3-0.json"
+    assert f"as delivered: git show {shown}" in pack  # the object's own name: commit, path from the top of the repository
+    quoted = f"'{delivered[:12]}:research/work/T-0002/figure data.csv'"
+    assert f"git show {quoted}" in pack  # a space does not split it
+    # the producer's worktree goes on (another analysis of the same output): the delivered file is what the command reads,
+    # from the root and from any directory under it
+    (wt / "research/work/T-0002/mean3-0.json").write_text('{"abs_error": 9.75}\n')
     git(wt, "commit", "-qam", "redone")
-    later = ok(rl("pack", who="researcher-T-0003"))
-    assert f"git show {delivered[:12]}:./research/work/T-0002/mean3-0.json" in later
-    assert "the same file in T-0002's checkout" not in later and str(mine) not in later  # not offered as the delivered one
-    shown = git(wt, "show", f"{delivered[:12]}:./research/work/T-0002/mean3-0.json")
-    assert "9.75" not in shown  # and the command it gives reads the delivered file
+    (wt / "analysis").mkdir()
+    (wt / "analysis" / "mean3-0.json").write_text('{"abs_error": 1.5}\n')  # the same name in another place
+    for cwd in (wt, wt / "analysis", wt / "research"):
+        for name, want in ((shown, "abs_error"), (quoted.strip("'"), "x,1")):
+            read = git(cwd, "show", name)
+            assert want in read and "9.75" not in read and "1.5" not in read, (cwd, name, read)
+    assert str(wt / "research/work/T-0002/mean3-0.json") not in ok(rl("pack", who="researcher-T-0003"))  # not offered
 
 
 def test_a_decision_that_decides_several_hypotheses_of_the_chain_is_one_line_of_the_scientists_pack(project, rl):

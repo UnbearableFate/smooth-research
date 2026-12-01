@@ -307,10 +307,11 @@ def finish(project) -> None:
 
 
 def describe(project, record: dict, last_build: str | None) -> str:
-    """What the project.upgrade event says of the switch, from its record: where the copy is, the pin it replaced
-    and the target."""
+    """What the project.upgrade event says of the switch, from its record: where the copy is and where to point the pin to go
+    back (first: an event's summary is cut short), the pin it replaced and the target."""
     pin = record.get("pin")
     text = (f"copy of the old database: {record.get('backup')}"
+            + (f"; to go back, point the pin at {record['pin_entry']}" if record.get("pin_entry") else "")
             + (f" (an earlier copy, of records written to since: {', '.join(record['earlier_backups'])})"
                if record.get("earlier_backups") else "") + "; the pin before: "
             + (f"{pin} (build {record.get('pin_build') or 'not found'})" if pin else "none")
@@ -318,6 +319,4 @@ def describe(project, record: dict, last_build: str | None) -> str:
     if record.get("pin_build") and last_build and record["pin_build"] != last_build:
         text += (f"; that pin's build differs from the one that last used the project ({last_build}): rebuilt in "
                  "place, or the plugin moved")
-    if record.get("pin_entry"):
-        text += f"; to go back, point the pin at {record['pin_entry']} (the build that last used the project)"
     return text

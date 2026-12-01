@@ -658,6 +658,18 @@ def test_the_project_option_of_a_hook_is_the_project_the_handler_works_on(tmp_pa
     assert f"Smooth Research project at {b.resolve()}" in said and str(a.resolve()) not in said
 
 
+@pytest.fixture(scope="module")
+def built_package(tmp_path_factory):
+    import importlib.util
+    repo = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("build_plugins_for_switch", repo / "scripts" / "build_plugins.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    out = tmp_path_factory.mktemp("dist")
+    module.build(["claude"], out)
+    return out / "claude"
+
+
 def test_a_return_is_pointed_at_the_immutable_entry_of_the_build_that_last_used_the_records(tmp_path):
     """Review point 5: a pin of the earlier dist layout leads, through the link that took the directory's place, to the
     newest build; what the backup lists for the return is the entry of the build that last used the records."""
@@ -672,3 +684,23 @@ def test_a_return_is_pointed_at_the_immutable_entry_of_the_build_that_last_used_
     assert switch.old_entry(pin, None) is None and switch.old_entry(None, "f3123400969473a5-5f1ee448") is None
     assert switch.old_entry(pin, "dev") is None  # a source checkout rolls forward with its commit: the backup lists that
     assert switch.old_entry(str(tmp_path / "somewhere" / "rl"), "f3123400969473a5-5f1ee448") is None  # not of that layout
+
+
+def test_the_manual_a_switch_points_to_is_found_from_the_package_it_is_run_by_and_opens(built_package, monkeypatch):
+    """Review point 5: the interpreter of a plugin's own environment has this module installed elsewhere; the launcher names
+    the plugin that started the process (SMOOTH_RESEARCH_RL), and the path printed is that package's own file."""
+    from smooth_research import upgrade
+    plugin = built_package / "plugins" / "smooth-research"
+    monkeypatch.setenv("SMOOTH_RESEARCH_RL", str(plugin / "bin" / "rl"))
+    found = upgrade._docs()
+    assert Path(found).resolve() == (plugin / "docs" / "configuration.md").resolve()  # (through the link of the build)
+    assert open(found, encoding="utf-8").read().startswith("#")
+
+
+def test_the_event_of_a_switch_says_where_to_point_the_pin_before_its_long_text_is_cut(tmp_path):
+    from smooth_research import switch
+    record = {"backup": "research/state/backups/schema-8-20261201T000000Z-1", "pin_entry": "/x/.builds/claude-a-b/plugins/"
+              "smooth-research/bin/rl", "pin": "/x/claude/plugins/smooth-research/bin/rl", "pin_build": "n-n",
+              "target": "/x/claude/plugins/smooth-research/bin/rl", "target_build": "n-n"}
+    text = switch.describe(None, record, "a-b")
+    assert text.index("point the pin at") < 200 and text.index("point the pin at") < text.index("the pin before")
