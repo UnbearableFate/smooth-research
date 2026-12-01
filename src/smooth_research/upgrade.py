@@ -225,10 +225,10 @@ def notes(project, done: dict) -> list[str]:
     return out
 
 
-def _stored(store: "Store") -> tuple[int | None, int | None]:
+def _stored(store: "Store", until: float | None = None) -> tuple[int | None, int | None]:
     """(the schema version, the data version) the records hold."""
     from .store import Tx
-    with store._open(write=False) as db, db.read() as txn:
+    with store._open(write=False, until=until) as db, db.read() as txn:
         meta = Tx(txn, False, "upgrade").meta()
     version, data = meta.get("schema_version"), meta.get("data_version")
     return (version if isinstance(version, int) else None), (data if isinstance(data, int) else None)
@@ -238,18 +238,20 @@ def _stored_version(store: "Store") -> int | None:
     return _stored(store)[0]
 
 
-def migrate(store: "Store", timeout: float | None = None) -> dict | None:
+def migrate(store: "Store", timeout: float | None = None, until: float | None = None) -> dict | None:
     """Bring an older store up to SCHEMA_VERSION; None when it already is (or is newer). Holds the write lock
     throughout, so concurrent CLIs wait and then find it upgraded. timeout: the wait for that lock (a hook's
-    budget: when it runs out, the next ordinary command upgrades). Records whose files are in an older storage
+    budget: when it runs out, the next ordinary command upgrades); until (time.monotonic()): the end of the caller's whole
+    wait, of which what its look at the records took is already spent, so the wait for the lock and for the records to
+    open is what is left of it, not a second budget. Records whose files are in an older storage
     format than this build writes are switched (switch.py: engine check, backup with a switch record, pin, the
     migration in one transaction, marker); others are backed up and migrated as they are. A store already at
     SCHEMA_VERSION whose switch stopped after its commit is only finished."""
     from . import switch
     from .store import Tx
     project = store.project
-    with store._lock(exclusive=True, timeout=timeout):
-        version, data_version = _stored(store)
+    with store._lock(exclusive=True, timeout=timeout if until is None else store._left(until)):
+        version, data_version = _stored(store, until)
         if version is None or version >= SCHEMA_VERSION:
             if version == SCHEMA_VERSION and switch.unfinished(project):
                 switch.finish(project)
@@ -260,7 +262,7 @@ def migrate(store: "Store", timeout: float | None = None) -> dict | None:
         changes = []
         committed = False
         try:
-            with store._open(write=True) as db, db.write() as txn:
+            with store._open(write=True, until=until) as db, db.write() as txn:
                 tx = Tx(txn, True, "upgrade")
                 meta = tx.meta()
                 for m in MIGRATIONS:

@@ -505,7 +505,8 @@ class Store:
     def _ready(self, timeout: float | None = None, until: float | None = None) -> None:
         """Once per store: an older project is upgraded in place (upgrade.migrate); a newer one is only read.
         timeout: the caller's wait for the lock (the upgrade itself takes as long as it takes); until: the end of the
-        caller's whole wait (time.monotonic()), which the check shares with the lock and the open that follow."""
+        caller's whole wait (time.monotonic()), which the check shares with the lock and the open that follow, and with
+        the upgrade's own wait for the lock and its opens (one deadline, design 2026-12-01, A7: not a new budget each)."""
         if self._checked:
             return
         with self._lock(exclusive=False, timeout=timeout), self._open(write=False, until=until) as db, db.read() as txn:
@@ -523,12 +524,12 @@ class Store:
                                            f"{SCHEMA_VERSION}, after upgrading them in place, which --read-only does "
                                            "not do. Run rl upgrade without --read-only (it keeps a copy of the old "
                                            "database), or read them with the plugin version that wrote them")
-            self.upgraded = migrate(self, timeout)
+            self.upgraded = migrate(self, timeout, until)
         elif version > SCHEMA_VERSION:
             self.newer = version
         elif not self.read_only and switch.unfinished(self.project):
             try:
-                migrate(self, timeout)  # a switch that stopped after its commit: the marker, the record (step 5)
+                migrate(self, timeout, until)  # a switch that stopped after its commit: the marker, the record (step 5)
             except OSError:
                 pass  # state files that cannot be written now (a read-only checkout): the next command tries again
         self._checked = True

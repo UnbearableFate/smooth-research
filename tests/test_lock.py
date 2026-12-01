@@ -106,3 +106,26 @@ def test_a_read_has_one_budget_for_the_format_check_the_lock_and_the_open(projec
     with fresh.read(timeout=2.0):
         pass
     assert len(given) == 2 and given[0] <= 2.0 and given[1] < given[0] - 0.25, given  # the second has what is left
+
+
+def test_a_migration_waits_for_the_records_within_the_budget_the_read_was_given(project, monkeypatch):
+    """The same one budget when the records are of an older format and the first look at them upgrades them: the
+    migration's wait for the lock is what is left of the read's budget after the look, not a new budget of its own."""
+    with project.write() as tx:
+        tx.set_meta(schema_version=store_mod.SCHEMA_VERSION - 1)  # one format back: the first look migrates
+    fresh = Store(project.project, "test")
+    real = Store._lock
+    given: list[tuple[bool, float]] = []
+
+    @contextmanager
+    def slow_lock(self, exclusive, timeout=None):
+        given.append((exclusive, timeout))
+        time.sleep(0.3)  # a lock that was waited for
+        with real(self, exclusive, timeout):
+            yield
+    monkeypatch.setattr(Store, "_lock", slow_lock)
+    with fresh.read(timeout=2.0):
+        pass
+    look, upgrade = given[0], given[1]
+    assert look[0] is False and upgrade[0] is True and fresh.upgraded, given  # the check, then the migration's own lock
+    assert upgrade[1] < look[1] - 0.25, given  # what is left of the budget, not the whole of it again

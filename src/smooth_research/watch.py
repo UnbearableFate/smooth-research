@@ -426,6 +426,17 @@ def write_heartbeat(store: Store) -> None:
     atomic_write(heartbeat_path(store), json.dumps(beat_info).encode())
 
 
+def _beating(store: Store, said: dict) -> None:
+    """Write the heartbeat; a heartbeat that cannot be written (a full disk, an I/O error on the state directory) is said and
+    nothing more: it is the observer's word that it lives, and the work of the beat it stands beside goes on without it,
+    so that it checks whether the agents live and tells what is not told, whatever the file system says (design
+    2026-12-01, A2)."""
+    try:
+        write_heartbeat(store)
+    except Exception as exc:  # noqa: BLE001
+        _trouble(said, exc, "the heartbeat could not be written")
+
+
 def _redraw(store: Store) -> None:
     """The page again when the records changed since it was drawn, or every agents.page_minutes (page.json)."""
     from . import page
@@ -474,14 +485,14 @@ def _follow(store: Store, mine: tuple[str | None, str], behind: int) -> int:
 REPEAT_S = 600  # the same trouble is said again after this long (a beat every minute would fill the pane)
 
 
-def _trouble(said: dict, exc: BaseException) -> None:
+def _trouble(said: dict, exc: BaseException, what: str = "the beat failed") -> None:
     """Say what went wrong in a beat, as its type and message; the same trouble again within REPEAT_S is not said again
     (design 2026-12-01, A2)."""
     text = f"{type(exc).__name__}: {getattr(exc, 'message', None) or exc}"[:600]
     if said.get("text") == text and time.monotonic() - said.get("at", 0.0) < REPEAT_S:
         return
     said.update(text=text, at=time.monotonic())
-    print(f"{now_utc()} the beat failed ({text}); the observer goes on", flush=True)
+    print(f"{now_utc()} {what} ({text}); the observer goes on", flush=True)
 
 
 def run(store: Store, once: bool = False) -> dict:
@@ -504,7 +515,7 @@ def run(store: Store, once: bool = False) -> dict:
         try:
             store = _fresh(store)  # the configuration as it is now: deadlines, quiet time, the beat itself
             if not once:
-                write_heartbeat(store)
+                _beating(store, said)
             with beat_lock(store) as mine_lock:
                 if mine_lock:
                     out = beat(store)
@@ -513,7 +524,7 @@ def run(store: Store, once: bool = False) -> dict:
                 elif once:
                     return {"summary": "another beat runs now; this one is skipped"}
             if not once:
-                write_heartbeat(store)
+                _beating(store, said)
         except KeyboardInterrupt:
             raise
         except Exception as exc:  # noqa: BLE001 -- a beat that fails (a record that does not open, a full disk) is said

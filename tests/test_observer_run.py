@@ -65,7 +65,23 @@ def test_what_the_heartbeat_or_the_configuration_raise_does_not_end_it_either(pr
     monkeypatch.setattr(watch, "write_heartbeat", no_space)
     slept = stopped_after(3)
     assert watch.run(project)["summary"] == "stopped" and len(slept) == 3
-    assert "the beat failed (OSError" in capsys.readouterr().out
+    assert "the heartbeat could not be written (OSError" in capsys.readouterr().out
+
+
+def test_a_heartbeat_that_cannot_be_written_does_not_skip_the_beat_beside_it(project, stopped_after, monkeypatch, capsys):
+    """Only the heartbeat's own write failed (an I/O error on one file): the beat, which checks whether the agents live and
+    tells what is not told, is run all the same, every time (design 2026-12-01, A2)."""
+    beats = []
+    monkeypatch.setattr(watch, "beat", lambda store: beats.append(1) or {"actions": [], "summary": "nothing to do"})
+
+    def broken(store):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(watch, "write_heartbeat", broken)
+    slept = stopped_after(4)
+    assert watch.run(project)["summary"] == "stopped" and len(slept) == 4
+    assert len(beats) == 4  # a beat for each, none lost to the file that could not be written
+    said = capsys.readouterr().out
+    assert said.count("the heartbeat could not be written (OSError: [Errno 5] Input/output error)") == 1  # said once
 
 
 def test_the_project_rl_is_followed_before_the_beat_so_a_beat_that_fails_every_time_cannot_prevent_it(
