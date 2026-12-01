@@ -412,7 +412,7 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             raise RLError("INVALID", f"{attempt} tested {run['code_commit'][:12]}, not {commit[:12]}")
         command, at, design = ran["command"], run["code_commit"], ran.get("design")
         ok, detail = record == "pass", f"job {attempt}, log {log or 'not given'}"
-        checked = source_check(att)
+        checked = source_check(att, store.project.root)
         # results are ordered by when the job ended as observed (the executor's time), else when rl heard of it
         when = att.get("last_trusted_at") if att.get("execution_state") == "ended" else None
         when = when or att.get("closed_at") or now_utc()
@@ -514,16 +514,21 @@ def conclusive(check) -> bool:
     return check == "ok" or refuted(check)
 
 
-def source_check(att: dict) -> str | None:
+def source_check(att: dict, root=None) -> str | None:
     """What the start and end checks of a test job run in the task worktree say (design 2026-11-30 bugfix 010-012,
     4.4): ok, mismatch: <why>, or unverified when either file is missing or unreadable. None for other layouts."""
     res = att.get("resource") or {}
-    if res.get("layout") != "task-worktree" or not res.get("run_dir"):
+    if res.get("layout") not in ("task-worktree", "checkout") or not res.get("run_dir"):
         return None
+    run_dir = Path(res["run_dir"])
+    if not run_dir.is_absolute():  # this machine's checkout layout: under the project
+        if root is None:
+            return None
+        run_dir = Path(root) / run_dir
     said = []
     for end in ("start", "end"):  # each file on its own: a known mismatch decides even when the other is missing
         try:
-            text = (Path(res["run_dir"]) / f"source_check.{end}").read_text(encoding="utf-8").strip()
+            text = (run_dir / f"source_check.{end}").read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError):
             text = ""
         # only what the check writes is a conclusion; anything else (a cut-off file) says nothing yet

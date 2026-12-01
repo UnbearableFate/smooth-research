@@ -133,6 +133,10 @@ def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[
             recovered[name] = {"text": text, "at": now_utc()}  # passed, though the pane still shows it
         else:
             rec.update(excerpt=text, at=now_utc())
+            if not rec.get("zero"):  # no reading said which windows ran out when it was seen: a later one may
+                zero, resets, _ = _zero_windows(host)
+                if zero:
+                    rec.update(zero=zero, resets_at=resets)
             return None
     elif text:
         if name in recovered:

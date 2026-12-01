@@ -32,7 +32,8 @@ from typing import Iterator
 from .project import (Project, Resource, compute_default, compute_repository, compute_resources,
                       coordinator_is_login, repo_top)
 from .store import Store
-from .util import RLError, redact
+from .roles import ENV_SESSION
+from .util import RLError, redact, repository_identity
 from .gitops import git as _git
 
 FULL_COMMIT = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
@@ -201,18 +202,33 @@ def placed_resource(project: Project, rec: dict) -> tuple[Resource | None, str |
     kept = _recorded_resource(rec)
     unknown = ("; the record does not say which git remote and URL it used: the push and clone below are today's "
                "configuration, check them before you run them") if (
-        rec.get("code") == "git" and rec.get("kind") == "remote" and "git_remote" not in rec) else ""
+        rec.get("code") == "git" and rec.get("kind") == "remote"
+        and ("git_remote" not in rec or "git_url" not in rec)) else ""
     try:
         now = resource(project, rec["name"])
     except RLError:
         return kept, f"{rec['name']} is no longer in compute.resources" + unknown
     cur = now.record()
+    if rec.get("git_url") and "git_url" not in cur:  # the remote's URL in the checkout, as it is now
+        cur["git_url"] = effective_git_url(project, now)
     keys = [*WHERE, *(GIT_WHERE if rec.get("code") == "git" else ())]
     same = _server(cur) == _server(rec) and all(cur.get(k) == rec.get(k) for k in keys
                                                 if k != "server" and rec.get(k) is not None)
     if kept is None or same:
         return now, (unknown[2:] if unknown else None)
     return kept, f"{rec['name']} names another place in compute.resources now; this uses the recorded one" + unknown
+
+
+def effective_git_url(project: Project, res: Resource) -> str | None:
+    """Where a code: git resource's host clones from, without credentials: its git_url, else the URL of its git
+    remote in the project's checkout (as it is now). None when neither says."""
+    if not (res.remote and res.code == "git"):
+        return None
+    try:
+        url = res.git_url or _git(project.checkout, "remote", "get-url", res.git_remote, check=False)
+    except RLError:
+        return None
+    return repository_identity(url) or None
 
 
 def _recorded_resource(rec: dict) -> Resource | None:
@@ -419,11 +435,14 @@ def cleanup_script(where: dict, sha: str) -> str:
     """The script that removes a staged worktree once no attempt uses it, judged when it runs, under the staging
     lock (layout worktree): the uses are looked at before anything changes, and any doubt keeps it."""
     return ("set -eu\n" + _vars(where, sha, "-")
-            + 'exec 9>"$ws/src/.stage.lock"; flock 9\n' + CLAIMS + "\n"
+            + 'exec 9>"$ws/src/.stage.lock"; flock 9\n' + CHECK + "\n" + CLAIMS + "\n"
             + 'if [ ! -e "$ready" ] && [ ! -e "$mark" ]; then echo "$src is not a stage rl made: nothing removed"; '
               'exit 0; fi\n'
               'rc=0; claims || rc=$?\n'
               'if [ "$rc" = 1 ]; then exit 0; elif [ "$rc" != 0 ]; then exit 1; fi\n'
+              'if [ -e "$ready" ] && ! check; then  # what is there now is not the stage rl made: not removed\n'
+              '  echo "$src is not the staged worktree of $sha any more: kept for inspection" >&2; exit 1\n'
+              'fi\n'
               'if [ -e "$ready" ]; then mv "$ready" "$mark"; fi  # in transition: an interruption leaves it marked\n'
               'if [ -e "$src" ]; then chmod -R u+w "$src"; rm -rf "$src"; fi\n'
               'git -C "$repo" worktree prune\n'
@@ -443,12 +462,15 @@ def end_wrapper(att: str, run_dir: str, source: str, deliver: str | None = None,
     if deliver:
         from .launch import rl_command
         rl = rl_command()
+        replay = _sh("@" + run_dir.rstrip("/") + "/end.observation.json")
+        # recorded as no session: the job's end is news to its submitter, whose name the job's environment may
+        # carry (rl leaves the caller itself out of the notices)
         send = (f'  sent=; if command -v {_sh(rl)} >/dev/null 2>&1; then for d in 0 10 30 90; do sleep "$d"; '
-                f'said=$({_sh(rl)} --project {_sh(deliver)} run record --observation "@$f" 2>&1) && {{ sent=1; '
-                'break; }; case "$said" in *"error[LOCKED]"*) ;; *) break;; esac; done; '
+                f'said=$(env -u {ENV_SESSION} {_sh(rl)} --project {_sh(deliver)} run record --observation "@$f" '
+                '2>&1) && { sent=1; break; }; case "$said" in *"error[LOCKED]"*) ;; *) break;; esac; done; '
                 'echo "$said" >&2; fi\n'
-                '  [ -n "$sent" ] || echo "the end is in $f but not recorded: rl run record --observation \'@$f\'" '
-                '>&2\n')
+                f'  [ -n "$sent" ] || echo '
+                f'{_sh("the end is written but not recorded: rl run record --observation " + replay)} >&2\n')
     else:
         send = '  echo "the end of $att is in $f (it comes back with the results)" >&2\n'
     send = "".join("  " + line + "\n" for line in send.splitlines())
@@ -470,7 +492,7 @@ def end_wrapper(att: str, run_dir: str, source: str, deliver: str | None = None,
 SOURCE_CHECK = """sc() {
   h=$(git -C "$src" rev-parse HEAD) || { echo "mismatch: git rev-parse failed"; return; }
   [ "$h" = "$sha" ] || { echo "mismatch: HEAD is $h"; return; }
-  st=$(git -C "$src" status --porcelain --ignore-submodules=none) || { echo "mismatch: git status failed"; return; }
+  st=$(git -C "$src" status --porcelain --ignore-submodules=none $untracked) || { echo "mismatch: git status failed"; return; }
   [ -z "$st" ] || { echo "mismatch: uncommitted changes"; return; }
   echo ok
 }"""
@@ -490,19 +512,26 @@ def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | N
                   + 'check || { echo "$src fails its check: not run" >&2; exit 1; }\n' + into)
         return end_wrapper(att, where["run_dir"], source, deliver, before, '  rm -f "$users/$att"\n')
     if where.get("layout") == "task-worktree":
-        before = (f"src={_sh(where['source'])}; sha={sha}\n" + SOURCE_CHECK + "\n"
+        before = (f"src={_sh(where['source'])}; sha={sha}; untracked=\n" + SOURCE_CHECK + "\n"
                   + 'sc > "$run_dir/source_check.start.part" && mv "$run_dir/source_check.start.part" '
                     '"$run_dir/source_check.start"\n' + into)
         return end_wrapper(att, where["run_dir"], source, deliver, before,
                            '  sc > "$run_dir/source_check.end.part" && mv "$run_dir/source_check.end.part" '
                            '"$run_dir/source_check.end"\n')
     if where.get("layout") == "checkout" and FULL_COMMIT.match(sha):  # the checkout must be the commit it is for
-        into = (f"src={_sh(where.get('checkout') or workdir)}; sha={sha}\n"
-                'h=$(git -C "$src" rev-parse HEAD) && [ "$h" = "$sha" ] || '
-                '{ echo "$src is not at $sha (HEAD ${h:-unknown}): not run" >&2; exit 1; }\n'
-                '[ -z "$(git -C "$src" status --porcelain --untracked-files=no)" ] || '
-                'echo "warning: $src has uncommitted changes to tracked files: the run is of $sha with them" >&2\n'
-                + into)
+        # not at the commit: not run; changed tracked files: run, and its source check says so (it then counts for
+        # no commit, as in a task worktree; untracked files are the checkout's own business here)
+        before = (f"src={_sh(where.get('checkout') or workdir)}; sha={sha}; untracked=--untracked-files=no\n"
+                  + SOURCE_CHECK + "\n"
+                  'h=$(git -C "$src" rev-parse HEAD) && [ "$h" = "$sha" ] || '
+                  '{ echo "$src is not at $sha (HEAD ${h:-unknown}): not run" >&2; exit 1; }\n'
+                  'sc > "$run_dir/source_check.start.part" && mv "$run_dir/source_check.start.part" '
+                  '"$run_dir/source_check.start"\n'
+                  '[ "$(cat "$run_dir/source_check.start")" = ok ] || echo "warning: $src has uncommitted changes '
+                  'to tracked files: this run counts for no commit" >&2\n' + into)
+        return end_wrapper(att, where["run_dir"], source, deliver, before,
+                           '  sc > "$run_dir/source_check.end.part" && mv "$run_dir/source_check.end.part" '
+                           '"$run_dir/source_check.end"\n')
     return end_wrapper(att, where["run_dir"], source, deliver, into)
 
 
@@ -616,8 +645,11 @@ def _top_of(checkout: str) -> str:
 
 
 def _clone(url: str) -> str:
-    """Shell lines (with $ws set) that keep $ws/repo.git a bare clone of url with every branch fetched."""
-    return (f"[ -d \"$ws/repo.git\" ] || git clone --bare --quiet {_sh(redact(url))} \"$ws/repo.git\"\n"
+    """Shell lines (with $ws set) that keep $ws/repo.git a bare clone with every branch fetched from url: the
+    repository this attempt names, also when an earlier attempt cloned another one (a project that moved)."""
+    q = _sh(repository_identity(url))
+    return (f"[ -d \"$ws/repo.git\" ] || git clone --bare --quiet {q} \"$ws/repo.git\"\n"
+            f"git -C \"$ws/repo.git\" remote set-url origin {q}\n"
             "git -C \"$ws/repo.git\" fetch --quiet --prune origin '+refs/heads/*:refs/heads/*'\n")
 
 
@@ -933,7 +965,16 @@ def _removal(project: Project, rec: dict, group: list[dict], releases: bool) -> 
 
 def cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
     """After import-result, handled or test --record: how to remove the staged sources of these attempts that no
-    attempt in the records needs any more. Empty when there is none."""
+    attempt in the records needs any more. Empty when there is none. Guidance only: whatever goes wrong in it is
+    said, and never undoes the record it follows (it runs in that record's transaction)."""
+    try:
+        return _cleanup_hint(tx, project, attempts)
+    except Exception as exc:  # noqa: BLE001 -- e.g. a resource configured with a URL that does not parse
+        return [f"(no removal guidance for the staged code: {getattr(exc, 'message', None) or exc}; "
+                "rl compute steps --cleanup shows it once that is fixed)"]
+
+
+def _cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
     recorded = _recorded_tests(tx)
     out: list[str] = []
     for group in _stages(tx).values():

@@ -160,22 +160,32 @@ def load_json_records(value: str) -> list[dict]:
     return data
 
 
-CREDENTIALS = re.compile(r"(https?://)[^/@\s]+@")
+CREDENTIALS = re.compile(r"(?i)(https?://)[^/@\s]+@")
+URL_QUERY = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#'\"]+)[?#][^\s'\"]*")
 
 
 def repository_identity(url: str) -> str:
-    """A repository URL as a record may keep it: no user or token (https://user:token@host), no query or fragment
-    (where a token may also be passed); an scp-style ssh address (git@host:path) as it is."""
+    """A repository URL as a record or a printed step may carry it: no user or token (https://user:token@host), no
+    query or fragment (where a token may also be passed); an ssh login (ssh://git@host, git@host:path) stays, the
+    clone needs it. A URL that does not parse gives "" (unknown), never an error."""
     from urllib.parse import urlsplit, urlunsplit
-    if "://" not in (url or ""):
-        return url or ""
-    parts = urlsplit(redact(url))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    url = (url or "").strip()
+    if "://" not in url:
+        return url
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port
+        user = parts.username if parts.scheme.lower().startswith(("ssh", "git+ssh")) else None
+    except ValueError:
+        return ""
+    netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
+    return urlunsplit((parts.scheme.lower(), (f"{user}@" if user else "") + netloc, parts.path, "", ""))
 
 
 def redact(text: str) -> str:
-    """Text with the user and token of any http(s) URL in it left out (https://user:token@host -> https://host):
-    what rl prints or records never carries a credential a remote URL holds. A host fetching code authenticates by
-    its own means (a deploy key, gh auth login). An ssh login (ssh://git@host) is no secret and stays: the clone
-    needs it."""
-    return CREDENTIALS.sub(r"\1", text or "")
+    """Text with the user and token of any http(s) URL in it left out (https://user:token@host -> https://host),
+    and the query and fragment of any URL (?access_token=..): what rl prints or records never carries a credential
+    a remote URL holds. A host fetching code authenticates by its own means (a deploy key, gh auth login). An ssh
+    login (ssh://git@host) is no secret and stays: the clone needs it."""
+    return URL_QUERY.sub(r"\1", CREDENTIALS.sub(r"\1", text or ""))

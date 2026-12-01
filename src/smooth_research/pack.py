@@ -71,10 +71,11 @@ def _inbox(tx: Tx, store: Store, who: str) -> list[str]:
 
 def _source_label(test: dict) -> str:
     """A test job run in the task worktree whose start and end checks did not both say ok (design 010-012, 4.4)."""
+    from .tasks import refuted
     check = test.get("source_check")
     if not check or check == "ok":
         return ""
-    return " (source unverified)" if check == "unverified" else " (source mismatch: not counted)"
+    return " (source mismatch: not counted)" if refuted(check) else " (source unverified)"
 
 
 def build(store: Store, actor: Actor) -> dict:

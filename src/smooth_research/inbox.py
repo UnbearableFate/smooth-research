@@ -312,9 +312,11 @@ class Rules:
                      since=self.since([t["id"]]), frm=(state.record or {}).get("by") or "cli",
                      note=f"{state.text()}: {(state.record or {}).get('detail') or ''}"[:300])
             return
-        # a check due again because a source check took back a result's credit is news again (010-012, 4.4)
-        withdrawn = [x["attempt"] for x in t.get("tests") or [] if x.get("attempt")
-                     and refuted(x.get("source_check"))]
+        # a check due again because a source check took back a result's credit (a later report of the same job:
+        # task.test-source) is news again (010-012, 4.4); a result refuted from the start never had credit
+        withdrawn = [e["summary"].split(":", 1)[0] for e in self.tx.all("Event", type="task.test-source",
+                                                                         entity_id=t["id"])
+                     if refuted((e.get("summary") or "").split(": ", 1)[-1])]
         self.add(type="merge-check", to=to, subject=t["id"], extra={"rev": withdrawn[-1]} if withdrawn else {},
                  ask=f"test the mainline: {t['id']}'s merge commit "
                  f"{m[:12]} has no passing test", cmd=f"rl task test {t['id']}", since=self.since([t["id"]]),

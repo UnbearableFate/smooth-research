@@ -263,11 +263,14 @@ one.
    stays pending, and a state-unknown notice ends nothing. The wrapper `{{rl}} compute steps` prints writes the
    whole end observation to `<run_dir>/end.observation.json` (`attempt_id`, `record_id` end-<ATT>, source, when it
    ended, `ended`, outcome) however the job ends, then sends it where rl runs (`{{rl}} run record --observation
-   @<file>`, three retries); a host without rl brings the file back with the results and you send it. Sending the
+   @<file>`, retried while the store is busy; it records as no session, so the submitter is told of it even when
+   the job inherited the submitter's environment); a host without rl brings the file back with the results and
+   you send it. Sending the
    same file again records nothing new. The submitter then has a `job-ended` item, and
    `{{rl}} run ended` tells its session (it types into the pane, or the Stop hook hands it over, or it opens the
    session). While a task's runs are queued or running, its session has nothing to do and ends its turn; a short
-   job it may wait for. Without a completion notification, record the end yourself when you see it.
+   job it may wait for. Without a completion notification or a wrapper that can run rl, nothing reports the end:
+   look at the job yourself and record it when you see it (the observer reminds you once the job is overdue).
 7. Verify application outputs after completion: scheduler success alone is insufficient. With a shared
    filesystem, import `@<workspace>/runs/<ATT>/manifest.json` directly; use absolute shared paths for artifacts, so no download is needed.
    Relative artifact paths are always resolved from the research project root, not the manifest directory. Otherwise fetch the manifest and its small files into

@@ -180,7 +180,9 @@ Execute task:
    (locally: run the command; a cluster: the job tools), record what you see: `rl run record --attempt ATT-x
    --state running|ended [--outcome success|failed] --source <tool> [--exec-kind hpc_job --exec-namespace <ns>
    --exec-id <job id>]`. A job's end may also come from the executor (`rl run ended`): then do not record it again.
-   A long job: end your turn; its end reaches you through `rl run ended`. A short one you may wait for.
+   A long job: end your turn when something reports its end (the wrapper where rl runs, or the executor's
+   notification through `rl run ended`); a job whose end nothing reports (a remote shell job on a host without rl)
+   you look at yourself, and the observer reminds you once it is overdue. A short one you may wait for.
 3. Import what it wrote: `rl run import-result --attempt ATT-x --request-id <unique> --manifest @<manifest.json>`.
    The run writes {"status": "complete", "arm", "seed", "commit": <git rev-parse HEAD when it ran: the commit the
    run was registered at, not a later commit of its outputs>, "config" (the configuration it actually ran with,

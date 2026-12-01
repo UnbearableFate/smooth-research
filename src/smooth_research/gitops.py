@@ -11,16 +11,38 @@ mainline.
 from __future__ import annotations
 
 import ast
+import contextlib
 import contextvars
 import json
 import subprocess
+import time
 from pathlib import Path
 
 from .project import Project, linked_worktree, repo_top
 from .util import RLError
 
 
+DEADLINE: contextvars.ContextVar = contextvars.ContextVar("git_deadline", default=None)
+
+
+@contextlib.contextmanager
+def within(deadline: float | None):
+    """git asked inside answers by this time.monotonic() deadline (a hook's budget) or not at all: a probe cut short
+    is an unknown, which the next ordinary command asks again."""
+    token = DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        DEADLINE.reset(token)
+
+
 def git(cwd: Path, *args: str, check: bool = True, timeout: int = 120) -> str:
+    deadline = DEADLINE.get()
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RLError("GIT", f"git {' '.join(args)}: not asked, the hook's time is spent")
+        timeout = min(timeout, left)
     try:
         out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -368,8 +390,6 @@ def warm(store, passes: int = 3, deadline: float | None = None) -> None:
     lead to the next one (a commit's tree before the trees of the results to compare with it): at most `passes`
     rounds. What this command learnt that may change is forgotten first (the observer warms every beat). deadline
     (time.monotonic): a hook's, after which it stops warming."""
-    import time
-
     from . import inbox
     _answered.clear()
     for _ in range(passes):
@@ -455,10 +475,14 @@ def contains(project: Project, commit: str, tip: str) -> bool | None:
     """Whether tip has commit: None when git cannot say (no repository, a ref or commit it does not have, as in a
     project restored elsewhere), so a reader that only advises says nothing rather than something false."""
     def ask():
+        deadline = DEADLINE.get()
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            return None  # a hook's time is spent: unknown, asked again by the next command
         try:
             out = subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=top(project),
-                                 capture_output=True, check=False)
-        except (RLError, OSError):
+                                 capture_output=True, check=False, timeout=left)
+        except (RLError, OSError, subprocess.SubprocessError):
             return None
         return {0: True, 1: False}.get(out.returncode)
     return _fact(project, f"contains {tip} {commit}", (commit, tip), ask)

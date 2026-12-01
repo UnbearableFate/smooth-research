@@ -101,10 +101,11 @@ def _note_host_session(project, name: str, event: dict) -> str:
         from . import sessions
         from .store import Store
         store = Store(project, name)
-        with store.read() as tx:
+        deadline = time.monotonic() + HOOK_BUDGET_S  # a best-effort note: within the hook's budget or not at all
+        with store.read(timeout=_left(deadline)) as tx:
             s = sessions.open_record(tx, name)
         if s and not s.get("host_session_id"):
-            with store.write() as tx:
+            with store.write(timeout=_left(deadline)) as tx:
                 tx.update(s["id"], {"host_session_id": str(sid)})
     except RLError:
         return ""
@@ -159,7 +160,8 @@ def stop(host: str, raw: str) -> dict:
     event = _event(raw)
     deadline = time.monotonic() + HOOK_BUDGET_S  # one budget for the lookup and the note, inside the host's timeout
     try:
-        found = _untold(event, deadline=deadline)
+        with gitops.within(deadline):
+            found = _untold(event, deadline=deadline)
         if not found:
             return {}
         store, s, items = found
@@ -186,7 +188,8 @@ def user_prompt(host: str, raw: str) -> dict:
     try:
         prompt = str(event.get("prompt") or "")
         deadline = time.monotonic() + HOOK_BUDGET_S
-        found = _untold(event, work_only=False, deadline=deadline)  # the user hears of reports too (2.5)
+        with gitops.within(deadline):
+            found = _untold(event, work_only=False, deadline=deadline)  # the user hears of reports too (2.5)
         if not found:
             return {}
         store, s, items = found

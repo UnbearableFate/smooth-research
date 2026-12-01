@@ -137,6 +137,7 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
                 own = str(gitops.worktree_path(store.project, task_id))
         except RLError:
             own = None
+    clone = compute.effective_git_url(store.project, res) if res is not None else None  # git outside the lock
     with store.write() as tx:
         previous = tx.request("run.register", request_id, payload)
         if previous:
@@ -169,7 +170,8 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
             if exp:
                 tx.link("of_experiment", run_id, exp["id"])
         attempt = f"ATT-{run_id.split('-')[1]}-{index}"
-        placed = {**res.record(), **compute.locations(store.project, res, commit, attempt, own)} if res else None
+        placed = {**res.record(), **({"git_url": clone} if clone else {}),
+                  **compute.locations(store.project, res, commit, attempt, own)} if res else None
         expected = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(timespec="seconds") \
             if minutes else None
         tx.create("Attempt", {"id": attempt, "run_id": run_id, "index": index, "request_id": request_id,

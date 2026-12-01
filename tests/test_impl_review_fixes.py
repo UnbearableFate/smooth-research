@@ -170,6 +170,12 @@ def test_a_local_shell_job_starts_in_the_checkout_and_writes_its_end_there(proje
     git(project.project.root, "checkout", "-q", "--detach", sha)
     done = run()
     assert done.returncode == 0, done.stderr
+    # the checkout's smooth-research.yaml was changed above: run, but its source check says so and it never counts
+    assert "counts for no commit" in done.stderr
+    assert (run_dir / "source_check.start").read_text().startswith("mismatch: uncommitted changes")
+    with project.read() as tx:
+        from smooth_research.tasks import source_check
+        assert source_check(tx.require(c, "Attempt"), project.project.root).startswith("mismatch")
     assert "not recorded: rl run record --observation" in done.stderr  # no rl here: it says how
     assert (run_dir / "end.observation.json").is_file() and not (elsewhere / "research").exists()
     assert not (elsewhere / "where").exists()
@@ -327,3 +333,64 @@ def test_work_seen_first_ends_an_episode_and_its_banner_is_no_new_one(project, r
     monkeypatch.setattr(herdr, "read", lambda pane: "You've hit your session limit")
     monkeypatch.setattr(launch, "limited", lambda host, screen: "You've hit your session limit")
     assert observe._limit_one(project, s, state, recovered, []) is None and "scientist-H1" not in state
+
+
+# -- new series, round 1 (8cffe0f) ---------------------------------------------------------------------------------
+
+def test_the_wrapper_records_as_no_session_and_batched_ends_tell_their_submitters(project, rl, tmp_path):
+    from smooth_research import compute
+    assert "env -u SMOOTH_RESEARCH_SESSION" in compute.end_wrapper("ATT-1", "/r", "pbs", "/p")
+    flow.dispatched(project, rl)
+    a, b = register(rl, "a", 10), register(rl, "b", 10)
+    f = tmp_path / "ends.json"
+    f.write_text(json.dumps([{"attempt_id": x, "execution_state": "ended", "outcome": "success",
+                              "record_id": f"end-{x}"} for x in (a, b)]))
+    out = json.loads(ok(rl("--json", "run", "record", "--observation", f"@{f}", who="coordinator")))
+    assert out["wake"] == [R]
+
+
+def test_no_credential_of_a_git_url_reaches_records_or_steps(project, rl):
+    flow.dispatched(project, rl)
+    _box(project, connect="ssh", code="git", git_url="HTTPS://u:SECRET1@example.invalid/r.git?t=SECRET2")
+    a = _attempt(rl, "a")
+    with project.read() as tx:
+        assert "SECRET" not in json.dumps(tx.require(a, "Attempt")["resource"])
+    for text in (ok(rl("compute", who=R)), ok(rl("compute", "steps", "--attempt", a, who=R))):
+        assert "SECRET" not in text
+
+
+def test_the_url_of_the_git_remote_at_registration_is_the_one_kept(project, rl, tmp_path):
+    from conftest import git
+    flow.dispatched(project, rl)
+    root = project.project.root
+    git(root, "remote", "add", "jobsrepo", str(tmp_path / "A.git"))
+    _box(project, connect="ssh", code="git", git_remote="jobsrepo")
+    a = _attempt(rl, "a")
+    git(root, "remote", "set-url", "jobsrepo", str(tmp_path / "B.git"))
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    assert "names another place" in text and "A.git" in text and "B.git" not in text
+
+
+def test_a_url_that_does_not_parse_does_not_undo_a_disposal(project, rl):
+    flow.dispatched(project, rl)
+    _box(project, connect="ssh", code="git", git_url="https://example.invalid/r.git")
+    a = _attempt(rl, "a")
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    _box(project, connect="ssh", code="git", git_url="https://[broken/r.git")
+    ok(rl("run", "handled", a, "--note", "done", who=R))
+    with project.read() as tx:
+        assert tx.require(a, "Attempt").get("disposed_of")
+
+
+def test_an_episode_seen_before_any_reading_learns_its_windows_later(project, monkeypatch):
+    from smooth_research import herdr, launch
+    s = {"id": "SE-0009", "name": "scientist-H1", "host": "claude", "status": "open", "herdr_pane": "w1:p1"}
+    state = {"scientist-H1": {"host": "claude", "excerpt": "limit", "zero": [], "resets_at": None,
+                              "seen_since": "2026-11-30T00:00:00+00:00"}}
+    monkeypatch.setattr(launch, "bound", lambda store, rec: ("w1:p1", {"agent_status": "idle"}))
+    monkeypatch.setattr(herdr, "read", lambda pane: "limit")
+    monkeypatch.setattr(launch, "limited", lambda host, screen: "limit")
+    monkeypatch.setattr(usage, "reading", lambda host: {"at": "2026-11-30T01:00:00+00:00", "windows": [
+        {"name": "5h", "used": 100.0, "resets_at": 5.0}]})
+    observe._limit_one(project, s, state, {}, [])
+    assert state["scientist-H1"]["zero"] == ["5h"] and state["scientist-H1"]["resets_at"] == 5.0

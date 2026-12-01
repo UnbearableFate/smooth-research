@@ -703,7 +703,10 @@ def cmd_run(args):
             flags["execution_ref"] = {"kind": args.exec_kind, "executor_namespace": args.exec_namespace,
                                       "opaque_id": args.exec_id, "locator": args.exec_locator}
         out = [runs.record(store, {"observed_at": now_utc(), "source": "local-shell", **obs, **flags}) for obs in items]
-        return out[0] if len(out) == 1 else {"records": out, "summary": "\n".join(r["summary"] for r in out)}
+        if len(out) == 1:
+            return out[0]
+        wake = list(dict.fromkeys(n for r in out for n in r.get("wake") or []))  # each end's news, once per session
+        return {"records": out, "summary": "\n".join(r["summary"] for r in out), **({"wake": wake} if wake else {})}
     if a == "import-result":
         reported = load_json_arg(args.manifest)
         if not isinstance(reported, dict):

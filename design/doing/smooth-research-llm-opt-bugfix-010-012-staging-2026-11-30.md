@@ -1,6 +1,6 @@
 # Smooth Research：llm-opt 问题记录 010–012、远程代码暂存（snapshot → detached worktree）、观察者职责与插件问题记录的修改设计
 
-2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整，10.4–10.6 节是代码评审的处理）
+2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整，10.4–10.7 节是代码评审的处理）
 
 来源：
 
@@ -469,6 +469,23 @@ echo "staged: $src"
 | 11 | Medium | 先看到 working 的恢复也记住当时的上限文字；旧格式（只有文字）的记号从读到时起算 |
 | Low | Low | 上限和磁盘提醒的“已键入但记账失败”说成已送达 |
 | 兼容性 | — | 不升版本：格式 8 只在本分支（`aa9f534` 未进 main，没有项目用过），`git_remote`/`git_url` 是可选字段，缺了就是不知道（提示确认，不从今天的配置推断），正是评审建议迁移要做的结果 |
+
+### 10.7 新一组代码评审第 1 轮（`gpt-6.2-astra_8cffe0f_recheck_261201-0142.md`）
+
+用户 12-01 授权再审至多三轮。评审同意记录格式保持 8，也同意第 9 节第 11–12 项的做法；接受 git 命令保持普通超时，但钩子要有自己的截止时间。新报告 5 条 High、4 条 Medium、3 条 Low，全部接受。
+
+| # | 级别 | 处理 |
+|---|---|---|
+| 1 | High | 包装用 `env -u SMOOTH_RESEARCH_SESSION` 记结束（作业继承了提交者的环境，rl 会把“调用者自己”从通知里去掉）；一次记多条观察时合并各条的通知对象；角色卡和 workflow 写明：没有东西报告结束的作业要自己看，过期时观察者提醒 |
+| 2 | High | 本机 checkout 的测试作业也写首尾源码校验（不看未跟踪文件）；已跟踪文件改过的照样运行，但校验说不符，不算任何提交；`source_check` 按项目根解析相对的 `run_dir` |
+| 3 | High | `redact` 不分大小写去掉 http(s) 的用户信息，并去掉所有 URL 的查询串和片段；`repository_identity` 用解析结果重建地址（ssh 登录名保留），记录、`rl compute`、pack 和打印的 clone 命令都不再带凭据 |
+| 4 | High | 登记时记下实际的 clone 地址（配置没给 `git_url` 时取 checkout 里该远端的 URL，在锁外取）；比较时同样取当前的；记录里缺远端或地址时提示先确认 |
+| 5 | High | 删除脚本在锁内先确认 ready 的路径仍是 rl 暂存的那个 worktree（同一个检查），不是就保留不动并以 1 退出 |
+| 6 | Medium | 复用 `repo.git` 时先把 origin 设成这次的地址再 fetch |
+| 7 | Medium | 解析不了的 URL 给空身份而不抛错；删除提示出错只打印说明，不撤销它所跟随的记录 |
+| 8 | Medium | 钩子在 `gitops.within(deadline)` 里：截止后不再问 git，进行中的 git 子进程超时取剩余时间；SessionStart 记宿主会话 id 的读写也在预算内 |
+| 9 | Medium | 进行中的上限 episode 若当初没有读数，之后的读数出现用完的窗口时补上 `zero` 和 `resets_at` |
+| Low | Low | merge-check 的新键只来自 `task.test-source` 事件里的撤回（一开始就不符的结果不改键）；pack 用同一个 `refuted` 判断；补记命令里的路径在生成时用 shell 引号 |
 
 ## 11. 实现中的调整
 

@@ -379,3 +379,23 @@ def test_an_end_file_that_cannot_be_written_says_what_to_record(project, rl, sha
     if os.geteuid() != 0:
         assert out.returncode == 0 and "could not write" in out.stderr and f"--attempt {a}" in out.stderr
         assert not (run_dir / "end.observation.json").exists()
+
+
+def test_a_cleanup_keeps_what_replaced_the_stage_since_it_was_printed(project, rl, shared, tmp_path):
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
+    src = Path(placed(project, a)["source"])
+    os.remove(f"{src}.users/{a}")
+    os.chmod(src, 0o755)
+    os.rename(src, tmp_path / "aside")
+    src.mkdir()
+    (src / "recovery-note.txt").write_text("keep me")
+    kept = sh(cleanup)
+    assert kept.returncode != 0 and "kept for inspection" in kept.stderr and (src / "recovery-note.txt").exists()
+
+
+def test_the_cached_clone_fetches_from_the_repository_each_attempt_names():
+    text = compute._clone("https://example.invalid/b.git")
+    assert "remote set-url origin https://example.invalid/b.git" in text
