@@ -6,7 +6,6 @@ upgrade is not told again."""
 import json
 
 import flow
-import pytest
 from flow import ok
 from test_item_keys import C, H, charge, remote, usage_items  # noqa: F401  (a hypothesis with a remote attempt)
 from test_watch import fake, opened  # noqa: F401  (the fake herdr)

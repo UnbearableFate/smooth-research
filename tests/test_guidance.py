@@ -8,7 +8,6 @@ import re
 from pathlib import Path
 
 import flow
-import pytest
 from flow import ok
 
 from smooth_research import cards, hooks, inbox, pack, sessions

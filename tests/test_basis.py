@@ -4,7 +4,6 @@ basis is corrected."""
 
 from __future__ import annotations
 
-import json
 
 import flow
 from flow import ok
@@ -73,7 +72,6 @@ def test_a_record_that_rests_on_nothing_broken_says_nothing(project, rl):
 
 
 def test_a_result_cited_directly_that_its_runs_source_check_took_back_is_found_like_a_rejected_one(project, rl):
-    import json
     flow.dispatched(project, rl)
     a1, m1 = __import__("test_impl_review_fixes")._evidence_attempt(project, rl, "r1")
     a2, m2 = __import__("test_impl_review_fixes")._evidence_attempt(project, rl, "r2")

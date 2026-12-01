@@ -13,7 +13,6 @@ from conftest import git
 from flow import ok
 
 from smooth_research import schema, snapshot
-from smooth_research.project import find_project
 from smooth_research.store import Store
 from smooth_research.util import RLError, atomic_write, digest_file
 

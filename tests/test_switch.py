@@ -6,7 +6,6 @@ The databases are the frozen files of tests/fixtures/db8, written by 0.15.0; a s
 once, from uv's cache) shows that the old engine still opens the backup, and no longer the switched file."""
 
 import fcntl
-import hashlib
 import json
 import os
 import shutil

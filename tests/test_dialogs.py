@@ -8,7 +8,6 @@ from test_quiet import live
 from test_watch import S, fake, opened  # noqa: F401  (the fake herdr)
 
 from smooth_research import herdr, launch, sessions, watch
-from smooth_research.util import RLError
 
 
 class Dialog:

@@ -23,7 +23,7 @@ from smooth_research.util import RLError, now_utc
 REPO = Path(__file__).resolve().parents[1]
 LAUNCHER = REPO / "plugin" / "bin" / "rl"
 
-from lab import FAKE_ENV, Lab  # noqa: E402  (the launcher test lab, shared with test_launcher.py)
+from lab import Lab  # noqa: E402  (the launcher test lab, shared with test_launcher.py)
 
 
 @pytest.fixture

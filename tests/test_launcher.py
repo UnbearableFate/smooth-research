@@ -10,13 +10,12 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from lab import ENGINE, Lab
+from lab import Lab
 
 pytestmark = pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock (util-linux)")
 

@@ -5,8 +5,6 @@ facts of a merge check stay apart (D4)."""
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
 from pathlib import Path
 
 import flow

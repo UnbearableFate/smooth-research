@@ -3,15 +3,13 @@ of the agent's state is no evidence (its own turn ends too); a host without that
 changes the observer saw, kept in the observer's own file; rl's own notices are not the user."""
 
 import json
-import socket
 
 import flow
 import pytest
 from flow import ok
 from test_watch import _live_coordinator, fake, opened  # noqa: F401  (the fake herdr)
 
-from smooth_research import hooks, inbox, launch, observe, sessions, watch
-from smooth_research.util import now_utc
+from smooth_research import hooks, inbox, launch, sessions, watch
 
 C = "coordinator"
 

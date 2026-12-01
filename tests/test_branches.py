@@ -6,7 +6,7 @@ from __future__ import annotations
 import flow
 from conftest import PLAN, git
 
-from smooth_research import gitops, research, snapshot
+from smooth_research import gitops, research
 from smooth_research.project import find_project
 from smooth_research.schema import SCHEMA_VERSION
 from smooth_research.store import Store

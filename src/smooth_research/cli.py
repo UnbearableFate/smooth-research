@@ -17,7 +17,7 @@ from pathlib import Path
 from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, observe, pack, page, refs,
                research, reviews, runs, sessions, snapshot, tasks, upgrade, usage, verify, watch)
 from .project import ENV_PROJECT, constraint_tiers, find_project
-from .roles import Actor, current, need
+from .roles import Actor, current
 from . import schema
 from .schema import ENUMS, LINKABLE, PAPER_ASSESSMENTS, TASK_DONE
 from .store import Store

@@ -12,7 +12,6 @@ import shlex
 from contextlib import redirect_stderr
 from pathlib import Path
 
-import pytest
 
 from smooth_research import cards
 from smooth_research.cli import build_parser

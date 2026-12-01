@@ -11,7 +11,7 @@ import flow
 import pytest
 from flow import ok
 
-from smooth_research import cli, herdr, sessions, watch
+from smooth_research import herdr, sessions, watch
 from smooth_research.util import RLError
 
 

@@ -2,7 +2,7 @@
 schema 8 project with a delivery waiting, upgraded in place by this code, then written to by the writers of the schema 9
 fields (a second delivery, a new attempt, a session at a dialog), and exported. Run it with `uv run python` from anywhere;
 it works in a temporary directory and replaces the sample there (README.md stays)."""
-import json, os, shutil, subprocess, sys, tempfile
+import json, os, shutil, subprocess, tempfile
 from pathlib import Path
 
 from smooth_research import gitops, snapshot

@@ -7,8 +7,7 @@ import flow
 import pytest
 from flow import ok
 
-from smooth_research import compute, inbox, runs, tasks
-from smooth_research.project import find_project
+from smooth_research import compute, runs, tasks
 
 R = "researcher-T-0002"
 
