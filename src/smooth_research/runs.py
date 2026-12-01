@@ -478,6 +478,9 @@ def record(store: Store, obs: dict) -> dict:
         raise RLError("INVALID", f"execution_state is one of {ENUMS['execution_state']}; outcome one of {ENUMS['outcome']}")
     if obs["outcome"] != "unknown" and obs["execution_state"] != "ended":
         raise RLError("INVALID", "an outcome other than unknown needs execution_state ended")
+    for key, kind in (("execution_ref", dict), ("usage", dict)):  # nested fields: their shape, before anything
+        if obs.get(key) is not None and not isinstance(obs[key], kind):
+            raise RLError("INVALID", f"observation {key} is a JSON object")
     if obs.get("correction_of") and not obs.get("note"):
         raise RLError("INVALID", "a correction needs a note stating the evidence for it")
     parse_time(obs["observed_at"])
@@ -662,6 +665,26 @@ def _best(results: list[dict]) -> str:
         "rejected" if results else "absent")
 
 
+def _late_source(tx, attempt: str, checked: str | None) -> str:
+    """A source check that says, after the attempt's results were imported, that it ran other code than its
+    commit: each of its results that did not know it gets the difference (the report itself stays as it was; an
+    event says when it was learnt). The text for the caller, empty when nothing changed."""
+    from .tasks import refuted
+    if not refuted(checked):
+        return ""
+    run = tx.require(tx.require(attempt, "Attempt")["run_id"], "Run")
+    changed = []
+    for r in tx.all("Result", attempt_id=attempt):
+        if any(m.get("field") == "source" for m in r.get("mismatches") or []):
+            continue
+        diff = {"field": "source", "expected": run.get("code_commit"), "actual": checked}
+        tx.update(r["id"], {"mismatches": [*(r.get("mismatches") or []), diff], "spec_match": False, "usable": False})
+        tx.event("run.result-source", r["id"], f"{attempt}: {checked}")
+        changed.append(r["id"])
+    return (f"\nits run's source check now says {checked}: {', '.join(changed)} kept, not usable as evidence"
+            if changed else "")
+
+
 def import_result(store: Store, actor: Actor, attempt: str, reported: dict, request_id: str) -> dict:
     """Import the result manifest a run wrote (status, metrics, artifacts, and what it ran: arm, seed, commit,
     config, split). One that differs from the registration or the sealed manifest is kept but marked unusable:
@@ -686,7 +709,9 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
     with store.write() as tx:
         previous = tx.request("run.import-result", request_id, payload)
         if previous:
-            return {**previous, "duplicate": True, "summary": f"duplicate request {request_id}: {previous['result']}"}
+            late = _late_source(tx, attempt, checked)
+            return {**previous, "duplicate": True, "summary": f"duplicate request {request_id}: {previous['result']}"
+                    + late}
         att = tx.require(attempt, "Attempt")
         run = tx.require(att["run_id"], "Run")
         _same_run(attempt, run, reported)
@@ -695,7 +720,8 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
         if same:
             result = {"result": same[0]["id"], "attempt": attempt}
             tx.remember("run.import-result", request_id, payload, result)
-            return {**result, "duplicate": True, "summary": f"same manifest already imported as {same[0]['id']}"}
+            return {**result, "duplicate": True, "summary": f"same manifest already imported as {same[0]['id']}"
+                    + _late_source(tx, attempt, checked)}
         mismatches, unreported = _mismatches(tx, run, reported)
         if refuted(checked):  # the code that ran was not the registered commit: a difference from the registration
             mismatches = [*mismatches, {"field": "source", "expected": run.get("code_commit"), "actual": checked}]
@@ -709,9 +735,10 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
                              "usable": not mismatches and not bad and not run.get("deviates")
                              and not (unreported and run["category"] == "evidence")})
         tx.update(attempt, {"result_status": _best(prior + [{"status": reported["status"]}])})
-        if mismatches and run["category"] == "evidence" and not run.get("deviates"):
+        registered = [m for m in mismatches if m["field"] != "source"]  # source: this execution's, not the run's
+        if registered and run["category"] == "evidence" and not run.get("deviates"):
             tx.update(run["id"], {"deviates": True, "deviation": f"result {rid} differs: "
-                                  + ", ".join(m["field"] for m in mismatches)})
+                                  + ", ".join(m["field"] for m in registered)})
         result = {"result": rid, "attempt": attempt}
         tx.remember("run.import-result", request_id, payload, result)
         tx.event("run.import_result", attempt, f"{rid} {reported['status']} ({scope_text})")

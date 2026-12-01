@@ -467,3 +467,124 @@ def test_a_later_reading_fills_a_reset_the_first_did_not_give(project, monkeypat
         {"name": "5h", "used": 100.0, "resets_at": 7.0}]})
     observe._limit_one(project, s, state, {}, [])
     assert state["scientist-H1"]["resets_at"] == 7.0
+
+
+# -- series 3 (bca485d): the three consolidations ------------------------------------------------------------------
+
+def _evidence_attempt(project, rl, rid: str, run: str | None = None) -> tuple[str, Path]:
+    import subprocess
+    args = ["--arm", "mean3", "--seed", "0", "--config", json.dumps({"k": 3})] + (["--run", run] if run else [])
+    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", rid, *args,
+                           "--minutes", "1", who=R)))["attempt"]
+    wt = flow.worktree(project, "T-0002")
+    out_file = wt / "research" / "work" / "T-0002" / f"{rid}.json"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["python3", "sim.py", "--arm", "mean3", "--seed", "0", "--out", str(out_file)],
+                   cwd=wt / "src" / "avg", check=True)
+    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who=R))
+    return att, out_file
+
+
+def test_a_mismatch_learnt_after_the_import_takes_the_result_out_and_spares_a_clean_retry(project, rl):
+    flow.dispatched(project, rl)
+    a, manifest = _evidence_attempt(project, rl, "r1")
+    ok(rl("run", "import-result", "--attempt", a, "--request-id", "i1", "--manifest", manifest.read_text(), who=R))
+    run_dir = project.project.root / "research" / "artifacts" / a
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "source_check.end").write_text("mismatch: uncommitted changes\n")  # learnt late
+    out = ok(rl("run", "import-result", "--attempt", a, "--request-id", "i1", "--manifest", manifest.read_text(),
+                who=R))
+    assert "not usable as evidence" in out
+    with project.read() as tx:
+        [res] = tx.all("Result", attempt_id=a)
+        run_id = tx.require(a, "Attempt")["run_id"]
+        assert res["usable"] is False and not tx.require(run_id, "Run").get("deviates")
+    b, manifest_b = _evidence_attempt(project, rl, "r2", run=run_id)  # a clean retry of the same run
+    ok(rl("run", "import-result", "--attempt", b, "--request-id", "i2", "--manifest", manifest_b.read_text(), who=R))
+    with project.read() as tx:
+        [clean] = tx.all("Result", attempt_id=b)
+        assert clean["usable"] is True
+
+
+def test_a_mismatch_learnt_after_a_test_pass_was_recorded_takes_its_credit(project, rl):
+    from smooth_research.tasks import _matching
+    flow.dispatched(project, rl)
+    a = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "t", "--purpose",
+                         "design-test", "--minutes", "5", who=R)))["attempt"]
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "success", who=R))
+    ok(rl("task", "test", "T-0002", "--record", "pass", "--attempt", a, who=R))
+    run_dir = project.project.root / "research" / "artifacts" / a
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "source_check.start").write_text("mismatch: uncommitted changes\n")
+    out = ok(rl("task", "test", "T-0002", "--record", "pass", "--attempt", a, who=R))
+    assert "no longer counts" in out
+    with project.read() as tx:
+        t = tx.require("T-0002")
+        assert not [x for x in _matching(tx, t) if x.get("attempt") == a]
+
+
+def test_an_attempt_without_recorded_push_places_asks_to_check_them(project, rl, tmp_path):
+    flow.dispatched(project, rl)
+    _box(project, connect="ssh", code="git", git_remote="later", git_url=str(tmp_path / "A.git"))
+    a = _attempt(rl, "a")  # the remote "later" does not exist yet: nothing to record about pushes
+    from conftest import git
+    git(project.project.root, "remote", "add", "later", str(tmp_path / "B.git"))
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    assert "does not say where a push" in text and "git remote get-url --push later" in text
+
+
+def test_a_failed_git_call_never_echoes_its_url(monkeypatch, tmp_path):
+    import subprocess
+    from smooth_research import compute
+    secret = "https://example.invalid/r.git?a=b'c&token=SECRET"
+
+    def timeout(*a, **k):
+        raise subprocess.TimeoutExpired(cmd=["git", "ls-remote", secret], timeout=1)
+    monkeypatch.setattr(subprocess, "run", timeout)
+    assert "SECRET" not in compute._call(tmp_path, "git", "ls-remote", secret)[1]
+    assert "SECRET" not in compute._listed(tmp_path, secret, "refs/heads/")
+    assert "SECRET" not in compute._said(f"fatal: '{secret}' does not appear to be a git repository", (secret,))
+
+
+def test_a_batch_ended_by_a_malformed_entry_still_tells_of_its_recorded_ends(project, rl, tmp_path, monkeypatch):
+    from smooth_research import cli
+    flow.dispatched(project, rl)
+    a = register(rl, "a", 10)
+    told: list = []
+    monkeypatch.setattr(cli, "handoff", lambda store, args, result: told.append(result["wake"]) or ["sent"])
+    f = tmp_path / "ends.json"
+    f.write_text(json.dumps([{"attempt_id": a, "execution_state": "ended", "outcome": "success", "record_id": "e1"},
+                             {"attempt_id": a, "execution_state": "running", "execution_ref": "job-1"}]))
+    code, out, err = rl("run", "record", "--observation", f"@{f}", who="coordinator")
+    assert code != 0 and "is a JSON object" in err and told == [[R]]
+
+
+def test_every_window_seen_exhausted_must_have_room_again(project, monkeypatch):
+    from smooth_research import herdr, launch
+    s = {"id": "SE-0009", "name": "scientist-H1", "host": "claude", "status": "open", "herdr_pane": "w1:p1"}
+    state = {"scientist-H1": {"host": "claude", "excerpt": "limit", "zero": ["5h"], "resets_at": 5.0,
+                              "seen_since": "2026-11-30T00:00:00+00:00"}}
+    monkeypatch.setattr(launch, "bound", lambda store, rec: ("w1:p1", {"agent_status": "idle"}))
+    monkeypatch.setattr(herdr, "read", lambda pane: "limit")
+    monkeypatch.setattr(launch, "limited", lambda host, screen: "limit")
+    reading = {"at": "2026-11-30T01:00:00+00:00", "windows": [{"name": "5h", "used": 100.0, "resets_at": 5.0},
+                                                               {"name": "week", "used": 100.0, "resets_at": 9e9}]}
+    monkeypatch.setattr(usage, "reading", lambda host: reading)
+    observe._limit_one(project, s, state, {}, [])
+    assert state["scientist-H1"]["zero"] == ["5h", "week"] and state["scientist-H1"]["resets_at"] == 9e9
+    reading.update(at="2026-11-30T09:00:00+00:00", windows=[{"name": "5h", "used": 1.0}])  # partial: week unknown
+    observe._limit_one(project, s, state, {}, [])
+    assert "scientist-H1" in state
+
+
+def test_sync_says_where_its_push_went(project, rl, tmp_path):
+    from conftest import git
+    flow.dispatched(project, rl)
+    root = project.project.root
+    for name in ("A.git", "B.git"):
+        git(tmp_path, "init", "-q", "--bare", str(tmp_path / name))
+    git(root, "remote", "add", "jobsrepo", str(tmp_path / "A.git"))
+    git(root, "remote", "set-url", "--push", "jobsrepo", str(tmp_path / "B.git"))
+    _box(project, connect="ssh", code="git", git_remote="jobsrepo")
+    out = json.loads(ok(rl("--json", "compute", "sync", who="coordinator")))
+    assert [p["url"] for p in out["pushed"]] == [str(tmp_path / "B.git")]

@@ -706,7 +706,7 @@ def cmd_run(args):
         for obs in items:
             try:
                 out.append(runs.record(store, {"observed_at": now_utc(), "source": "local-shell", **obs, **flags}))
-            except RLError:  # the ones before it are recorded: their news goes out before the refusal is said
+            except Exception:  # the ones before it are recorded: their news goes out before the failure is said
                 done = list(dict.fromkeys(n for r in out for n in r.get("wake") or []))
                 if done:
                     for line in handoff(store, args, {"wake": done}):

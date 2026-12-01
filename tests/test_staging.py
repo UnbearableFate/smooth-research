@@ -135,13 +135,14 @@ def test_an_interrupted_staging_is_redone_and_an_unmarked_directory_kept(project
     (src / "stray").write_text("x")
     left = stage(rl, a)
     assert left.returncode != 0 and "not staged by rl" in left.stderr and (src / "stray").exists()
-    Path(f"{src}.staging").touch()  # marked, but what is there is no worktree rl began: still kept
+    Path(f"{src}.staging").touch()  # marked, but what is there is not the directory rl made: still kept
     kept = stage(rl, a)
-    assert kept.returncode != 0 and "not a worktree rl began" in kept.stderr and (src / "stray").exists()
+    assert kept.returncode != 0 and "not the directory rl made" in kept.stderr and (src / "stray").exists()
     import shutil
     shutil.rmtree(src)
-    sha = src.name  # as an interrupted run of the script leaves it: a worktree made, not checked, still marked
-    git(store.project.root, "worktree", "add", "-q", "--detach", str(src), sha)
+    src.mkdir()  # as an interrupted run of the script leaves it: its directory noted, a worktree made, still marked
+    Path(f"{src}.id").write_text(str(os.stat(src).st_ino) + "\n")
+    git(store.project.root, "worktree", "add", "-q", "--detach", str(src), src.name)
     redo = stage(rl, a)
     assert redo.returncode == 0, redo.stderr
     assert (src / "plan.md").exists() and not Path(f"{src}.staging").exists() and Path(f"{src}.ready").exists()
@@ -407,16 +408,66 @@ def test_the_cached_clone_fetches_from_the_repository_each_attempt_names():
     assert "remote set-url origin https://example.invalid/b.git" in text
 
 
-def test_a_removal_interrupted_after_taking_the_stage_aside_never_deletes_what_came_since(project, rl, shared):
+def _interrupted_removal(project, rl) -> tuple[str, Path, str]:
+    """A stage whose removal stopped after marking it in transition and deleting part of it."""
     a = register(rl, "a")
     assert stage(rl, a).returncode == 0
     ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
     [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
     src = Path(placed(project, a)["source"])
     os.remove(f"{src}.users/{a}")
-    os.rename(src, f"{src}.removing")  # as the script does just before it is interrupted
+    os.rename(f"{src}.ready", f"{src}.staging")
+    os.chmod(src, 0o755)
+    os.chmod(src / "plan.md", 0o644)
+    os.remove(src / "plan.md")
+    return a, src, cleanup
+
+
+def test_an_interrupted_removal_is_finished_by_the_next_one(project, rl, shared):
+    store, _ = shared
+    _, src, cleanup = _interrupted_removal(project, rl)
+    done = sh(cleanup)
+    assert done.returncode == 0, done.stderr
+    assert not src.exists() and not Path(f"{src}.id").exists() and str(src) not in git(store.project.root,
+                                                                                         "worktree", "list")
+
+
+def test_a_directory_that_replaced_an_interrupted_removal_is_kept(project, rl, shared, tmp_path):
+    _, src, cleanup = _interrupted_removal(project, rl)
+    os.rename(src, tmp_path / "aside")
     src.mkdir()
     (src / "recovery-note.txt").write_text("keep me")
-    again = sh(cleanup)
-    assert again.returncode != 0 and (src / "recovery-note.txt").exists()
-    assert not Path(f"{src}.removing").exists()  # what it had taken aside is finished
+    for script in (cleanup, scripts(ok(rl("compute", "steps", "--attempt", register(rl, "b"), who=R)))[0]):
+        kept = sh(script)
+        assert kept.returncode != 0 and "not the directory rl made" in kept.stderr
+        assert (src / "recovery-note.txt").exists()
+
+
+def test_staging_right_after_an_interrupted_removal_stages_again(project, rl, shared):
+    _, src, _ = _interrupted_removal(project, rl)
+    b = register(rl, "b")
+    again = stage(rl, b)
+    assert again.returncode == 0, again.stderr
+    assert (src / "plan.md").exists() and Path(f"{src}.ready").exists() and not Path(f"{src}.staging").exists()
+
+
+def test_a_stray_removing_directory_is_not_touched(project, rl, shared):
+    a = register(rl, "a")
+    src = Path(placed(project, a)["source"])
+    src.parent.mkdir(parents=True, exist_ok=True)
+    Path(f"{src}.removing").mkdir()
+    (Path(f"{src}.removing") / "note").write_text("mine")
+    assert stage(rl, a).returncode == 0
+    assert (Path(f"{src}.removing") / "note").exists()
+
+
+def test_staging_leaves_the_records_of_other_worktrees_alone(project, rl, shared, tmp_path):
+    store, _ = shared
+    root = store.project.root
+    other = tmp_path / "other-wt"
+    git(root, "worktree", "add", "-q", "--detach", str(other), "HEAD")
+    os.rename(other, tmp_path / "away")  # out of reach for a while (an unmounted disk)
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    os.rename(tmp_path / "away", other)
+    assert subprocess.run(["git", "-C", str(other), "status", "--porcelain"], capture_output=True).returncode == 0

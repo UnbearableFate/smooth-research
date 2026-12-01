@@ -234,6 +234,24 @@ def effective_git_url(project: Project, res: Resource) -> str | None:
     return repository_identity(url) or None
 
 
+def push_targets(project: Project, res: Resource, rec: dict | None) -> tuple[list[str], str | None]:
+    """Where an attempt's commit is pushed: the one decision every push step follows (design 010-012, 4.2). The
+    remote's name while it still pushes where the attempt recorded; the recorded push URLs when the name pushes
+    elsewhere now; the name with a request to check it when the record does not say (an older attempt, or a remote
+    that did not exist when it was registered)."""
+    remote = res.git_remote
+    if not rec or rec.get("code") != "git":
+        return [remote], None
+    if not rec.get("git_push"):
+        clone = rec.get("git_url") or effective_git_url(project, res) or "the repository the host clones"
+        return [remote], (f"the record does not say where a push of {rec.get('name')}'s attempt went: check that "
+                          f"git remote get-url --push {remote} names {clone} before you push")
+    if git_push_urls(project, res) == rec["git_push"]:
+        return [remote], None
+    return list(rec["git_push"]), (f"git remote {remote} pushes elsewhere now; this commit goes where the attempt "
+                                   f"was registered to push: {', '.join(rec['git_push'])}")
+
+
 def git_push_urls(project: Project, res: Resource) -> list[str]:
     """Where a push to a code: git resource's remote goes now (its push URLs in the checkout), without
     credentials, sorted; empty when git cannot say."""
@@ -276,10 +294,12 @@ def steps(store: Store, name: str | None = None, commit: str | None = None, atte
     if commit is None and not attempt:
         commit = _git(project.checkout, "rev-parse", "--verify", "--quiet", "HEAD", check=False) or None
     facts = _git_facts(project, res, commit)
-    if placed and kept.get("git_push") and res.code == "git" and git_push_urls(project, res) != kept["git_push"]:
-        facts["push_to"] = kept["git_push"]  # the remote's name pushes elsewhere now: the recorded places
-        notes.append(f"note: git remote {res.git_remote} pushes elsewhere now; {attempt}'s commit goes where it was "
-                     f"registered to go: {', '.join(kept['git_push'])}")
+    if placed and res.remote and res.code == "git":
+        targets, why = push_targets(project, res, kept)
+        if targets != [res.git_remote]:
+            facts["push_to"] = targets
+        if why:
+            notes.append(f"note: {why}")
     if commit and facts.get("commit"):
         commit = facts["commit"]
     if facts.get("problem"):
@@ -392,7 +412,7 @@ def _vars(where: dict, sha: str, att: str | None) -> str:
     ws = src.rsplit("/src/", 1)[0]
     use = _sh(att) if att else "\"manual-$(date -u +%Y%m%dT%H%M%S)-$$\""
     return (f"ws={_sh(ws)}; sha={sha}; att={use}; repo={_sh(where['repo'])}\n"
-            'src="$ws/src/$sha"; ready="$src.ready"; mark="$src.staging"; users="$src.users"\n')
+            'src="$ws/src/$sha"; ready="$src.ready"; mark="$src.staging"; users="$src.users"; id="$src.id"\n')
 
 
 # The uses noted for a stage: 0 when none is (an empty claims directory, or none yet while it is being staged), 1
@@ -412,23 +432,27 @@ CLAIMS = """claims() {
 }"""
 
 
-# Whether $src is a worktree of $repo at its own top (a directory rl began to stage, or staged): what an interrupted
-# staging leaves may be removed; anything else at that path is someone's, kept.
-OURS = """ours() {
-  [ -d "$src" ] && [ ! -L "$src" ] || return 1
-  t=$(git -C "$src" rev-parse --show-toplevel 2>/dev/null) || return 1
-  [ "$t" = "$(cd "$src" && pwd -P)" ] || return 1
-  c1=$(git -C "$src" rev-parse --path-format=absolute --git-common-dir) || return 1
-  c2=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir) || return 1
-  [ "$c1" = "$c2" ]
-}"""
-
-# Removing a stage takes the directory it verified aside first ($src.removing, under the lock) and deletes only that:
-# a removal interrupted and run again finishes the directory it took, never what came to $src since.
-TAKEN = """gone="$src.removing"
-finish_removal() {
-  if [ -e "$gone" ]; then chmod -R u+w "$gone"; rm -rf "$gone"; fi
-  git -C "$repo" worktree prune
+# The one recovery both scripts share (design 010-012, 4.3/4.5). A stage's directory is made by its staging script,
+# which notes the directory's inode in $src.id before anything goes into it: the durable proof that this directory
+# is the one rl made, kept through an interruption at any point. Only such a directory is removed, with only git's
+# record of that one worktree; anything else at the path is someone's and is kept for inspection.
+OWN = """own() {
+  [ -d "$src" ] && [ ! -L "$src" ] && [ -f "$id" ] || return 1
+  [ "$(ls -di "$src" | awk '{print $1}')" = "$(cat "$id")" ]
+}
+forget() {  # git's record of the worktree at $src (by the path it noted), and no other
+  common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  for d in "$common"/worktrees/*; do
+    [ -f "$d/gitdir" ] || continue
+    g=$(cat "$d/gitdir")
+    if [ "$g" = "$src/.git" ] || [ "$g" = "${real:-}/.git" ]; then rm -rf "$d"; fi
+  done
+  return 0
+}
+remove_own() {  # the directory rl made at $src (own() said so) and git's record of it
+  real=$( (cd "$src" 2>/dev/null && pwd -P) || true)
+  if [ -e "$src" ]; then chmod -R u+w "$src"; rm -rf "$src"; fi
+  forget; rm -f "$id"
 }"""
 
 
@@ -437,26 +461,24 @@ def stage_script(where: dict, sha: str, att: str | None) -> str:
     without an attempt (steps --commit) a manual use, released by the command it prints."""
     return ("set -eu\n" + _vars(where, sha, att)
             + 'mkdir -p "$ws/src" "$ws/runs"\nexec 9>"$ws/src/.stage.lock"; flock 9\n' + CHECK + "\n" + CLAIMS
-            + "\n" + OURS + "\n" + TAKEN + "\n"
-            + 'finish_removal  # what an interrupted removal took aside\n'
-              'if [ -e "$mark" ]; then  # left by an interrupted staging: redone when nothing uses it and it is ours\n'
+            + "\n" + OWN + "\n"
+            + 'if [ -e "$mark" ]; then  # an interrupted staging or removal: redone when nothing uses it\n'
               '  rc=0; claims || rc=$?\n'
               '  [ "$rc" = 0 ] || { echo "$src is marked in transition: kept for inspection" >&2; exit 1; }\n'
-              '  if [ -e "$src" ]; then\n'
-              '    ours || { echo "$src is not a worktree rl began: kept for inspection (remove it, and $mark, by '
-              'hand)" >&2; exit 1; }\n'
-              '    mv "$src" "$gone"; finish_removal\n'
-              '  fi\n'
-              '  git -C "$repo" worktree prune; rm -f "$ready" "$mark"\n'
+              '  if [ -e "$src" ] && ! own; then echo "$src is not the directory rl made: kept for inspection '
+              '(remove it, and $mark, by hand)" >&2; exit 1; fi\n'
+              '  remove_own; rm -f "$ready" "$mark"\n'
               'fi\n'
               'if [ -e "$ready" ]; then\n'
-              '  check || { echo "staged source $src fails its check: kept for inspection" >&2; exit 1; }\n'
+              '  { check && { [ ! -f "$id" ] || own; }; } || { echo "staged source $src fails its check: kept for '
+              'inspection" >&2; exit 1; }\n'
               '  rc=0; claims >/dev/null || rc=$?\n'
               '  [ "$rc" != 2 ] || { echo "$src: its uses cannot be told: not used" >&2; exit 1; }\n'
               'else\n'
-              '  if [ -e "$src" ]; then echo "$src exists but was not staged by rl (no marker): kept for '
-              'inspection" >&2; exit 1; fi\n'
+              '  if [ -e "$src" ] || [ -L "$src" ]; then echo "$src exists but was not staged by rl (no marker): kept '
+              'for inspection" >&2; exit 1; fi\n'
               '  : > "$mark"\n'
+              '  mkdir "$src"; ls -di "$src" | awk \'{print $1}\' > "$id"  # this directory is rl\'s from now on\n'
               '  git -C "$repo" worktree add --detach "$src" "$sha"\n'
               '  git -C "$src" submodule update --init --recursive\n'
               '  chmod -R a-w "$src"\n'
@@ -473,28 +495,24 @@ def stage_script(where: dict, sha: str, att: str | None) -> str:
 
 def cleanup_script(where: dict, sha: str) -> str:
     """The script that removes a staged worktree once no attempt uses it, judged when it runs, under the staging
-    lock (layout worktree): the uses are looked at and the directory is verified as the stage before anything
-    changes, then taken aside and deleted there; any doubt keeps it."""
+    lock (layout worktree): the uses are looked at and the directory is verified as the one rl made before anything
+    changes; an interruption leaves it marked, and the next removal or staging finishes it; any doubt keeps it."""
     return ("set -eu\n" + _vars(where, sha, "-")
-            + 'exec 9>"$ws/src/.stage.lock"; flock 9\n' + CHECK + "\n" + CLAIMS + "\n" + OURS + "\n" + TAKEN + "\n"
-            + 'if [ -e "$gone" ]; then  # an interrupted removal: finish the directory it took aside\n'
-              '  finish_removal\n'
-              '  if [ ! -e "$src" ] && [ ! -e "$mark" ]; then rm -f "$ready"; rm -rf "$users"; echo "removed $src"; '
-              'exit 0; fi\n'
-              'fi\n'
-              'if [ ! -e "$ready" ] && [ ! -e "$mark" ]; then echo "$src is not a stage rl made: nothing removed"; '
+            + 'exec 9>"$ws/src/.stage.lock"; flock 9\n' + CHECK + "\n" + CLAIMS + "\n" + OWN + "\n"
+            + 'if [ ! -e "$ready" ] && [ ! -e "$mark" ]; then echo "$src is not a stage rl made: nothing removed"; '
               'exit 0; fi\n'
               'rc=0; claims || rc=$?\n'
               'if [ "$rc" = 1 ]; then exit 0; elif [ "$rc" != 0 ]; then exit 1; fi\n'
               'if [ -e "$ready" ]; then\n'
-              '  check || { echo "$src is not the staged worktree of $sha any more: kept for inspection" >&2; exit 1; }\n'
-              'elif [ -e "$src" ] && ! ours; then  # marked: an interrupted staging\n'
-              '  echo "$src is not a worktree rl began: kept for inspection" >&2; exit 1\n'
+              '  { check && { [ ! -f "$id" ] || own; }; } || { echo "$src is not the staged worktree of $sha any '
+              'more: kept for inspection" >&2; exit 1; }\n'
+              '  [ -f "$id" ] || ls -di "$src" | awk \'{print $1}\' > "$id"  # (staged by an earlier build: checked)\n'
+              '  mv "$ready" "$mark"  # in transition: an interruption leaves it marked, and its directory noted\n'
+              'elif [ -e "$src" ] && ! own; then\n'
+              '  echo "$src is not the directory rl made: kept for inspection" >&2; exit 1\n'
               'fi\n'
-              'if [ -e "$src" ]; then mv "$src" "$gone"; fi  # verified: taken aside, so a rerun finishes only this\n'
-              'rm -f "$ready" "$mark"\n'
-              'finish_removal\n'
-              'rm -rf "$users"; echo "removed $src"')
+              'remove_own\n'
+              'rm -rf "$users"; rm -f "$mark"; echo "removed $src"')
 
 
 def end_wrapper(att: str, run_dir: str, source: str, deliver: str | None = None, before: str = "",
@@ -604,9 +622,9 @@ def _sync_steps(project: Project, res: Resource, commit: str | None, facts: dict
                              "the rm -f it prints.")
             return lines
         branch, pushed = facts.get("branch"), facts.get("pushed") or []
-        if pushed:
+        if pushed and not facts.get("push_to"):  # (the remote's tracking refs say nothing about other places)
             lines.append(f"   a. Already on {', '.join(pushed)} (as of the last push or fetch).")
-        elif branch and branch.startswith("sr-accept/"):
+        elif branch and branch.startswith("sr-accept/") and not facts.get("push_to"):
             lines.append(f"   a. Push it: rl compute sync (it pushes the merge candidate {branch})")
         elif branch:
             lines.append(f"   a. Push it (in {facts['checkout']}): " + "; ".join(
@@ -654,9 +672,9 @@ def _snapshot_steps(project: Project, res: Resource, commit: str | None, facts: 
     if res.code == "git":
         branch = facts.get("branch")
         pushed = facts.get("pushed") or []
-        if pushed:
+        if pushed and not facts.get("push_to"):  # (the remote's tracking refs say nothing about other places)
             lines.append(f"   a. Already on {', '.join(pushed)} (as of the last push or fetch).")
-        elif branch and branch.startswith("sr-accept/"):  # a merge candidate: rl replaces it on each round
+        elif branch and branch.startswith("sr-accept/") and not facts.get("push_to"):  # a merge candidate: rl replaces it on each round
             lines.append(f"   a. Push it: rl compute sync (it pushes the merge candidate {branch})")
         elif branch:
             lines.append(f"   a. Push it (in {facts['checkout']}): " + "; ".join(
@@ -772,14 +790,24 @@ def _fetch_steps(project: Project, res: Resource, att: str, where: dict) -> list
 QUIET = {"GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}  # fail instead of asking for a password
 
 
+def _said(text: str, args: tuple[str, ...]) -> str:
+    """A command's output as rl prints it: each repository address among its arguments as its credential-free
+    identity, then whatever else looks like a credential left out."""
+    for a in args:
+        if ("://" in a or "@" in a or "?" in a) and len(a) > 3:
+            text = text.replace(a, repository_identity(a) or "<repository>")
+    return redact(text)
+
+
 def _call(cwd: Path, *args: str, timeout: int = 300) -> tuple[bool, str]:
-    """Run git or gh without prompts: (succeeded, the last of its output, credentials left out)."""
+    """Run git or gh without prompts: (succeeded, the last of its output, credentials left out). A failure to run
+    names the command, never its arguments (a timeout's message carries them whole)."""
     try:
         done = subprocess.run(list(args), cwd=cwd, capture_output=True, text=True, timeout=timeout,
                               env={**os.environ, **QUIET})
     except (OSError, subprocess.SubprocessError) as exc:
-        return False, redact(str(exc))
-    return done.returncode == 0, redact((done.stderr.strip() + "\n" + done.stdout.strip()).strip())[-400:]
+        return False, f"{' '.join(args[:2])}: {type(exc).__name__}"
+    return done.returncode == 0, _said((done.stderr.strip() + "\n" + done.stdout.strip()).strip(), args)[-400:]
 
 
 def _create_repository(store: Store, top: Path, remote: str) -> tuple[str | None, str]:
@@ -819,9 +847,9 @@ def _listed(checkout: Path, url: str, prefix: str) -> dict[str, str] | str:
         done = subprocess.run(["git", "ls-remote", url, f"{prefix}*"], cwd=checkout, capture_output=True, text=True,
                               timeout=120, env={**os.environ, **QUIET})
     except (OSError, subprocess.SubprocessError) as exc:
-        return redact(str(exc))
+        return f"git ls-remote: {type(exc).__name__}"
     if done.returncode != 0:
-        return redact(done.stderr.strip())[-300:] or f"git ls-remote exited {done.returncode}"
+        return _said(done.stderr.strip(), (url,))[-300:] or f"git ls-remote exited {done.returncode}"
     found = {}
     for line in done.stdout.splitlines():
         parts = line.split()
@@ -942,13 +970,15 @@ def sync(store: Store, name: str | None = None) -> dict:
             upstream = _git(checkout, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}", check=False)
             ok, said = _call(checkout, "git", "push", *([] if upstream else ["-u"]), remote, branch)
             if ok:
-                pushed.append({"remote": remote, "branch": branch, "commit": head, "url": repository_identity(url)})
+                to = ", ".join(sorted({repository_identity(u) for u in _push_urls(checkout, remote)} - {""})) \
+                    or repository_identity(url)  # where the push went (a remote may push elsewhere than it fetches)
+                pushed.append({"remote": remote, "branch": branch, "commit": head, "url": to})
                 if "up-to-date" in said:  # nothing new went out: no event
-                    lines.append(f"{branch} ({head[:12]}) is already on {remote} ({repository_identity(url)})")
+                    lines.append(f"{branch} ({head[:12]}) is already on {remote} ({to})")
                 else:
-                    lines.append(f"pushed {branch} ({head[:12]}) to {remote} ({repository_identity(url)})")
+                    lines.append(f"pushed {branch} ({head[:12]}) to {remote} ({to})")
                     with store.write() as tx:
-                        tx.event("compute.push", None, f"{branch} {head[:12]} -> {remote} {repository_identity(url)}")
+                        tx.event("compute.push", None, f"{branch} {head[:12]} -> {remote} {to}")
             else:
                 problems.append(f"git push {remote} {branch} failed: {said}. Fix it (never force a shared branch), "
                                 "then rl compute sync")

@@ -133,11 +133,10 @@ def _limit_one(store: Store, s: dict, state: dict, recovered: dict, items: list[
             recovered[name] = {"text": text, "at": now_utc()}  # passed, though the pane still shows it
         else:
             rec.update(excerpt=text, at=now_utc())
-            if not rec.get("zero") or not rec.get("resets_at"):  # what the first reading did not say, a later
-                zero, resets, _ = _zero_windows(host)                # one about the same windows may
-                if zero:
-                    rec.update(zero=sorted(set(rec.get("zero") or []) | set(zero)),
-                               resets_at=resets or rec.get("resets_at"))
+            zero, resets, _ = _zero_windows(host)  # every window seen exhausted in the episode, the latest reset
+            if zero:                               # of them: recovery needs room in all of them, after that reset
+                rec.update(zero=sorted(set(rec.get("zero") or []) | set(zero)),
+                           resets_at=max([r for r in (resets, rec.get("resets_at")) if r] or [None]))
             return None
     elif text:
         if name in recovered:

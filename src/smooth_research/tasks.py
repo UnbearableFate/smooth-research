@@ -446,8 +446,8 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
         if same:  # one job, one result: a repeated report changes nothing, but fills in a check not read before
             if same[0]["outcome"] != outcome:
                 raise RLError("CONFLICT", f"{attempt}'s result is recorded as {same[0]['outcome']} already")
-            stored = same[0].get("source_check")
-            if not (stored is not None and not conclusive(stored) and conclusive(checked)):
+            stored = same[0].get("source_check")  # unknown when recorded (no value, or not conclusive): a later
+            if not (not conclusive(stored) and conclusive(checked)):  # conclusive check fills it in
                 return {"id": tid, "passed": ok, "duplicate": True,
                         "summary": f"{tid}: {attempt}'s result ({outcome}) is recorded already"}
             # the check was not known when it was recorded; filling it in is not changing a fact (4.4)
@@ -472,7 +472,7 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
     said = {"unverified": "\nits source check could not be read (source_check.start/.end in the run directory): "
                           "it counts for now and is flagged; once the files are there, run this command again",
             None: "", "ok": ""}.get(checked, f"\nits source check says {checked}: recorded, and it counts for no "
-                                             "commit (the task worktree was not the commit it tested)")
+                                             "commit (the code it ran was not the commit it tested)")
     if same:
         said = f"\n{attempt}'s result ({outcome}) was recorded already; its source check is now {checked}" + (
             "" if checked == "ok" else ": it no longer counts for any commit")

@@ -504,9 +504,9 @@ echo "staged: $src"
 | 9 | Medium | episode 缺 `resets_at` 时，之后同样用完的读数补上 |
 | Low | Low | 不改：一个从未覆盖合并提交的临时通过被撤回时，merge-check 会多一次通知。判断“这次撤回是否改变了覆盖”要在 inbox 里重算历史覆盖，代价大于多一条提醒 |
 
-### 10.9 新一组代码评审第 3 轮（`gpt-6.2-astra_bca485d_recheck_261201-0215.md`）：未处理
+### 10.9 新一组代码评审第 3 轮（`gpt-6.2-astra_bca485d_recheck_261201-0215.md`）
 
-评审接受用 `Result.mismatches` 记源码不符、接受 merge-check 的 Low 不改；第 2 轮的 #6–8 已解决。三轮已满，下面 6 条 High、4 条 Medium 尚未处理，交用户决定（2026-12-01）。
+评审接受用 `Result.mismatches` 记源码不符、接受 merge-check 的 Low 不改；第 2 轮的 #6–8 已解决。三轮已满，下面 6 条 High、4 条 Medium 交用户决定（2026-12-01）。用户选择按评审建议的三处合并全部修掉、再开一组至多三轮的评审，见 10.10。
 
 | # | 级别 | 问题 | 性质 |
 |---|---|---|---|
@@ -520,6 +520,20 @@ echo "staged: $src"
 | 8 | Medium | 批量记录中第二条形状不对（非 `RLError` 异常）时，已记下的第一条不通知 | 修法未覆盖的路径 |
 | 9 | Medium | episode 中途新用完的窗口不再并入，部分读数就判恢复 | 修法未覆盖的路径 |
 | 10 | Medium | `rl compute sync` 的事件和输出记的是 fetch 地址而不是实际 push 地址 | 修法未覆盖的路径 |
+
+### 10.10 第 3 轮的处理：三处合并
+
+几轮下来，修法总是漏掉相邻路径，所以这次不再逐条补，而是把三类逻辑各收成一处（用户 2026-12-01 选定）。
+
+**一、暂存与删除共用一套恢复，所有权有持久证据。** 暂存在建目录后立刻把它的 inode 号写进 `$src.id`；`own()` 只在 `$src` 是真目录、不是符号链接、inode 与 `.id` 一致时为真。两个脚本进门先收尾过渡：有过渡标记时，`$src` 不在或确是自己的就删掉（`remove_own`）并清标记，否则保留、退出待查；就绪状态下还要求检查通过且（有 `.id` 时）`own`。`.removing` 改名机制去掉，不再有按路径名信任的目录。仓库级 `git worktree prune` 去掉，`forget` 只删 gitdir 指向本 `$src` 的那一条管理目录。解决 #3、#4、#7。
+
+**二、push 目的地只在一处决定。** `push_targets(project, res, rec)` 给出要推的地址和说明：没有记录或不是 git 时推远端名；记录里没有 `git_push` 时推远端名并要求先核对 `git remote get-url --push`；当前 push 地址与记下的一致时推远端名；不一致时推记下的地址。`steps` 的普通分支、“Already on” 的跳过、`sr-accept/` 交给 `rl compute sync` 的分支都先看这个结果，目的地变了就不跳过、不交给 sync，直接打印推到记下地址的命令。`sync` 的事件和返回的 `pushed[].url` 记实际 push 地址（去凭据），没有 push 地址才记 fetch 地址。git 调用失败与超时的诊断不再回显 argv，输出里像 URL 的参数先换成 `repository_identity` 再脱敏。解决 #5、#6、#10。
+
+**三、源码评估按 attempt，晚到的结论可以改它。** 源码不符只记在那次 attempt 的结果上（`mismatches` 里的 `source` 条目，`usable=false`），不再把整个 Run 标为偏离，同一 Run 的干净重试照常可用。测试记录的补充条件改为“已存的不是结论、新读到的是结论”，所以先记了通过、后来读到不符时，重放会撤掉这次通过的计数（原记录与事件保留）。导入的两条重复路径（同一 request id、新 request id）都重读校验，读到不符就给这次 attempt 的结果补上 `source` 条目、改为不可用，并记事件 `run.result-source`。解决 #1、#2。
+
+另两条：批量记录中任何异常（不只 `RLError`）都先把已记下的结束通知出去再报错，`execution_ref`、`usage` 不是 JSON 对象时直接报 INVALID（#8）；episode 每拍都把新用完的窗口并入、取最晚的 `resets_at`，恢复仍要求每个见过用完的窗口都有新读数显示有余量（#9）。
+
+每条都有回归测试（`tests/test_staging.py`、`tests/test_impl_review_fixes.py` 的 series 3 部分），全套 467 个测试通过。
 
 ## 11. 实现中的调整
 
