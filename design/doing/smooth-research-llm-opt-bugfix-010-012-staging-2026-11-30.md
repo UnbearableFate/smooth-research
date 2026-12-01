@@ -1,6 +1,6 @@
 # Smooth Research：llm-opt 问题记录 010–012、远程代码暂存（snapshot → detached worktree）、观察者职责与插件问题记录的修改设计
 
-2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整，10.4–10.8 节是代码评审的处理）
+2026-11-30 · 第四稿（按三轮评审修订：`reports/DOING/code_review/gpt-6.2-astra_f2fb265_261130-1253.md`、`gpt-6.2-astra_bd7f764_recheck_261130-1308.md`、`gpt-6.2-astra_1d4a1b1_recheck_261130-1321.md`；第 10 节逐条列出处理），已实现（第 11 节列出实现中的调整，10.4–10.9 节是代码评审的处理，10.9 列出未处理的问题）
 
 来源：
 
@@ -503,6 +503,23 @@ echo "staged: $src"
 | 8 | Medium | `contains` 先找仓库顶层，再按剩余时间起 `merge-base` |
 | 9 | Medium | episode 缺 `resets_at` 时，之后同样用完的读数补上 |
 | Low | Low | 不改：一个从未覆盖合并提交的临时通过被撤回时，merge-check 会多一次通知。判断“这次撤回是否改变了覆盖”要在 inbox 里重算历史覆盖，代价大于多一条提醒 |
+
+### 10.9 新一组代码评审第 3 轮（`gpt-6.2-astra_bca485d_recheck_261201-0215.md`）：未处理
+
+评审接受用 `Result.mismatches` 记源码不符、接受 merge-check 的 Low 不改；第 2 轮的 #6–8 已解决。三轮已满，下面 6 条 High、4 条 Medium 尚未处理，交用户决定（2026-12-01）。
+
+| # | 级别 | 问题 | 性质 |
+|---|---|---|---|
+| 1 | High | 先记了通过、后来才出现的不符校验，重放时不改评估（测试和导入结果都是） | 修法未覆盖的路径 |
+| 2 | High | 一个 attempt 的源码不符把整个 Run 标为偏离，同一 Run 的干净重试也不可用 | 第 2 轮修法引入的回归 |
+| 3 | High | 暂存恢复会删掉不是自己建的目录：预先存在的 `$src.removing`；过渡标记下同仓库的另一个 worktree | 修法未覆盖的路径 |
+| 4 | High | 每次暂存都跑全仓库的 `git worktree prune`，可能清掉暂时不可达的其他 worktree 的管理目录 | 第 2 轮修法引入的回归 |
+| 5 | High | 几条 push 路径仍按当前远端：`rl compute sync` 推候选分支、“Already on” 的判断、没记下 `git_push` 的 attempt | 修法未覆盖的路径 |
+| 6 | High | git 失败输出和超时异常里的 URL 仍可能带凭据（引号后的令牌参数） | 修法未覆盖的路径 |
+| 7 | Medium | 删除中断后紧接着暂存同一提交，两个脚本都卡住 | 修法未覆盖的路径 |
+| 8 | Medium | 批量记录中第二条形状不对（非 `RLError` 异常）时，已记下的第一条不通知 | 修法未覆盖的路径 |
+| 9 | Medium | episode 中途新用完的窗口不再并入，部分读数就判恢复 | 修法未覆盖的路径 |
+| 10 | Medium | `rl compute sync` 的事件和输出记的是 fetch 地址而不是实际 push 地址 | 修法未覆盖的路径 |
 
 ## 11. 实现中的调整
 
