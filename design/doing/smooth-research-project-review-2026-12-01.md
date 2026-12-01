@@ -5,7 +5,7 @@
 来源与范围：
 
 - 用户 2026-12-01 要求按 `design/review_prompt.md` 审查整个项目，产出修改设计方案而不是审查报告，再交给 codex 审核，敲定最终方案。审查对象是 `redesign-v6-impl` 分支的 HEAD 86d05ad（插件 0.7.0，记录格式 8）：`src/smooth_research/`（16 910 行）、`plugin/bin/rl`、`hosts/`、`plugin/skills/`、`docs/`、`tests/`（492 个测试）。
-- 用户 2026-12-01 已决定：LatticeDB 升级到 0.18.1（第 2 节）；D2、F1 按作者的建议；rl 继续在项目自己的 `.venv` 上运行；E4 不做，选最快最省事的做法；项目只有用户自己使用，不防有人故意破坏（第 15 节）。
+- 用户 2026-12-01 已决定：LatticeDB 升级到 0.18.1（第 2 节）；D2、F1 按作者的建议；rl 继续在项目自己的 `.venv` 上运行；E4 不做，选最快最省事的做法；项目只有用户自己使用，不防有人故意破坏；评审写明目的、避免过度挑错（F10，第三轮之后加入，没有送审）。详见第 15 节。
 - 按 AGENTS.md 第 4 条，本文是事前参考，实现时按实际情况调整并回写。代码位置以 86d05ad 为准。
 
 ## 0. 结论一览
@@ -17,7 +17,7 @@
 | C 待办规则 | 事项键不含原因的实例；"作业还欠什么"有三种判断；只记了候选的树没有事项；取消的任务的事项发错人 | 键带实例；一个 `settled`、一个 `waits`；按经手人给事项；按任务状态分派 | 中 |
 | D 任务与验收 | 交付后再提交，提示给的两条路都被拒；同一仓库的新项目静默复用旧分支；交付的输出按工作树而不是交付的提交检查；ff 失败一律记成冲突；带未跟踪脚本的测试给提交记 pass | 验收审过的交付提交，允许重新交付，每次交付的事实追加保存（升级前的交付在第一次重交时补上）；新项目的分支带随机项目 ID；在交付提交的树上按字面路径检查输出；如实报告失败原因；有未跟踪文件的测试照记，但不算这个提交通过，提示不再建议忽略测试用到的文件 | 中 |
 | E 远程运行与暂存 | checkout 布局的结束校验驳回实验结果；不同项目的 attempt 在同一工作区共用 `runs/ATT-…` 与执行器请求键；同一提交并发发布归档时可能发布空目录；flock 在 Miyabi 上未经核实 | 按用途与实际执行目录做来源校验；新 attempt 的运行目录、占用名与请求键带项目 ID；归档各用自己的临时目录再发布；本机暂存不变；先在两个节点上验证锁 | 高 |
-| F 研究记录与评审 | 后来的 fail 轮被较早的 pass 掩盖；`needs_recheck` 不进结论材料与 finalize；关不掉上一轮的发现与讨论；导出较新格式时静默丢记录；`rl paper link --note-file` 必崩 | 按目标跨轮次看结论与发现；读时计算依赖失效；放开两处关闭；导出与恢复如实；修崩溃 | 高 |
+| F 研究记录与评审 | 后来的 fail 轮被较早的 pass 掩盖；`needs_recheck` 不进结论材料与 finalize；关不掉上一轮的发现与讨论；导出较新格式时静默丢记录；`rl paper link --note-file` 必崩；评审没写目的、没定义严重度，容易过度挑错，一条 low 也要多一次复查 | 按目标跨轮次看结论与发现；读时计算依赖失效；放开两处关闭；导出与恢复如实；修崩溃；评审者卡写明评审为了什么，严重度按对结论的影响定，low 只是备注 | 高 |
 | G 引导与文档 | 卡片要求"没事就结束回合"、依赖通知（违反原则 3）；`tree record` 删掉草稿目录里的其他笔记；worktree 里读不到 `docs/constraints.md` | 改成可选的说法；只删记下的文件；共享文件给主 checkout 的绝对路径 | 高 |
 | H 启动器与 CLI | `_commit_all` 提交用户暂存的别的文件；构建锁残留后每条命令静默等 600 s；`uv add` 失败挡住所有命令；`rl start` 悄悄改 pin；hook 参数错误会以 2 退出；源码 checkout 共用一个装着别人代码的环境 | 限定路径；Linux 上用退出即释放的 flock；失败时用插件环境；`rl start` 不再改已有的 pin；hook 永远给出有效响应；源码 checkout 的环境只装依赖 | 中 |
 | 删除 | 用量残留、空的 `OLDER_LAYOUT` 映射、死函数、过时设计页 | 第 10 节；合并候选机制、旧文本解析与暂存的恢复代码不删 | — |
@@ -485,11 +485,11 @@ codex 独立复测了同一方向：1 个 Task 加 3 000 / 9 000 个 Event 时�
 
 - **位置：** `reviews.py:138-144,186-203,242-264,582-591`、`research.py:572-587`。同一份结论先有一轮 pass，再有一轮 fail 并留下高严重度的方法问题，`conclusion_flags` 仍然为空（codex 复现）。原因是函数先取到较早的 passed 轮，就只检查那一轮。另外，轮数到了上限时，pass 会直接记成 passed，即使有高严重度的发现。
 - **修改：**
-  - 按评审目标（结论 / 决定 / 设计 / 提交）分开算三件事：最新一轮的结论、这轮评审覆盖的对象、该目标在各轮中仍未关闭的重要发现（方法问题或中等以上）。
+  - 按评审目标（结论 / 决定 / 设计 / 提交）分开算三件事：最新一轮的结论、这轮评审覆盖的对象、该目标在各轮中仍未关闭的重要发现（medium 或 high；low 只是备注，F10）。
   - 发现的归属看产生它的那一次 pass：一个 ticket 的两次 pass 可以各审一份草稿，各自的发现属于各自审的目标。
   - finalize 的标记、显示和 `based_on` 指向同一次判定（该目标最新一轮的结论，加上跨轮仍未关闭的重要发现），不会出现文字说新的 fail、关联边却指向旧 pass。
   - finalize 如实标出并继续，不拒绝。
-  - 低级的工程备注不让结论显示为"未审"。设计轮对派发与证据运行的门槛不变。
+  - low 的备注不让结论显示为"未审"（F10）。设计轮对派发与证据运行的门槛，只按 F10 去掉 low 的发现，其余不变。
 - **测试：** 旧 pass → 新 fail；pass 上带高严重度发现；pass 上只有低级工程备注；同一 ticket 先后审两份决定，发现各归各的目标。
 
 **F3（中）后续的轮次不能关闭更早轮次的发现。** `reviews.py:604-628` 只允许设计轮关闭更早设计轮的发现。可以对旧轮发 `--recheck-of`，由旧轮自己关闭；但旧轮已结束或已到上限时，同一 Decision 的复查会新开一轮，新的 reviewer 对原发现 `--close` 得到 `only a design round closes findings of earlier design rounds`（codex 实测）。新轮可以给 pass，却记不下"原来的质疑已撤回"，跨轮汇总会永远报告它；也不能要求为此改写一个没有变化的研究结论。修改：
@@ -527,6 +527,49 @@ codex 独立复测了同一方向：1 个 Task 加 3 000 / 9 000 个 Event 时�
 - **文件权限：** `atomic_write` 替换已有文件时保留原权限；新文件的权限由调用处决定，需要共享的页面和文档才放宽，其余保持私有。
 - （撤回第一稿的"统一轮次结束标记"：只有显式 `--recheck-of` 指向已结束的轮次时才写 round-ended，普通请求可能是在申请新工作。）
 - **测试：** 缺一个封存对象时，完整导出点名缺件、不报告成功；恢复到已有 `.git`、用户文件与配置的目录，原内容不变；目的地预先放一个同名而内容不同的对象，恢复后对象正确、原件留在旁边；恢复中途失败后可以重试；两个导出写同一目的地，报告成功的那个是完整的快照。
+
+**F10（中，用户 12-01 提出）评审的目的与严重度。**
+
+- **现状：**
+  - 评审者读到三样东西：角色卡（`cards.py:209-233`）、pack 里的材料（`pack.py:371-438`）和技能 `plugin/skills/research-review/SKILL.md`。三处几乎只讲流程：一轮怎么走、怎么回答、发现分 method/engineering 与 low/medium/high。它们没有说评审为了什么，没有定义严重度，也没有说哪些不用提。结论评审只有"按记录判断"一句。
+  - 机制放大了挑错。哪怕只剩一条 low，这次 pass 也不结束本轮（`reviews.py:582-589`），作者会被提示去修、再请求复查；轮次结束时还留着，就打 open-findings 标记。method 发现不论严重度，都会让派发被标记（`reviews.py:48-50`）。卡片自己的通过条件却允许带着 low 的 engineering 发现通过（`cards.py:218`），与代码不一致。
+- **观察到的损失：** 用户 12-01 认为评审过度挑错，并给出评审的目的："对于代码实现型评审, 目标是忠实实现检验假设的目的, 能够正常进行实验, 不需要考虑罕见地出错,或者微小的精度偏差;对于结论审核, 目的也是为了检验假设, 避免执行agent给出非真实的结果.但是也不用太纠结于逐位一致或者极细的精度偏差"。每条小意见都要多一次修改与复查，结束时还留下标记。
+- **修改一：评审者卡开头写明评审为了什么。** 卡片是英文，加在卡片的第一段之后：
+
+  ```text
+  What a review is for: that the research tests its hypotheses truthfully. Raise what could change the answer or
+  stop the planned runs; anything else is at most a low note.
+  - Code: does it carry out the test the experiment describes (for a preparation task, what the task is for), and
+    will the planned runs work? Raise code that measures something other than the question, a missing or broken arm,
+    wrong data or train/test leakage, a bug that changes the results, anything that stops the runs. Leave out
+    failures unlikely in the planned runs, numerical differences that cannot change the answer (float precision,
+    nondeterministic kernels), style, hardening and refactoring.
+  - Conclusion: did the runs happen as recorded, and does the verdict follow from them? Check that each number and
+    claim comes from recorded results (`rl show RES-x`: imported from the run's manifest, with the commit it ran),
+    that the evidence tests this hypothesis as designed, and that the verdict claims no more than the evidence
+    shows. Agreement to the last digit is not needed: rounding and run-to-run noise are fine unless they are about
+    as large as the effect claimed.
+  - Severity is the effect on the answer: high, the test or the verdict is wrong, or the runs fail; medium, it may
+    be wrong or may fail, and needs a fix or a check; low, a note the author may skip: the answer stands either way.
+  ```
+
+  - 卡片里原有的三句跟着改：
+    - 通过条件改为 "Pass when no medium or high finding stays open; low notes may stay."；
+    - "A review that passes with nothing open ends the round" 改为 "with no medium or high finding open"；
+    - 设计评审核对测试数量的那条写明是 "a method finding, medium or higher"。这条来自 PYTEST_ADDOPTS 让 581 个测试只跑了 2 个的事故，不能让它被降成备注。
+  - "除非偏差和声称的效应差不多大"是作者加的限定：效应本身只有 0.1% 时，0.05% 的系统偏差就能决定结论。
+- **修改二：作者卡加一句驳回的理由。** `cards.py:33-42` 加："A finding that could not change the answer nor stop the runs may be rejected for that reason (`rl review reject RV-x#Fn --reason ..`); low notes need no answer." 复查时照旧由评审者决定撤回或保留，保留即为 disputed。同一段里的 "passes with nothing open" 也照修改一改。
+- **修改三：low 只是备注。**
+  - 只有未关闭的 medium 或 high 发现（不论类别）才算"未关闭的问题"，由一个函数判定。用到它的地方：这次 pass 是否结束本轮；轮次结束时的 open-findings 标记；派发、证据运行与 finalize 的标记；F2 的跨轮汇总；待办、pack 与 status 的显示。
+  - 派发只标 medium 或 high 的 method 发现，证据运行标任何类别的 medium 或 high。与今天相比，只少了 low 的 method 发现：今天 method 发现不论严重度，派发和证据运行都会被标记。按新的严重度定义，改变不了答案的 method 问题就是 low。
+  - low 照样记在记录上，照样能关闭、驳回和讨论；pack 与待办把它们列为备注，不要求复查。
+  - 不改记录格式。旧记录里的 low 发现按新含义读；已经写在记录上的标记不改。
+- **其余文字一起改：** 技能里的轮次规则与发现一条（`SKILL.md:26-33`，加上目的的一句话和严重度的含义）；`reviews.py` 的模块说明，以及 `_matter`、`blocking`、`review_flags` 的说明；`verify.py:104-105` 的显示；`docs/configuration.md:223` 对 `limits.reviews_per_round` 的说明。
+- **测试：**
+  - 只剩 low 的 pass 结束本轮，状态为 passed，没有 open-findings 标记；留着 medium 的 pass 不结束本轮。
+  - 只有 low 的 method 发现时，派发不被标记，medium 的照样被标记；证据运行与 finalize 同理。
+  - 旧记录里的 low 发现，升级后不再算未关闭的问题。
+  - 评审者卡与作者卡里的命令仍能被本版解析器解析（G4 的检查）；现有的 `test_reviews_v6.py` 照样通过。
 
 ## 8. G pack、树、引导文字与文档
 
@@ -724,6 +767,7 @@ codex 独立复测了同一方向：1 个 Task 加 3 000 / 9 000 个 Event 时�
   - 卡片里的命令（G4），以及各入口不再命令式地要求结束回合（G5）；
   - 按所有权检查 pack 的路径（G1）；
   - 事项键带实例（B2、C1）；
+  - low 备注不挡轮次、不打标记（F10）；
   - 未跟踪文件的测试不计入、不触发自动验收（D5）；
   - 升级后第一次重交保留旧交付（D1）；
   - 两个项目共用工作区（D2、E9），同一提交的归档并发发布（E10）；
@@ -741,7 +785,7 @@ codex 独立复测了同一方向：1 个 Task 加 3 000 / 9 000 个 Event 时�
 |---|---|---|
 | 1 | 切换流程（A1 的规则 1–4，包括切换记录、格式标记与不经启动器的入口）、完整的 schema 9（`project_id`、`branch_prefix`、`needs_decision_id`、`Attempt.namespace` 及新旧命名的判别、`Task.deliveries`）、快照恢复的 Meta、启动器与 hook 兼容（H2、H3、H4、H5），以及 H10 的不可变构建目录（本步的验收要用）。期间不发布、不用半成品重建 `dist/` | 评审点 1。5、6、7、8 各版都能升到同一个完整的 9；旧引擎在恢复的副本上能重现迁移前的记录（含 WAL）；切换各步之间强杀后，第二条命令不调用 `uv add`，完成后的事件引用第一份备份与真正的原 pin；进程实际加载的引擎与磁盘上的包不同时在写库前停下；直接运行控制台脚本时不切换格式；旧 start 交错、离线、两个源码 checkout、`init --dir` 都有可验证的结果；同一秒建的两个项目 ID 不同；旧快照恢复后没有新前缀 |
 | 2 | 性能与通知：A2–A7、B1–B7、C1–C7、G5 | 评审点 2。真死、能重绑、不明、手动关闭分别处理；对话框被替换或重复出现；没有 herdr 时仍能记录与直接交接；`--read-only status` 不写库；事项结果与修改前一致 |
-| 3 | 任务与研究记录：D1–D6、D9、F1–F9。独立的小修复（H1、F7、G2）可以提前做 | 评审点 3。同一交付的代码与输出一致，重交后能读回前一次的完整内容，升级前交付的任务第一次重交也能；旧的 merging 仍能恢复；带未跟踪文件的测试不计入、不触发公共 prep 的自动验收；后来的重大发现不被旧 pass 掩盖，并能在后续轮里关闭，同一 ticket 的修订链照旧能关闭原意见；恢复到有同名坏对象的目录、并发导出都得到完整的结果 |
+| 3 | 任务与研究记录：D1–D6、D9、F1–F10（F10 与 F2、F3 改的是同一组评审函数，一起做）。独立的小修复（H1、F7、G2）可以提前做 | 评审点 3。同一交付的代码与输出一致，重交后能读回前一次的完整内容，升级前交付的任务第一次重交也能；旧的 merging 仍能恢复；带未跟踪文件的测试不计入、不触发公共 prep 的自动验收；后来的重大发现不被旧 pass 掩盖，并能在后续轮里关闭，同一 ticket 的修订链照旧能关闭原意见；只剩 low 备注的评审结束本轮、不打标记；恢复到有同名坏对象的目录、并发导出都得到完整的结果 |
 | 4 | 远程：先做 E0，再做 E1、E2、E6、E10，接通 E9 的远程步骤；E4 只补一句文档 | 评审点 4。跨节点互斥；两个项目的相同 attempt ID 在运行目录、占用名和请求键上都不撞；两个发布者并发暂存同一提交，第一次报告就绪时文件都在；旧 attempt（包括晚选资源的）在原地完成、导入、处置，并照打印的脚本释放占用、清理；清理不碰暂时不在原位的旧登记，被替换的目录还在 |
 | 5 | G1–G4、H1–H11 的其余部分、文档、打包；版本 0.8.0、重建 `dist/` | 评审点 5（发布前整体评审）。新旧宿主与 pin 双向实测；用旧二进制库跑完一整轮：运行 → 结束 → 导入，领取 → 交付 → 验收；做一次升级后有新写入的回退演练 |
 
@@ -780,6 +824,7 @@ codex 独立复测了同一方向：1 个 Task 加 3 000 / 9 000 个 Event 时�
 - **威胁模型：** 项目只有用户自己使用（"我们考虑项目都是自己在用, 不会有人破坏"）。修改防的是崩溃、中断与 rl 或 agent 自己的失误；只在有人故意干扰时才成立的意见不采纳。
 - **D2：** 新项目的分支与 worktree 名带项目前缀，已有项目不变。
 - **F1：** 依赖已经失效的记录不生成待办事项，只在 show、结论材料和 finalize 里显示。
+- **F10 评审的目的：** 代码评审为的是忠实实现检验假设的目的、实验能正常进行，不考虑罕见的出错和微小的精度偏差；结论评审为的是检验假设、防止执行的 agent 给出不真实的结果，也不纠结逐位一致或极细的精度偏差。按作者的建议，同时给作者卡加驳回的理由，low 只当备注（"可以, 按照你的建议"）。
 
 作者的决定，用户可以推翻：
 
