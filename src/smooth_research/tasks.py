@@ -565,9 +565,10 @@ def conclusive(check) -> bool:
     return check == "ok" or refuted(check)
 
 
-def source_check(att: dict, root=None) -> str | None:
+def source_check(att: dict, root=None, required: tuple[str, ...] = ("start", "end")) -> str | None:
     """What the start and end checks of a test job run in the task worktree say (design 2026-11-30 bugfix 010-012,
-    4.4): ok, mismatch: <why>, or unverified when either file is missing or unreadable. None for other layouts."""
+    4.4): ok, mismatch: <why>, or unverified when a file that is required (required: both for a test job, the start file
+    for an experiment, E1) is missing or unreadable. None for other layouts."""
     res = att.get("resource") or {}
     if res.get("layout") in ("task-worktree", "checkout") and res.get("run_dir"):
         run_dir = Path(res["run_dir"])
@@ -590,9 +591,10 @@ def source_check(att: dict, root=None) -> str | None:
         # only what the check writes is a conclusion; anything else (a cut-off file) says nothing yet
         said.append(text if conclusive(text) else None)
     bad = [s for s in said if s is not None and s != "ok"]
-    if bad:
+    if bad:  # a mismatch counts wherever it was written, also in the end file an older wrapper left for an experiment
         return bad[0][:200]
-    return "ok" if None not in said else "unverified"
+    wanted = [s for e, s in zip(("start", "end"), said) if e in required]  # an experiment is checked at its start
+    return "ok" if None not in wanted else "unverified"
 
 
 def _manifest_note(store: Store, tid: str, commit: str) -> str:

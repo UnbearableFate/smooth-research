@@ -42,6 +42,11 @@ def placed(project, att: str) -> dict:
         return tx.require(att, "Attempt")["resource"]
 
 
+def claim(project, att: str) -> str:
+    """The name an attempt's use of a stage goes by in <stage>.users/: its project's id and the attempt (design 12-01, E9)."""
+    return placed(project, att)["claim"]
+
+
 def scripts(text: str) -> list[str]:
     """The shell scripts printed as heredocs (sh -s <<'SR_EOF' ... SR_EOF), indented by three spaces."""
     out, cur = [], None
@@ -94,11 +99,11 @@ def test_an_attempt_records_its_layout_and_its_steps_stage_a_read_only_worktree(
     src = ws / "src" / sha
     assert (src / "plan.md").is_file() and not os.access(src / "plan.md", os.W_OK) or os.geteuid() == 0
     assert not (src / "plan.md").stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
-    assert (ws / "src" / f"{sha}.ready").exists() and (ws / "src" / f"{sha}.users" / a).exists()
+    assert (ws / "src" / f"{sha}.ready").exists() and (ws / "src" / f"{sha}.users" / claim(project, a)).exists()
     assert subprocess.run(["git", "-C", str(src), "symbolic-ref", "-q", "HEAD"]).returncode != 0  # detached
     b = register(rl, "b")
     again = stage(rl, b)
-    assert again.returncode == 0 and sorted(os.listdir(ws / "src" / f"{sha}.users")) == sorted([a, b])
+    assert again.returncode == 0 and sorted(os.listdir(ws / "src" / f"{sha}.users")) == sorted([claim(project, a), claim(project, b)])
     assert "Push it" not in ok(rl("compute", "steps", "--attempt", a, who=R))  # a shared filesystem: no push
 
 
@@ -113,13 +118,15 @@ def test_the_cleanup_keeps_a_used_stage_and_removes_an_unused_one(project, rl, s
     kept = sh(cleanup)
     assert "kept: used by" in kept.stdout and src.is_dir() and Path(f"{src}.ready").exists()
     listed = ok(rl("--read-only", "compute", "steps", "--cleanup", who=R))
-    assert "1 removable" in listed and f"rm -f {src}.users/{a}" in listed
-    os.remove(f"{src}.users/{a}")
+    assert "1 removable" in listed and f"rm -f {src}.users/{claim(project, a)}" in listed
+    os.remove(f"{src}.users/{claim(project, a)}")
     gone = sh(cleanup)
     assert gone.returncode == 0 and "removed" in gone.stdout and not src.exists()
     assert not Path(f"{src}.ready").exists() and not Path(f"{src}.users").exists()
     assert str(src) not in git(store.project.root, "worktree", "list")
-    assert "nothing removed" in sh(cleanup).stdout  # an old script run again is harmless
+    again = sh(cleanup)  # an old script run again is harmless: a stage that is gone is skipped, and no file is written for it
+    assert again.returncode == 0 and "gone already: nothing to do" in again.stdout
+    assert not Path(f"{src}.staging").exists() and not Path(f"{src}.id").exists()
 
 
 def test_a_stage_still_used_by_an_attempt_in_the_records_gets_no_cleanup_hint(project, rl, shared):
@@ -170,7 +177,7 @@ def test_the_job_wrapper_runs_the_check_releases_its_use_and_writes_the_end(proj
     assert done.returncode == 0, done.stderr
     end = json.loads(Path(rec["run_dir"], "end.observation.json").read_text())
     assert end["attempt_id"] == a and end["record_id"] == f"end-{a}" and end["outcome"] == "success"
-    assert not Path(f"{rec['source']}.users/{a}").exists()
+    assert not Path(f"{rec['source']}.users/{claim(project, a)}").exists()
     ok(rl("run", "record", "--observation", f"@{rec['run_dir']}/end.observation.json", who=R))
     with project.read() as tx:
         assert tx.require(a, "Attempt")["execution_state"] == "ended"
@@ -267,7 +274,7 @@ def test_the_host_script_fetches_the_pushed_commit_and_stages_it_from_repo_git(p
     assert done.returncode == 0, done.stderr
     src = Path(placed(project, a)["source"])
     assert (src / "plan.md").is_file() and (tmp_path / "ws" / "repo.git").is_dir()
-    assert (Path(f"{src}.users") / a).exists()
+    assert (Path(f"{src}.users") / claim(project, a)).exists()
 
 
 def test_a_job_ended_by_a_signal_still_writes_its_end_and_runs_in_the_project_directory(project, rl, shared):
@@ -284,7 +291,7 @@ def test_a_job_ended_by_a_signal_still_writes_its_end_and_runs_in_the_project_di
     assert killed.returncode == 143
     end = json.loads((run_dir / "end.observation.json").read_text())
     assert end["outcome"] == "failed" and end["raw_state"] == "exit 143"
-    assert not Path(f"{rec['source']}.users/{a}").exists()
+    assert not Path(f"{rec['source']}.users/{claim(project, a)}").exists()
 
 
 def test_the_wrapper_sends_its_end_once_unless_the_store_is_busy(project, rl, shared, tmp_path):
@@ -323,7 +330,7 @@ def test_the_cleanup_keeps_a_stage_whose_uses_cannot_be_told(project, rl, shared
     assert stage(rl, a).returncode == 0
     ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
     src = Path(placed(project, a)["source"])
-    os.remove(f"{src}.users/{a}")
+    os.remove(f"{src}.users/{claim(project, a)}")
     os.rmdir(f"{src}.users")
     Path(f"{src}.users").write_text("not a directory")
     [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
@@ -397,7 +404,7 @@ def test_a_cleanup_keeps_what_replaced_the_stage_since_it_was_printed(project, r
     ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
     [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
     src = Path(placed(project, a)["source"])
-    os.remove(f"{src}.users/{a}")
+    os.remove(f"{src}.users/{claim(project, a)}")
     os.chmod(src, 0o755)
     os.rename(src, tmp_path / "aside")
     src.mkdir()
@@ -426,7 +433,7 @@ def _interrupted_removal(project, rl, stop: str) -> tuple[str, Path, str]:
     ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
     [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
     src = Path(placed(project, a)["source"])
-    os.remove(f"{src}.users/{a}")
+    os.remove(f"{src}.users/{claim(project, a)}")
     old, new = STOPS[stop]
     assert old in cleanup
     assert sh(cleanup.replace(old, new)).returncode == 7
@@ -529,7 +536,7 @@ def test_a_removal_step_that_fails_keeps_the_marker_and_the_stage(project, rl, s
     ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
     [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
     src = Path(placed(project, a)["source"])
-    os.remove(f"{src}.users/{a}")
+    os.remove(f"{src}.users/{claim(project, a)}")
     failed = sh(cleanup.replace('mv "$src" "$gone" || return 1', 'false "$gone" || return 1'))
     assert failed.returncode != 0 and "removed" not in failed.stdout
     assert (src / "plan.md").exists() and Path(f"{src}.staging").exists()
@@ -556,7 +563,7 @@ def test_a_worktree_added_after_the_record_was_forgotten_but_before_that_was_not
     ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
     [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
     src = Path(placed(project, a)["source"])
-    os.remove(f"{src}.users/{a}")
+    os.remove(f"{src}.users/{claim(project, a)}")
     stop = ('forget || return 1\n    echo forgotten', 'forget || return 1; exit 7\n    echo forgotten')
     assert stop[0] in cleanup and sh(cleanup.replace(*stop)).returncode == 7
     git(store.project.root, "worktree", "add", "-q", "--detach", str(src), "HEAD")  # someone's, by hand
@@ -578,3 +585,105 @@ def test_the_names_an_attempt_has_on_a_resource_carry_its_namespace_unless_it_ha
     assert new["run_dir"] == "/shared/ws/runs/1479b5c3dfb4/ATT-0001-1"
     assert compute.locations(project.project, Resource("l", "local"), None, "ATT-0001-1", namespace="x")["run_dir"] \
         == "research/artifacts/ATT-0001-1"  # on this machine the run directory is the project's own
+
+
+# -- design 12-01: E2 (the status line, one script per place, an attempt the records do not place) and E9 (names) --------
+
+
+def test_status_says_in_one_line_that_staged_sources_may_be_removable(project, rl, shared):
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    ok(rl("run", "handled", a, "--note", "nothing to import", who=R))
+    status = ok(rl("status", who="coordinator"))
+    assert "staged sources that may be removable: 1: rl compute steps --cleanup" in status
+    assert status.count("staged sources") == 1 and "no attempt uses it" not in status
+
+
+def test_the_cleanup_is_one_script_per_place_going_through_its_stages_and_skipping_what_is_gone(project, rl, shared,
+                                                                                               tmp_path):
+    store, ws = shared
+    a, b = register(rl, "a"), register(rl, "b")
+    assert stage(rl, a).returncode == 0
+    src = Path(placed(project, a)["source"])
+    # a second stage of another commit in the same workspace
+    (project.project.root / "later.txt").write_text("x\n")
+    git(project.project.root, "add", "later.txt")
+    git(project.project.root, "commit", "-qm", "later")
+    c = register(rl, "c", "--commit", git(project.project.root, "rev-parse", "HEAD"))
+    assert stage(rl, c).returncode == 0
+    src2 = Path(placed(project, c)["source"])
+    for att in (a, b, c):
+        ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "failed", who=R))
+        ok(rl("run", "handled", att, "--note", "nothing to import", who=R))
+    listed = ok(rl("compute", "steps", "--cleanup", who=R))
+    assert "2 removable" in listed and "2 staged source(s)" in listed
+    [script] = scripts(listed)  # one script for the one place
+    os.remove(f"{src}.users/{claim(project, a)}")
+    os.remove(f"{src2}.users/{claim(project, c)}")
+    done = sh(script)
+    assert done.returncode == 0, done.stderr
+    assert not src.exists() and not src2.exists() and not Path(f"{src}.ready").exists()
+    again = sh(script)  # everything is gone now: skipped, and nothing is written
+    assert again.returncode == 0 and again.stdout.count("gone already: nothing to do") == 2
+    assert not Path(f"{src}.staging").exists() and not Path(f"{src2}.staging").exists()
+
+
+def test_an_attempt_registered_without_a_resource_and_staged_later_is_released_and_removed_by_the_printed_scripts(
+        project, rl, shared):
+    store, ws = shared
+    a = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "late", "--trial",
+                         "--minutes", "5", who=R)))["attempt"]  # no --resource: the records place it nowhere
+    def recorded_place():
+        with project.read() as tx:
+            return tx.require(a, "Attempt").get("resource")
+    assert not recorded_place()
+    steps = ok(rl("compute", "steps", "shared", "--attempt", a, who=R))  # read-only: the resource chosen now
+    assert not recorded_place()  # nothing was filled in
+    with project.read() as tx:
+        namespace = tx.meta()["project_id"]
+    assert f"{ws}/runs/{namespace}/{a}" in steps and f"request key sr:{namespace}:{a}" in steps
+    [stage_script_text, *_] = scripts(steps)
+    assert sh(stage_script_text).returncode == 0
+    users = list(ws.glob("src/*.users"))[0]
+    assert os.listdir(users) == [f"{namespace}-{a}"]  # the claim carries the project's id
+    assert "no staged sources in the records" in ok(rl("compute", "steps", "--cleanup", who=R))  # (it is not in them)
+    out = ok(rl("compute", "steps", "--cleanup", "shared", "--attempt", a, who=R))
+    release, removal = scripts(out)
+    assert sh(release).returncode == 0 and os.listdir(users) == []  # the use is released
+    gone = sh(removal)
+    assert gone.returncode == 0 and "removed" in gone.stdout and not list(ws.glob("src/*.ready"))
+
+
+def test_two_projects_with_the_same_attempt_id_hold_their_own_claims_and_one_ending_releases_only_its_own(
+        project, rl, shared):
+    store, ws = shared
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    src = Path(placed(project, a)["source"])
+    users = Path(f"{src}.users")
+    elsewhere = f"0123456789ab-{a}"  # the same attempt id, from another project on the same stage
+    (users / elsewhere).write_text("")
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    done = sh(wrapped(text).replace("<your program>", "true"))
+    assert done.returncode == 0, done.stderr
+    assert os.listdir(users) == [elsewhere]  # ours is released, theirs stays
+    rec = placed(project, a)
+    namespace = rec["claim"].removesuffix(f"-{a}")
+    assert rec["run_dir"] == f"{ws}/runs/{namespace}/{a}" and rec["key"] == f"sr:{namespace}:{a}"
+    assert f"request key sr:{namespace}:{a}" in text
+
+
+def test_an_attempt_registered_by_the_older_rule_keeps_its_names(project, rl, shared):
+    store, ws = shared
+    a = register(rl, "a")
+    rec = dict(placed(project, a))
+    for key in ("claim", "key"):
+        rec.pop(key)
+    rec["run_dir"] = f"{ws}/runs/{a}"
+    with project.write() as tx:  # as an attempt of a version before 0.8 was recorded: no namespace, the bare names
+        tx.update(a, {"namespace": None, "resource": rec})
+    text = ok(rl("compute", "steps", "--attempt", a, who=R))
+    assert f"request key sr:{a}" in text and f"{ws}/runs/{a}" in text
+    assert stage(rl, a).returncode == 0
+    assert os.listdir(Path(f"{rec['source']}.users")) == [a]  # the claim is the attempt id, as it always was

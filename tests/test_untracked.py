@@ -124,3 +124,26 @@ def test_a_test_command_that_runs_too_long_is_killed_with_everything_it_started_
     assert ok_ and detail == "fine"
     ok_, detail = tasks.run_check(project, "T-0001", "echo bad; exit 3", cwd=project.project.root)
     assert not ok_ and detail == "bad"
+
+
+# -- E6: a run on this machine's resource is checked like one without a resource ---------------------------------
+
+
+def test_a_run_on_a_resource_of_this_machine_with_a_commit_is_checked_for_changed_files_too(project, rl):
+    import yaml
+    path = project.project.root / "smooth-research.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["compute"] = {"default": "here", "resources": {"here": {"kind": "local"}}}
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    flow.dispatched(project, rl)
+    wt = flow.worktree(project, "T-0002")
+    head = flow.head(project, "T-0002")
+    (wt / "src" / "avg" / "sim.py").write_text((wt / "src" / "avg" / "sim.py").read_text() + "\n# edit\n")
+    (wt / "scratch.txt").write_text("x\n")
+    args = ("run", "register", "--task", "T-0002", "--arm", "single", "--seed", 0, "--config", json.dumps({"k": 1}),
+            "--minutes", 1, "--resource", "here", "--commit", head)
+    code, _, err = rl(*args, "--request-id", "r-1", who="researcher-T-0002")
+    assert code == 1 and "uncommitted changes" in err  # the registration used to pass: --commit skipped the check
+    git(wt, "checkout", "--", "src/avg/sim.py")
+    out = ok(rl(*args, "--request-id", "r-2", who="researcher-T-0002"))
+    assert "files git does not track" in out and "scratch.txt" in out

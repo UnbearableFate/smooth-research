@@ -81,8 +81,9 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
             category = tx.require(run_id, "Run")["category"]
     if category is None:
         raise RLError("INVALID", f"runs belong to execute or prep tasks (or are trials); {task_id} is {task['kind']}")
-    # a run here runs the worktree, whatever --commit says (an executor checks out the commit it is given)
-    runs_here = category != "trial" and (commit is None or res is None)
+    # a run here runs the worktree, whatever --commit says (an executor checks out the commit it is given): also with a
+    # resource of this machine (design 12-01, E6)
+    runs_here = category != "trial" and (commit is None or res is None or not res.remote)
     loose: list[str] = []
     if runs_here:
         found = gitops.source_state(gitops.checkout_in(store.project, task_id))
@@ -769,8 +770,11 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
     from .tasks import source_check
     with store.read() as tx:
         att_rec = tx.require(attempt, "Attempt")
-        run_task = tx.require(att_rec["run_id"], "Run")["task_id"]
-    checked = source_check(att_rec, store.project.root)  # the wrapper's own check of the code it ran (4.4)
+        run_rec = tx.require(att_rec["run_id"], "Run")
+        run_task = run_rec["task_id"]
+    # the wrapper's own check of the code it ran (4.4): a test job's at its start and end, an experiment's at its start
+    checked = source_check(att_rec, store.project.root,
+                           ("start", "end") if run_rec.get("purpose") in compute.TEST_PURPOSES else ("start",))
     verification, scope = _verify_artifacts(store.project, artifacts, run_task)
     manifest_digest = digest_json(reported)
     payload = digest_json({"attempt": attempt, "manifest": reported})

@@ -249,14 +249,18 @@ one.
    the task worktree with a check of its HEAD and its uncommitted changes at the start and at the end
    (`source_check.start`/`.end` in its run directory; `{{rl}} task test --record` reads them). That check samples
    two moments only: a test that needs isolation, or of a commit that is not the HEAD, runs from a staged worktree.
-   The job script runs from the staged code and writes only to `<workspace>/runs/$SR_ATTEMPT_ID/`, ending with
+   The job script runs from the staged code and writes only to its run directory (`<workspace>/runs/<project id>/$SR_ATTEMPT_ID/`
+   for an attempt registered by a version that records the project's id, `<workspace>/runs/$SR_ATTEMPT_ID/` for an older
+   one; `{{rl}} compute steps --attempt ATT` prints it), ending with
    `manifest.json` (format below). Supply `SR_ATTEMPT_ID`; use `blake2b:<hex>` for artifact
    digests (Python: `hashlib.blake2b(data, digest_size=32)`). Verify the actual compute allocation inside the
    job before running the workload. A check on the login-side MCP server cannot verify the job's shell.
 4. Submit through the configured executor, using its plan/dry-run and commit flow when supported. Pass the
    snapshot script and workdir, output directory, environment, full commit and attempt correlation. Where
-   supported, use `sr:<ATT>` as the idempotency key and the attempt id as the client reference. An uncertain
-   submission must be reconciled using the same key before retrying; a new attempt gets a new key.
+   supported, use the request key `{{rl}} compute steps --attempt ATT` prints (`sr:<project id>:<ATT>`; `sr:<ATT>` for an
+   attempt of an older version: the key it was first submitted with) as the idempotency key and the attempt id as the
+   client reference. An uncertain submission must be reconciled using the same key before retrying; a new attempt gets
+   a new key.
 5. Record observed scheduler facts. Import a compatible observation export with
    `{{rl}} run record --observation @<export.jsonl>`; otherwise translate verified facts into the observation
    format below. Use `hpc_job`, the executor namespace and the full job id, never the login process PID; take the

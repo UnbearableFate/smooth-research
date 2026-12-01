@@ -331,9 +331,8 @@ def status_lines(store: Store) -> list[str]:
                                                                        "coordinator" else "") for x in dialogs]
         lines += compute_lines(tx, store.project)
         unused = compute.unused_stages(tx)
-        if unused:
-            lines.append(f"staged sources no attempt uses (by the records; {len(unused)}):")
-            lines += [f"  {src} on {res}: rl compute steps --cleanup {res}" for res, src in unused[:10]]
+        if unused:  # by the records only: whether one is already gone is for the script on the host to find out
+            lines.append(f"staged sources that may be removable: {len(unused)}: rl compute steps --cleanup")
         reports = [a for a in tx.all("Ask", kind="report")]
         since = reports[-1]["created_at"] if reports else ""
         new = [t for t in tx.all("Task", kind="hypothesis") if t["state"] == "accepted"
@@ -515,9 +514,10 @@ def cmd_usage(args):
 def cmd_compute(args):
     store = _store(args)
     if args.action == "steps":
+        resource = args.resource_option or args.resource
         if args.cleanup:
-            return compute.cleanup(store, args.resource)
-        return compute.steps(store, args.resource, args.commit, args.attempt)
+            return compute.cleanup(store, resource, args.attempt)
+        return compute.steps(store, resource, args.commit, args.attempt)
     if args.action == "sync":
         return compute.sync(store, args.resource)
     return compute.show(store, args.commit)
@@ -941,8 +941,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("resource", nargs="?")
     sp.add_argument("--commit")
     sp.add_argument("--attempt")
+    sp.add_argument("--resource", dest="resource_option", help="the resource, as the positional argument says it")
     sp.add_argument("--cleanup", action="store_true", help="with steps: the staged sources in the records and how "
-                    "to remove the ones no attempt needs")
+                    "to remove the ones no attempt needs; with --attempt ATT and the resource, the release and "
+                    "removal for an attempt the records do not place")
     sp = add("docs", cmd_docs, "the coordinator commits docs/glossary.md or docs/explanations/*.md")
     sp.add_argument("paths")
     sp.add_argument("--message", required=True)
