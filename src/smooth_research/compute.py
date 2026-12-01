@@ -69,6 +69,7 @@ def _git_facts(project: Project, res: Resource, commit: str | None) -> dict:
     if res.remote and res.code == "git":
         fetched = _git(checkout, "remote", "get-url", res.git_remote, check=False)
         facts["fetch_url"] = repository_identity(fetched) or None  # what its tracking refs describe
+        facts["push_urls"] = git_push_urls(project, res)
         facts["url"] = repository_identity(res.git_url or fetched) or None
         if not _git(checkout, "remote", "get-url", res.git_remote, check=False):
             facts["problem"] = (f"no git remote {res.git_remote!r} in {checkout}: rl compute sync creates one "
@@ -460,25 +461,42 @@ OWN = """own() {
   [ "$(ls -di "$src" | awk '{print $1}')" = "$(cat "$id")" ]
 }
 forget() {  # git's record of the worktree at $src (by the path it noted, as given or resolved), and no other
-  common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  [ -e "$repo" ] || return 0  # (no repository left: nothing records it)
+  common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
+    echo "cannot read $repo now: git's record of $src is kept, and so is $mark; run this again" >&2; return 1; }
   base="$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")"
   for d in "$common"/worktrees/*; do
     [ -f "$d/gitdir" ] || continue
     g=$(cat "$d/gitdir")
-    if [ "$g" = "$src/.git" ] || [ "$g" = "$base/.git" ]; then rm -rf "$d"; fi
+    if [ "$g" = "$src/.git" ] || [ "$g" = "$base/.git" ]; then rm -rf "$d" || return 1; fi
   done
   return 0
 }
-remove_own() {  # the directory rl made (at $src, own() said so, or already moved aside) and git's record of it
-  gone=$(cat "$mark" 2>/dev/null || true)
-  if [ -z "$gone" ]; then gone="$src.gone.$$.$(date +%s)"; printf '%s\\n' "$gone" > "$mark"; fi
-  if [ ! -e "$gone" ] && [ -e "$src" ]; then mv "$src" "$gone"; fi
-  if [ -d "$gone" ]; then chmod -R u+w "$gone"; find "$gone" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; fi
-  forget; rm -f "$id" "$ready" "$mark"
-  if [ -d "$gone" ]; then rmdir "$gone"; fi
+remove_own() {  # the directory rl made (at $src, own() said so, or already moved aside) and git's record of it;
+  # each step is checked (a caller's `|| exit` turns errexit off in here) and the marker stays until all are done
+  gone=$(sed -n 1p "$mark" 2>/dev/null || true)
+  if [ -z "$gone" ]; then gone="$src.gone.$$.$(date +%s)"; printf '%s\\n' "$gone" > "$mark" || return 1; fi
+  case "$gone" in
+    "$src".gone.*) ;;
+    *) echo "$mark names $gone, not a removal of $src: kept for inspection" >&2; return 1 ;;
+  esac
+  if [ ! -e "$gone" ] && [ -e "$src" ]; then mv "$src" "$gone" || return 1; fi
+  if [ -e "$gone" ]; then
+    if [ -L "$gone" ] || [ ! -d "$gone" ] || { [ -f "$id" ] && [ "$(ls -di "$gone" | awk '{print $1}')" != "$(cat "$id")" ]; }; then
+      echo "$gone is not the directory rl moved there: kept for inspection" >&2; return 1
+    fi
+    chmod -R u+w "$gone" || return 1
+    find "$gone" -mindepth 1 -maxdepth 1 -exec rm -rf {} + || return 1
+  fi
+  if ! grep -qx forgotten "$mark"; then  # once: a worktree added at the path afterwards is someone else's
+    forget || return 1
+    echo forgotten >> "$mark" || return 1
+  fi
+  rm -f "$id" "$ready" "$mark" || return 1
+  if [ -d "$gone" ]; then rmdir "$gone" || true; fi  # (an empty directory left by an interruption is harmless)
 }
 recover() {  # what an interrupted staging or removal left marked; 1 when what is at $src is kept
-  gone=$(cat "$mark" 2>/dev/null || true)
+  gone=$(sed -n 1p "$mark" 2>/dev/null || true)
   if [ -z "$gone" ] || [ ! -e "$gone" ]; then  # not moved aside yet: $src, if anything, is still the original
     if { [ -e "$src" ] || [ -L "$src" ]; } && ! own; then
       echo "$src is not the directory rl made: kept for inspection (remove it, and $mark, by hand)" >&2; return 1
@@ -670,12 +688,16 @@ def _push_step(facts: dict, res: Resource) -> str:
     else it is replaced there under a lease on what is listed there now (rl replaces candidates each round)."""
     branch, pushed, to = facts.get("branch"), facts.get("pushed") or [], facts.get("push_to")
     targets = to or [res.git_remote]
-    if pushed and not to and facts.get("fetch_url") and facts.get("fetch_url") == facts.get("url"):
+    url = facts.get("url")
+    if pushed and not to and url and facts.get("fetch_url") == url and facts.get("push_urls") == [url]:
         return f"   a. Already on {', '.join(pushed)} (as of the last push or fetch)."
     if branch and branch.startswith("sr-accept/"):
         if not to and facts.get("sync_reaches"):
-            return f"   a. Push it: rl compute sync (it pushes the merge candidate {branch})"
+            return (f"   a. Push it: rl compute sync {_sh(res.name)} (it pushes the merge candidate {branch} to "
+                    f"{res.git_remote})")
         ref, commit = f"refs/heads/{branch}", facts.get("commit") or "<commit>"
+        if not to and facts.get("push_urls") and facts.get("push_urls") != [facts.get("fetch_url")]:
+            targets = facts["push_urls"]  # (the remote lists where it fetches: lease on where it pushes)
         return (f"   a. Publish the merge candidate (in {facts['checkout']}; replaced only if what is there is what "
                 "ls-remote just listed): " + "; ".join(
                     f"old=$(git ls-remote {_sh(t)} {ref} | cut -f1); git push --force-with-lease={ref}:$old "
@@ -821,7 +843,7 @@ QUIET = {"GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}  # fail instead 
 def _said(text: str, args: tuple[str, ...]) -> str:
     """A command's output as rl prints it: each repository address among its arguments as its credential-free
     identity, then whatever else looks like a credential left out."""
-    from urllib.parse import urlsplit
+    from urllib.parse import unquote, unquote_plus, urlsplit
     for a in args:
         if ("://" in a or "@" in a or "?" in a) and len(a) > 3:
             text = text.replace(a, repository_identity(a) or "<repository>")
@@ -831,8 +853,9 @@ def _said(text: str, args: tuple[str, ...]) -> str:
                 except ValueError:
                     continue
                 for part in (f"?{parts.query}" if parts.query else "", f"#{parts.fragment}" if parts.fragment else ""):
-                    if part:
-                        text = text.replace(part, "")
+                    for spelt in {part, unquote(part), unquote_plus(part)}:  # (git may print it decoded)
+                        if spelt:
+                            text = text.replace(spelt, "")
     return redact(text)
 
 
@@ -1023,19 +1046,18 @@ def sync(store: Store, name: str | None = None) -> dict:
             dests = _push_urls(checkout, remote)
             ok, said = _call(checkout, "git", "push", "--porcelain", *([] if upstream else ["-u"]), remote, branch,
                              hide=(*dests, url), tail=20000)
-            if ok:
-                to = ", ".join(sorted({repository_identity(u) for u in dests} - {""})) \
-                    or repository_identity(url)  # where the push went (a remote may push elsewhere than it fetches)
-                went = _updated(said)
+            went = _updated(said)  # where a ref changed, also when another destination refused it
+            if went:
+                pushed.append({"remote": remote, "branch": branch, "commit": head, "url": ", ".join(went)})
+                lines.append(f"pushed {branch} ({head[:12]}) to {remote} ({', '.join(went)})")
+                with store.write() as tx:
+                    tx.event("compute.push", None, f"{branch} {head[:12]} -> {remote} {', '.join(went)}")
+            if ok and not went:  # nothing new went out anywhere: no event
+                to = ", ".join(sorted({repository_identity(u) for u in dests} - {""})) or repository_identity(url)
                 pushed.append({"remote": remote, "branch": branch, "commit": head, "url": to})
-                if not went:  # nothing new went out anywhere: no event
-                    lines.append(f"{branch} ({head[:12]}) is already on {remote} ({to})")
-                else:
-                    lines.append(f"pushed {branch} ({head[:12]}) to {remote} ({', '.join(went)})")
-                    with store.write() as tx:
-                        tx.event("compute.push", None, f"{branch} {head[:12]} -> {remote} {', '.join(went)}")
-            else:
-                problems.append(f"git push {remote} {branch} failed: {said}. Fix it (never force a shared branch), "
+                lines.append(f"{branch} ({head[:12]}) is already on {remote} ({to})")
+            elif not ok:
+                problems.append(f"git push {remote} {branch} failed: {said[-400:]}. Fix it (never force a shared branch), "
                                 "then rl compute sync")
         if url:
             _push_candidates(store, checkout, remote, lines, problems)

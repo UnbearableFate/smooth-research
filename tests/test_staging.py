@@ -410,9 +410,9 @@ def test_the_cached_clone_fetches_from_the_repository_each_attempt_names():
 
 STOPS = {  # where a printed cleanup can be interrupted: the statement it stops after
     "marked": ('mv "$ready" "$mark"  #', 'mv "$ready" "$mark"; exit 7  #'),
-    "moved": ('mv "$src" "$gone"; fi', 'mv "$src" "$gone"; exit 7; fi'),
-    "emptied": ("-exec rm -rf {} +; fi", "-exec rm -rf {} +; exit 7; fi"),
-    "forgotten": ('forget; rm -f "$id"', 'forget; exit 7; rm -f "$id"'),
+    "moved": ('mv "$src" "$gone" || return 1; fi', 'mv "$src" "$gone" || return 1; exit 7; fi'),
+    "emptied": ("-exec rm -rf {} + || return 1", "-exec rm -rf {} + || return 1; exit 7"),
+    "forgotten": ('echo forgotten >> "$mark" || return 1', 'echo forgotten >> "$mark" || return 1; exit 7'),
 }
 
 
@@ -509,3 +509,37 @@ def test_staging_leaves_the_records_of_other_worktrees_alone(project, rl, shared
     assert stage(rl, a).returncode == 0
     os.rename(tmp_path / "away", other)
     assert subprocess.run(["git", "-C", str(other), "status", "--porcelain"], capture_output=True).returncode == 0
+
+
+def test_a_worktree_added_at_the_path_after_its_record_was_forgotten_keeps_its_own(project, rl, shared):
+    store, _ = shared
+    _, src, cleanup = _interrupted_removal(project, rl, "forgotten")
+    git(store.project.root, "worktree", "add", "-q", "--detach", str(src), "HEAD")  # someone's, by hand
+    assert sh(cleanup).returncode == 0
+    assert subprocess.run(["git", "-C", str(src), "status", "--porcelain"], capture_output=True).returncode == 0
+
+
+def test_a_removal_step_that_fails_keeps_the_marker_and_the_stage(project, rl, shared):
+    store, _ = shared
+    a = register(rl, "a")
+    assert stage(rl, a).returncode == 0
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "failed", who=R))
+    [cleanup] = scripts(ok(rl("run", "handled", a, "--note", "nothing to import", who=R)))
+    src = Path(placed(project, a)["source"])
+    os.remove(f"{src}.users/{a}")
+    failed = sh(cleanup.replace('mv "$src" "$gone" || return 1', 'false "$gone" || return 1'))
+    assert failed.returncode != 0 and "removed" not in failed.stdout
+    assert (src / "plan.md").exists() and Path(f"{src}.staging").exists()
+    assert str(src) in git(store.project.root, "worktree", "list")
+    assert sh(cleanup).returncode == 0
+    _no_trace(store, src)
+
+
+def test_a_repository_that_cannot_be_read_keeps_the_removal_marked_until_it_can(project, rl, shared):
+    store, _ = shared
+    _, src, cleanup = _interrupted_removal(project, rl, "emptied")
+    unreadable = cleanup.replace('common=$(git -C "$repo" rev-parse', 'common=$(false "$repo" rev-parse')
+    kept = sh(unreadable)
+    assert kept.returncode != 0 and "cannot read" in kept.stderr and Path(f"{src}.staging").exists()
+    assert sh(cleanup).returncode == 0
+    _no_trace(store, src)

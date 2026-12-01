@@ -666,8 +666,10 @@ def test_tracking_refs_of_another_repository_than_the_host_clones_do_not_skip_th
     res = compute.Resource(name="box", kind="remote", host="h", jobs="shell", workspace="/ws", connect="ssh",
                            code="git", git_remote="jobsrepo")
     facts = {"branch": "main", "pushed": ["jobsrepo/main"], "checkout": "/p"}
-    assert "Already on" in compute._push_step({**facts, "fetch_url": "/A.git", "url": "/A.git"}, res)
-    assert "git push jobsrepo main" in compute._push_step({**facts, "fetch_url": "/A.git", "url": "/B.git"}, res)
+    same = {"fetch_url": "/A.git", "url": "/A.git", "push_urls": ["/A.git"]}
+    assert "Already on" in compute._push_step({**facts, **same}, res)
+    assert "git push jobsrepo main" in compute._push_step({**facts, **same, "url": "/B.git"}, res)
+    assert "git push jobsrepo main" in compute._push_step({**facts, **same, "push_urls": ["/B.git"]}, res)
 
 
 def test_git_s_own_spelling_of_a_file_url_loses_its_query():
@@ -698,3 +700,58 @@ def test_a_local_path_keeps_every_character_of_its_name():
     from smooth_research.util import repository_identity
     assert repository_identity("/srv/runs#v2") == "/srv/runs#v2"
     assert repository_identity("git@host:r.git?token=x") == "git@host:r.git"
+
+
+# -- series 3 round 2 (11fd37e) ------------------------------------------------------------------------------------
+
+def test_a_candidate_left_to_sync_is_synced_to_its_own_resource_and_leased_where_it_is_pushed():
+    res = compute.Resource(name="box", kind="remote", host="h", jobs="shell", workspace="/ws", connect="ssh",
+                           code="git", git_remote="jobsrepo")
+    facts = {"branch": "sr-accept/T-0002", "commit": "c" * 40, "checkout": "/p", "sync_reaches": True}
+    assert "rl compute sync box " in compute._push_step(facts, res)
+    split = {**facts, "sync_reaches": False, "fetch_url": "/A.git", "push_urls": ["/B.git"]}
+    step = compute._push_step(split, res)
+    assert "git ls-remote /B.git" in step and "jobsrepo" not in step
+
+
+def test_the_first_result_that_refutes_its_code_marks_what_rests_on_the_attempt(project, rl):
+    flow.dispatched(project, rl)
+    a, manifest = _evidence_attempt(project, rl, "r1")
+    ok(rl("evidence", "add", "--task", "T-0002", "--summary", "s", "--level", "diagnostic", "--attempts", a, who=R))
+    ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--rationale", "on EV", "--based-on", "EV-0001",
+          who="scientist-H1"))
+    run_dir = project.project.root / "research" / "artifacts" / a
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "source_check.end").write_text("mismatch: uncommitted changes\n")
+    out = ok(rl("run", "import-result", "--attempt", a, "--request-id", "i", "--manifest", manifest.read_text(),
+                who=R))
+    assert "re-check" in out
+    with project.read() as tx:
+        assert [d for d in tx.all("Decision") if d.get("needs_recheck")]
+
+
+def test_a_push_refused_at_one_mirror_still_records_the_other(project, rl, tmp_path):
+    from conftest import git
+    flow.dispatched(project, rl)
+    root = project.project.root
+    for name in ("A.git", "B.git"):
+        git(tmp_path, "init", "-q", "--bare", str(tmp_path / name))
+    branch = git(root, "symbolic-ref", "--short", "HEAD").strip()
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", str(tmp_path / "B.git"), str(other))
+    git(other, "commit", "-q", "--allow-empty", "-m", "elsewhere")
+    git(other, "push", "-q", "origin", f"HEAD:{branch}")  # B has a branch of that name that is not ours
+    git(root, "remote", "add", "jobsrepo", str(tmp_path / "A.git"))
+    git(root, "remote", "set-url", "--add", "--push", "jobsrepo", str(tmp_path / "A.git"))
+    git(root, "remote", "set-url", "--add", "--push", "jobsrepo", str(tmp_path / "B.git"))
+    _box(project, connect="ssh", code="git", git_remote="jobsrepo")
+    out = json.loads(ok(rl("--json", "compute", "sync", who="coordinator")))
+    assert out["problems"] and [p["url"] for p in out["pushed"]] == [str(tmp_path / "A.git")]
+    with project.read() as tx:
+        assert any(str(tmp_path / "A.git") in e["summary"] for e in tx.all("Event") if e["type"] == "compute.push")
+
+
+def test_git_s_decoded_spelling_of_a_query_is_left_out_too():
+    url = "file:///srv/r.git?token=SE%20CRET"
+    assert "CRET" not in compute._said("fatal: '/srv/r.git?token=SE CRET' does not appear to be a git repository",
+                                       (url,))

@@ -675,6 +675,16 @@ def _attempt_source(tx, attempt: str, checked: str | None) -> str | None:
     return recorded_source(tx, attempt)
 
 
+def _attempt_refuted(tx, attempt: str, refuting: str) -> list[str]:
+    """When a refutation of the code an attempt ran first becomes part of the record: evidence citing the attempt
+    itself rests on that execution, so what rests on that evidence is marked for re-checking."""
+    flagged: list[str] = []
+    for e in tx.inc(attempt, "from_attempt"):
+        flagged += [f for f in recheck_dependents(tx, e["id"], f"{attempt}: its run's source check says {refuting}")
+                    if f not in flagged]
+    return flagged
+
+
 def _late_source(tx, attempt: str, refuting: str | None) -> str:
     """The attempt's source assessment (_attempt_source) applied to each of its results that does not carry it
     yet: the difference is added, the result is not usable, an event says when it was learnt, and what rests on a
@@ -693,10 +703,8 @@ def _late_source(tx, attempt: str, refuting: str | None) -> str:
         changed.append(r["id"])
         if r.get("usable"):
             flagged += recheck_dependents(tx, r["id"], f"{r['id']}: its run's source check says {refuting}")
-    if changed:  # evidence citing the attempt itself rests on the same execution
-        for e in tx.inc(attempt, "from_attempt"):
-            flagged += [f for f in recheck_dependents(tx, e["id"], f"{attempt}: its run's source check says "
-                                                      f"{refuting}") if f not in flagged]
+    if changed:
+        flagged += [f for f in _attempt_refuted(tx, attempt, refuting) if f not in flagged]
     return ((f"\nits run's source check says {refuting}: {', '.join(changed)} kept, not usable as evidence"
              + (f"; re-check {', '.join(flagged)}" if flagged else "")) if changed else "")
 
@@ -739,6 +747,7 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
             return {**result, "duplicate": True, "summary": f"same manifest already imported as {same[0]['id']}"
                     + _late_source(tx, attempt, _attempt_source(tx, attempt, checked))}
         refuting = _attempt_source(tx, attempt, checked)
+        known = recorded_source(tx, attempt)  # (a refutation already in the record)
         late = _late_source(tx, attempt, refuting)  # earlier reports of the same execution, when learnt now
         mismatches, unreported = _mismatches(tx, run, reported)
         if refuting:  # the code that ran was not the registered commit: a difference from the registration
@@ -757,6 +766,9 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
         if registered and run["category"] == "evidence" and not run.get("deviates"):
             tx.update(run["id"], {"deviates": True, "deviation": f"result {rid} differs: "
                                   + ", ".join(m["field"] for m in registered)})
+        if refuting and not known and not prior:  # its first result is where the record learns it
+            again = _attempt_refuted(tx, attempt, refuting)
+            late += f"\nre-check {', '.join(again)}" if again else ""
         result = {"result": rid, "attempt": attempt}
         tx.remember("run.import-result", request_id, payload, result)
         tx.event("run.import_result", attempt, f"{rid} {reported['status']} ({scope_text})")

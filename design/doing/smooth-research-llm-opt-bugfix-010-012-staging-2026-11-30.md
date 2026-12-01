@@ -553,6 +553,21 @@ echo "staged: $src"
 | Low | Low | 本地路径的仓库标识保留全部字符（`runs#v2`）；只有带 scheme 或 `host:path` 的地址才去 query |
 | Low | Low | 不改：上一个开发提交的导入器在 Run 上留下的 “differs: source” 偏离。那个提交未发布，不会有项目带着它 |
 
+### 10.12 第三组代码评审第 2 轮（`gpt-6.2-astra_11fd37e_recheck_261201-0252.md`）
+
+第 1 轮的 #2、#3 关闭；inode 复用、工作区别名、本地路径三处复现通过；两条不迁移的决定被接受。新报告 2 条 High、5 条 Medium、1 条 Low，全部处理：
+
+| # | 级别 | 处理 |
+|---|---|---|
+| 1 | High | 交给 sync 的候选分支，步骤写成 `rl compute sync <资源名>`，只推到这个资源的远端（`_sync_reaches` 查的就是它） |
+| 2 | High | 标记里记阶段：`forget` 成功后在标记末尾写 `forgotten`，恢复时不再重做，之后有人在这个路径上手动加的 worktree 留着自己的记录 |
+| 3 | Medium | `recover \|\| exit 1` 让函数里的 errexit 失效，所以 `remove_own` 每一步显式 `\|\| return 1`；仓库读不到时 `forget` 失败、标记保留，下次再做；仓库目录已不存在时视为无记录可删 |
+| 4 | Medium | 源码不符第一次进入记录（attempt 的第一个结果）时，也标记直接引用该 attempt 的证据之上的东西（`_attempt_refuted`） |
+| 5 | Medium | “Already on” 要求 fetch、push、clone 三个地址一致；候选分支的租约命令在远端 fetch 和 push 地址不同时，对 push 地址 ls-remote 并推送 |
+| 6 | Medium | 推送结果总是按 porcelain 解析：某个目的地拒绝时，已经更新的目的地照样记事件、出现在 `pushed`；`pushed[].url` 只列真正更新的目的地 |
+| 7 | Medium | 去 query 时也去掉它的百分号解码形式（git 打印的是解码后的） |
+| Low | Low | 清空被挪走的目录前，确认它的名字是 `$src.gone.*`、不是符号链接、inode 与 `.id` 一致，否则保留 |
+
 ## 11. 实现中的调整
 
 实现按第 2–6 节完成（提交 3e1a43a 至本节所在的提交，插件版本 0.7.0，记录格式 8，`tests/fixtures/projects/schema-8` 已冻结）。与上文不同或上文没说的地方：
