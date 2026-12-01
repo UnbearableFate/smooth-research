@@ -146,13 +146,14 @@ def pack_text(project: Project) -> str:
     return "\n".join(lines)
 
 
-def _attempt_facts(store: Store, attempt: str) -> tuple[dict, str | None, str]:
-    """(the resource recorded on the attempt, the full commit of its RunSpec, the RunSpec digest)."""
+def _attempt_facts(store: Store, attempt: str) -> tuple[dict, str | None, str, bool]:
+    """(the resource recorded on the attempt, the full commit of its RunSpec, the RunSpec digest, whether it is a test
+    job: design-test or review-test)."""
     with store.read() as tx:
         att = tx.require(attempt, "Attempt")
         run = tx.require(att["run_id"])
     commit = run.get("code_commit") or run["spec"].get("commit")  # the one representation runs.register writes
-    return att.get("resource") or {}, commit, run["spec_digest"]
+    return att.get("resource") or {}, commit, run["spec_digest"], run.get("purpose") in TEST_PURPOSES
 
 
 PLACED = ("layout", "source", "project", "run_dir", "snapshot", "repo", "checkout")  # what an attempt keeps of where
@@ -287,10 +288,10 @@ def _recorded_resource(rec: dict) -> Resource | None:
 def steps(store: Store, name: str | None = None, commit: str | None = None, attempt: str | None = None) -> dict:
     """rl compute steps: how to get one commit's code to a resource, start it there and bring the results back."""
     project = store.project
-    recorded, problems, digest, placed = None, [], "<spec_digest>", {}
+    recorded, problems, digest, placed, tests = None, [], "<spec_digest>", {}, False
     notes: list[str] = []
     if attempt:
-        kept, spec_commit, digest = _attempt_facts(store, attempt)
+        kept, spec_commit, digest, tests = _attempt_facts(store, attempt)
         recorded = kept.get("name")
         placed = {k: kept[k] for k in PLACED if kept.get(k)} if kept.get("layout") else {}
         if name and recorded and name != recorded:
@@ -343,18 +344,18 @@ def steps(store: Store, name: str | None = None, commit: str | None = None, atte
     att = attempt or "<ATT>"
     env = f"SR_ATTEMPT_ID={att} SR_SPEC_DIGEST={digest} PYTHONDONTWRITEBYTECODE=1"
     if where.get("layout") == "checkout" or not res.remote:
-        out += _local_steps(project, res, commit, facts, env, att, {"checkout": str(project.checkout), **where})
+        out += _local_steps(project, res, commit, facts, env, att, {"checkout": str(project.checkout), **where}, tests)
     else:
         out += _sync_steps(project, res, commit, facts, where, attempt)
         out += _run_steps(res, env, att, where, commit or "<commit>",
-                          str(project.root) if res.connect == "local" else None)
+                          str(project.root) if res.connect == "local" else None, tests)
         out += _fetch_steps(project, res, att, where)
     return {"resource": res.record(), "commit": commit, "locations": where, "problems": problems,
             "summary": "\n".join(out)}
 
 
 def _local_steps(project: Project, res: Resource, commit: str | None, facts: dict, env: str, att: str,
-                 where: dict) -> list[str]:
+                 where: dict, tests: bool = False) -> list[str]:
     head = "" if commit is None else commit
     run_dir = Path(where["run_dir"])  # absolute: the job may be submitted, and its program move, anywhere
     where = {**where, "project": where["checkout"],
@@ -370,7 +371,7 @@ def _local_steps(project: Project, res: Resource, commit: str | None, facts: dic
                                                                 check=False):
         lines.append(f"   HEAD is not {head[:12]}: check it out (or use a worktree of it) before running.")
     if res.jobs != "shell":
-        lines += _run_steps(res, env, att, where, head or "<commit>", str(project.root))
+        lines += _run_steps(res, env, att, where, head or "<commit>", str(project.root), tests)
         lines.append(f"4. rl run import-result --attempt {att} --manifest {manifest} "
                      "--request-id <unique>")
         return lines
@@ -378,7 +379,7 @@ def _local_steps(project: Project, res: Resource, commit: str | None, facts: dic
     lines += [f"2. Run {start}, with {env}; write outputs and manifest.json (carrying the spec digest) to "
               f"{where['run_dir']}/; wrap the program so that it starts in {where['project']} and its end is written "
               "and sent even if no one watches:",
-              _indent(job_wrapper(res, att, where, head or "<commit>", str(project.root), "local-shell")),
+              _indent(job_wrapper(res, att, where, head or "<commit>", str(project.root), "local-shell", tests)),
               f"3. Record its start: rl run record --attempt {att} --source local-shell --state running --exec-kind "
               "local_process --exec-namespace host:$(hostname) --exec-id <pid>; the wrapper records the end (or "
               f"rl run record --observation {end_file} when it could not).",
@@ -609,11 +610,15 @@ SOURCE_CHECK = """sc() {
 }"""
 
 
+TEST_PURPOSES = ("design-test", "review-test")  # the runs whose result is that of a commit's tests
+
+
 def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | None,
-                source: str | None = None) -> str:
+                source: str | None = None, tests: bool = False) -> str:
     """The wrapper of every job: the end observation, and the program started in the recorded project directory.
     Staged code (layout worktree): the stage's check before the program, the use released at the end; the task
-    worktree (layout task-worktree): source_check.start and .end."""
+    worktree (layout task-worktree): source_check.start and .end; a checkout: the same, and for a test job (tests)
+    files git neither tracks nor ignores make its check say so, as they do in a task worktree (design 12-01, D5)."""
     source = source or res.jobs.partition(":")[2] or res.connect
     workdir = where.get("project") or where.get("checkout")
     into = (f"cd {_sh(workdir)} || {{ echo cannot enter {_sh(workdir)}: not run >&2; exit 1; }}\n"
@@ -631,15 +636,18 @@ def job_wrapper(res: Resource, att: str, where: dict, sha: str, deliver: str | N
                            '"$run_dir/source_check.end"\n')
     if where.get("layout") == "checkout" and FULL_COMMIT.match(sha):  # the checkout must be the commit it is for
         # not at the commit: not run; changed tracked files: run, and its source check says so (it then counts for
-        # no commit, as in a task worktree; untracked files are the checkout's own business here)
-        before = (f"src={_sh(where.get('checkout') or workdir)}; sha={sha}; untracked=--untracked-files=no\n"
+        # no commit, as in a task worktree). Untracked files are the checkout's own business for an experiment's
+        # run, and not for a test's: the command may have used them
+        before = (f"src={_sh(where.get('checkout') or workdir)}; sha={sha}; "
+                  + ("untracked=\n" if tests else "untracked=--untracked-files=no\n")
                   + SOURCE_CHECK + "\n"
                   'h=$(git -C "$src" rev-parse HEAD) && [ "$h" = "$sha" ] || '
                   '{ echo "$src is not at $sha (HEAD ${h:-unknown}): not run" >&2; exit 1; }\n'
                   'sc > "$run_dir/source_check.start.part" && mv "$run_dir/source_check.start.part" '
                   '"$run_dir/source_check.start"\n'
                   '[ "$(cat "$run_dir/source_check.start")" = ok ] || echo "warning: $src has uncommitted changes '
-                  'to tracked files: this run counts for no commit" >&2\n' + into)
+                  + ('or files git does not track' if tests else 'to tracked files')
+                  + ': this run counts for no commit" >&2\n' + into)
         return end_wrapper(att, where["run_dir"], source, deliver, before,
                            '  sc > "$run_dir/source_check.end.part" && mv "$run_dir/source_check.end.part" '
                            '"$run_dir/source_check.end"\n')
@@ -772,13 +780,13 @@ def _clone(url: str) -> str:
 
 
 def _run_steps(res: Resource, env: str, att: str, where: dict, sha: str | None = None,
-               deliver: str | None = None) -> list[str]:
+               deliver: str | None = None, tests: bool = False) -> list[str]:
     run_dir, workdir = where["run_dir"], where["project"]
     checks = {"worktree": "checks the code it runs, releases its use of the stage, ",
               "task-worktree": "checks the task worktree at the start and the end, "}.get(where.get("layout"), "")
     wrap = ["   The job script wraps the program (it " + checks + "starts it in " + workdir + " and writes the end "
             "observation however the job ends" + ("" if deliver else "; the file comes back with the results") + "):",
-            _indent(job_wrapper(res, att, where, sha or "<commit>", deliver))]
+            _indent(job_wrapper(res, att, where, sha or "<commit>", deliver, tests=tests))]
     if res.jobs == "shell":
         how = ("pi-env-mcp bash with run_in_background" if res.connect == "pi-env-mcp"
                else f"ssh {_sh(res.host)} 'nohup ... &'")

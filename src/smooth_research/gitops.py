@@ -18,6 +18,7 @@ import json
 import posixpath
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from .project import Project, linked_worktree, repo_top
@@ -137,13 +138,53 @@ def head(project: Project, task_id: str) -> str:
     return git(path, "rev-parse", "HEAD")
 
 
+def _changed(path: Path) -> list[str]:
+    """The tracked files changed and not committed in the checkout in path (the whole checkout), by name. (git()
+    strips its output, which would take the first status line's leading space and a letter of its name.)"""
+    out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=path, capture_output=True,
+                         text=True, errors="replace", timeout=120)
+    if out.returncode != 0:
+        raise RLError("INTERNAL", f"git status failed in {path}: {out.stderr.strip()[-200:]}")
+    return [line[3:] for line in out.stdout.splitlines() if line.strip()]
+
+
 def dirty(project: Project, task_id: str) -> list[str]:
     """Tracked files changed and not committed in a task's worktree. Untracked files (run outputs not yet kept,
     scratch) do not count: what a review, a test or a run is of is the committed code; outputs a delivery names are
-    checked to be committed on their own (tracked_and_committed)."""
+    checked to be in the delivered commit on their own (missing_in_commit)."""
     path = worktree_path(project, task_id)
-    out = git(path, "status", "--porcelain", "--untracked-files=no")
-    return [line[3:] for line in out.splitlines() if line.strip()]
+    return _changed(path)
+
+
+@dataclass
+class SourceState:
+    """What a checkout holds against a commit (design 12-01, D5): where HEAD is, the tracked files changed and not
+    committed, and the files git neither tracks nor ignores. The one answer a test, a run registration and a staged
+    run ask of a checkout."""
+    head: str | None
+    at_commit: bool  # HEAD is the commit asked about (true when none was asked)
+    dirty: list[str]
+    untracked: list[str]
+
+    @property
+    def clean(self) -> bool:
+        return self.at_commit and not self.dirty
+
+
+def source_state(path: Path, sha: str | None = None) -> SourceState:
+    """The state of the checkout in path (the directory of the project in a task worktree, or in the main checkout)
+    against sha: tracked changes anywhere in the checkout, and the untracked files under path that git does not
+    ignore (the code a test or a run could have used without any commit holding it)."""
+    head = git(path, "rev-parse", "HEAD", check=False) or None
+    dirty = _changed(path)
+    listed = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z", "--", "."], cwd=path,
+                            capture_output=True, text=True, errors="replace", timeout=120)
+    untracked = [x for x in listed.stdout.split("\0") if x] if listed.returncode == 0 else []
+    return SourceState(head, sha is None or head == sha, dirty, untracked)
+
+
+def untracked_text(names: list[str], most: int = 5) -> str:
+    return ", ".join(names[:most]) + (f" … ({len(names)} files)" if len(names) > most else "")
 
 
 def show(project: Project, commit: str, path: str) -> str | None:

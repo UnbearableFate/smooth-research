@@ -356,17 +356,38 @@ def test_target(tx: Tx, task: dict) -> tuple[str | None, str | None]:
     return (exp or {}).get("semantic_tests"), design_key(exp)
 
 
-def run_check(store: Store, task_id: str, command: str, cwd=None) -> tuple[bool, str]:
+CHECK_SECONDS = 1800  # how long a test command may take (30 minutes)
+
+
+def run_check(store: Store, task_id: str, command: str, cwd=None, timeout: float = CHECK_SECONDS) -> tuple[bool, str]:
+    """Run a test command in the task's checkout and say whether it passed and how it ended. It runs in a session of
+    its own, so that when it takes too long the shell and everything it started (background processes too) are
+    killed together and reaped, and what it had written is kept (design 12-01, D6)."""
+    import os
+    import signal
     where = cwd or gitops.checkout_in(store.project, task_id)
+    # one stream in the order it was written: a test runner's summary, written last, stays at the end (an
+    # installer's log on stderr no longer follows it, llm-opt bugfix design 1.1)
+    proc = subprocess.Popen(command, shell=True, cwd=where, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace", env=_check_env(store), start_new_session=True)
     try:
-        # one stream in the order it was written: a test runner's summary, written last, stays at the end (an
-        # installer's log on stderr no longer follows it, llm-opt bugfix design 1.1)
-        out = subprocess.run(command, shell=True, cwd=where, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, timeout=1800, env=_check_env(store))
+        text, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return False, "timed out after 30 minutes"
-    tail = (out.stdout or "").strip().splitlines()[-6:]
-    return out.returncode == 0, " | ".join(tail)[-400:]
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        try:
+            text, _ = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:  # a process that left the group still holds the output: not waited for
+            proc.stdout.close()
+            text = ""
+        after = f"{timeout:g} second{"s" if timeout != 1 else ""}" if timeout < 120 else f"{timeout / 60:g} minutes"
+        said = f"timed out after {after}; its processes were killed"
+        tail = " | ".join((text or "").strip().splitlines()[-6:])[-300:]
+        return False, said + (f"; it had written: {tail}" if tail else "")
+    tail = (text or "").strip().splitlines()[-6:]
+    return proc.returncode == 0, " | ".join(tail)[-400:]
 
 
 def _check_env(store: Store) -> dict:
@@ -374,6 +395,59 @@ def _check_env(store: Store) -> dict:
     env = dict(os.environ)
     env.pop("VIRTUAL_ENV", None)
     return env
+
+
+def _tested_by_job(store: Store, tid: str, record: str, attempt: str | None, commit: str | None,
+                   log: str | None) -> tuple:
+    """(command, commit, design, passed, detail, source check, time) of a test job whose outcome is recorded."""
+    if record not in ("pass", "fail") or not attempt:
+        raise RLError("INVALID", "--record pass|fail with --attempt <the attempt of the test job>")
+    register = (f"rl run register --task {tid} --request-id <new id> --purpose design-test --minutes N "
+                "[--resource R]")
+    with store.read() as tx:
+        att = tx.require(attempt, "Attempt")
+        run = tx.require(att["run_id"], "Run")
+    ran = (run.get("spec") or {}).get("test") or {}
+    if run["task_id"] != tid or run.get("purpose") not in ("design-test", "review-test") or not ran.get("command"):
+        raise RLError("INVALID", f"{attempt} is not a test job of {tid}: register one with {register}")
+    if commit and gitops.rev(store.project, commit) != run["code_commit"]:
+        raise RLError("INVALID", f"{attempt} tested {run['code_commit'][:12]}, not {commit[:12]}")
+    command, at, design = ran["command"], run["code_commit"], ran.get("design")
+    checked = source_check(att, store.project.root)
+    # results are ordered by when the job ended as observed (the executor's time), else when rl heard of it
+    when = att.get("last_trusted_at") if att.get("execution_state") == "ended" else None
+    when = when or att.get("closed_at") or now_utc()
+    return command, at, design, record == "pass", f"job {attempt}, log {log or 'not given'}", checked, when
+
+
+def _tested_here(store: Store, tid: str, warnings: list[str]) -> tuple:
+    """(command, commit, design, passed, detail, source check, time) of the task's tests run here, at the head of its
+    worktree."""
+    checked = None
+    if tests_mode(store.project.config) == "job":
+        warnings.append(f"compute.tests is job: the tests ran here; usually they run as a short job (rl run "
+                        f"register --task {tid} --request-id <new id> --purpose design-test --minutes N), then rl "
+                        f"task test {tid} --record pass|fail --attempt <ATT>")
+    here = gitops.checkout_in(store.project, tid)
+    began = gitops.source_state(here)
+    if began.dirty:
+        raise RLError("INVALID", f"{tid}'s worktree has uncommitted changes: tests are recorded for a commit")
+    at = gitops.head(store.project, tid)
+    with store.read() as tx:
+        command, design = test_target(tx, tx.require(tid, "Task"))
+    ok, detail = run_check(store, tid, command)
+    when = now_utc()
+    # what ran is the commit only if the worktree stayed there (llm-opt 008: it was edited during a test)
+    ended = gitops.source_state(here, at)
+    if not ended.clean:
+        raise RLError("CONFLICT", f"{tid}'s worktree changed while the test ran (its HEAD or tracked files): this "
+                                  f"result is not of {at[:12]}, so nothing was recorded; test again")
+    # files git neither tracks nor ignores, at the start or the end: the command may have used them, and then this
+    # result is of no commit. The outcome is recorded as it was; like a test job's, it counts for no commit
+    loose = sorted(set(began.untracked) | set(ended.untracked))
+    if loose:
+        checked = f"mismatch: untracked files: {gitops.untracked_text(loose)}"
+    return command, at, design, ok, detail, checked, when
 
 
 def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit: str | None = None,
@@ -398,41 +472,9 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
                                  f"--commit {commit} --minutes N [--resource R]; rl compute steps --attempt ATT "
                                  f"stages that commit; then rl task test {tid} --record pass|fail --attempt ATT")
     if record:
-        if record not in ("pass", "fail") or not attempt:
-            raise RLError("INVALID", "--record pass|fail with --attempt <the attempt of the test job>")
-        register = (f"rl run register --task {tid} --request-id <new id> --purpose design-test --minutes N "
-                    "[--resource R]")
-        with store.read() as tx:
-            att = tx.require(attempt, "Attempt")
-            run = tx.require(att["run_id"], "Run")
-        ran = (run.get("spec") or {}).get("test") or {}
-        if run["task_id"] != tid or run.get("purpose") not in ("design-test", "review-test") or not ran.get("command"):
-            raise RLError("INVALID", f"{attempt} is not a test job of {tid}: register one with {register}")
-        if commit and gitops.rev(store.project, commit) != run["code_commit"]:
-            raise RLError("INVALID", f"{attempt} tested {run['code_commit'][:12]}, not {commit[:12]}")
-        command, at, design = ran["command"], run["code_commit"], ran.get("design")
-        ok, detail = record == "pass", f"job {attempt}, log {log or 'not given'}"
-        checked = source_check(att, store.project.root)
-        # results are ordered by when the job ended as observed (the executor's time), else when rl heard of it
-        when = att.get("last_trusted_at") if att.get("execution_state") == "ended" else None
-        when = when or att.get("closed_at") or now_utc()
+        command, at, design, ok, detail, checked, when = _tested_by_job(store, tid, record, attempt, commit, log)
     else:
-        checked = None
-        if tests_mode(store.project.config) == "job":
-            warnings.append(f"compute.tests is job: the tests ran here; usually they run as a short job (rl run "
-                            f"register --task {tid} --request-id <new id> --purpose design-test --minutes N), then rl "
-                            f"task test {tid} --record pass|fail --attempt <ATT>")
-        if gitops.dirty(store.project, tid):
-            raise RLError("INVALID", f"{tid}'s worktree has uncommitted changes: tests are recorded for a commit")
-        at = gitops.head(store.project, tid)
-        with store.read() as tx:
-            command, design = test_target(tx, tx.require(tid, "Task"))
-        ok, detail = run_check(store, tid, command)
-        when = now_utc()
-        # what ran is the commit only if the worktree stayed there (llm-opt 008: it was edited during a test)
-        if gitops.head(store.project, tid) != at or gitops.dirty(store.project, tid):
-            raise RLError("CONFLICT", f"{tid}'s worktree changed while the test ran (its HEAD or tracked files): this "
-                                      f"result is not of {at[:12]}, so nothing was recorded; test again")
+        command, at, design, ok, detail, checked, when = _tested_here(store, tid, warnings)
     tip = gitops.mainline_tip(store.project)  # a result at the mainline's tip counts for a merge check (1.3)
     with store.read() as tx:
         before = merge_state(tx, store.project, tx.require(tid, "Task"))
@@ -473,6 +515,10 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
                           "it counts for now and is flagged; once the files are there, run this command again",
             None: "", "ok": ""}.get(checked, f"\nits source check says {checked}: recorded, and it counts for no "
                                              "commit (the code it ran was not the commit it tested)")
+    if (checked or "").startswith("mismatch: untracked files"):
+        said = (f"\nfiles git does not track were there ({checked.split(': ', 2)[-1]}): the command may have used "
+                "them, so this result is recorded and counts for no commit. A file the test uses has to be committed "
+                "(then test again); only files the run produces (logs, outputs) go in .gitignore")
     if same:
         said = f"\n{attempt}'s result ({outcome}) was recorded already; its source check is now {checked}" + (
             "" if checked == "ok" else ": it no longer counts for any commit")
@@ -749,40 +795,33 @@ def _after_accept(store: Store, tid: str) -> dict:
         with store.read() as tx:
             if waits_on(tx, d["id"]) or d["state"] not in ("open", "active", "blocked"):
                 continue
-        if d["state"] == "open" and not d.get("holder") and d.get("released_at"):
+        waiting = d["state"] == "open" and not d.get("worktree")
+        if waiting and (d.get("released_at") and not d.get("holder") or d.get("holder")):
+            # released and not yet claimed (its claimant takes it), or dispatched while it waited (its researcher's
+            # now): either way the branch is made from the mainline, which has its prerequisites now
+            held = bool(d.get("holder"))
+            who = d["holder"] if held else claimant(d)
+            fallback = (d["creator"], "dispatches it again") if held else (who, "claims it")
             try:
                 with store.write() as tx:
                     fresh = tx.require(d["id"], "Task")
-                    moved = fresh["state"] == "open" and not fresh.get("holder") and not waits_on(tx, d["id"])
+                    moved = (fresh["state"] == "open" and not waits_on(tx, d["id"])
+                             and (not fresh.get("holder") if not held else bool(fresh.get("holder"))
+                                  and not fresh.get("worktree")))
                     if moved:
-                        tx.update(d["id"], _claim_changes(tx, store, fresh, claimant(fresh)))
-                        tx.event("task.claimed", d["id"], f"{claimant(fresh)}, its prerequisites accepted")
+                        who = fresh["holder"] if held else claimant(fresh)
+                        tx.update(d["id"], _claim_changes(tx, store, fresh, who))
+                        tx.event("task.claimed", d["id"], f"{who}, its prerequisites accepted")
                 if moved:
-                    wake.append(claimant(d))
-                    notes.append(f"{d['id']} goes to {claimant(d)}")
+                    wake.append(who)
+                    notes.append(f"{d['id']} goes to {who}")
                     nxt += _submodules(store, {}, d["id"]).get("next") or []
-            except RLError as exc:
-                notes.append(f"{d['id']} not handed on ({exc.message[:200]}): {claimant(d)} claims it")
-                wake.append(claimant(d))
+            except RLError as exc:  # the one named is told: its to-do now (inbox.task_results)
+                notes.append(f"{d['id']} not handed on ({exc.message[:200]}): {fallback[0]} {fallback[1]}")
+                wake.append(fallback[0])
         elif d["state"] == "open" and not d.get("holder"):
             wake.append(d["creator"])
             notes.append(f"{d['id']} waits on nothing now: {d['creator']} claims or dispatches it")
-        elif d["state"] == "open" and not d.get("worktree"):  # dispatched while it waited: its researcher's now
-            try:
-                with store.write() as tx:
-                    fresh = tx.require(d["id"], "Task")
-                    moved = (fresh["state"] == "open" and fresh.get("holder") and not fresh.get("worktree")
-                             and not waits_on(tx, d["id"]))
-                    if moved:
-                        tx.update(d["id"], _claim_changes(tx, store, fresh, fresh["holder"]))
-                        tx.event("task.claimed", d["id"], f"{fresh['holder']}, its prerequisites accepted")
-                if moved:
-                    notes.append(f"{d['id']} goes to {d['holder']}")
-                    wake.append(d["holder"])
-                    nxt += _submodules(store, {}, d["id"]).get("next") or []
-            except RLError as exc:  # its creator's to-do now: dispatch it again (inbox.task_results)
-                notes.append(f"{d['id']} not handed on ({exc.message[:200]}): {d['creator']} dispatches it again")
-                wake.append(d["creator"])
         elif d.get("holder"):
             nxt.append(f"{d['id']} ({d['holder']}) was started before {tid} was accepted: merge the mainline into "
                        f"{gitops.branch_name(store.project, d['id'])}")

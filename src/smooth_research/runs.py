@@ -82,9 +82,14 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
     if category is None:
         raise RLError("INVALID", f"runs belong to execute or prep tasks (or are trials); {task_id} is {task['kind']}")
     # a run here runs the worktree, whatever --commit says (an executor checks out the commit it is given)
-    if category != "trial" and (commit is None or res is None) and gitops.dirty(store.project, task_id):
-        raise RLError("INVALID", f"{task_id}'s worktree has uncommitted changes: the run would be recorded at "
-                                 "a commit that is not the code it runs; commit first (trials are not checked)")
+    runs_here = category != "trial" and (commit is None or res is None)
+    loose: list[str] = []
+    if runs_here:
+        found = gitops.source_state(gitops.checkout_in(store.project, task_id))
+        if found.dirty:
+            raise RLError("INVALID", f"{task_id}'s worktree has uncommitted changes: the run would be recorded at "
+                                     "a commit that is not the code it runs; commit first (trials are not checked)")
+        loose = found.untracked  # only listed (design 12-01, D5): what the run uses that is not in its commit
     if commit is None:
         commit = gitops.head(store.project, task_id)
     resolved = gitops.rev(store.project, commit) if commit else None  # a full id too: it must name a commit here
@@ -187,6 +192,9 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
         tx.event("run.register", attempt, f"{run_id} {category}{' (deviates)' if deviates else ''} attempt {index}")
     note = (f"\nresource {res.name}: how to stage, run and fetch: rl compute steps --attempt {attempt}" if res and
             res.remote else "")
+    if loose:
+        note += (f"\nnote: files git does not track in {task_id}'s worktree ({gitops.untracked_text(loose)}) are not "
+                 f"part of {commit[:12]}: if the run uses them, commit them first; a run is recorded at a commit")
     return {**result, **({"flags": fl.items} if fl else {}),
             "summary": f"{run_id} {attempt} {category}" + (" DEVIATES (not evidence)" if deviates else "")
                                  + f" at {commit[:12]}" + (f", expected end {expected[11:16]} UTC" if expected else "")
