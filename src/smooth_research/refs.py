@@ -1,7 +1,8 @@
 """Locators: the refs of a note or a dialogue entry, checked when written and expanded when read (design 8.6).
 
 Three kinds:
-- a record, `T-0042`, or a sub-item `RV-0036#F2`: the record (and the finding) exists;
+- a record, `T-0042`, `ATT-0001-1`, `H-0001` or its label `H1`, `EH1/1`, a sub-item `RV-0036#F2`, a revision `DOC-0031@2`
+  (or `H-0001@1`): the record (and the finding, the revision) exists; it is saved as its id (design 12-01, F8);
 - code, `<commit>:<path>::<symbol>` (or `<commit>:<path>`): the commit exists and has the path; for a Python file
   the symbol too. A branch name is replaced by the commit it points at when written;
 - a file, `DOC-0031` (a record) or an output a task registered, `research/work/T-0042/report.md`.
@@ -21,7 +22,7 @@ from .store import Tx, label_of
 from .util import RLError
 
 NOTE_CHARS = 300
-RECORD = re.compile(r"^([A-Z]+-[0-9]{3,6}(?:\.[0-9]+)*)(?:#F([0-9]+))?$")
+RECORD = re.compile(r"^([A-Z]+-[0-9]{3,6}(?:[.-][0-9]+)*)(?:@([0-9]+))?(?:#F([0-9]+))?$")
 CODE = re.compile(r"^([^\s:]+):([^\s:][^\s]*?)(?:::([A-Za-z_][\w.]*))?$")
 WHERE = "write it into a record instead: a finding, evidence, a decision, or a document on the subject"
 
@@ -36,6 +37,39 @@ def _outputs(tx: Tx) -> set[str]:
     return out
 
 
+def canonical(tx: Tx, ref: str) -> tuple[str | None, str | None]:
+    """(the id form of a reference to a record, None), (None, why it does not resolve), or (None, None) when ref is no
+    reference to a record at all. A label (H1, EH1/1) becomes the id it names; a @revision is checked to exist (a
+    document's revision, or one a hypothesis or an experiment has reached); the finding of a #Fn must exist. What is
+    saved and what is expanded later are the same string."""
+    from . import labels
+    from .util import LABEL_RE
+    finding = None
+    if LABEL_RE.match(ref):
+        try:
+            rid = labels.resolve(tx, ref)
+        except RLError as exc:
+            return None, exc.message
+        base, _, rev = rid.partition("@")
+    else:
+        m = RECORD.match(ref)
+        if not m:
+            return None, None
+        base, rev, finding = m[1], m[2], m[3]
+    rec = _record(tx, base)
+    if rec is None:
+        return None, "no such record"
+    if rev:
+        if rec["_label"] == "Document":
+            if tx.get(f"{base}@{rev}", "DocRevision") is None:
+                return None, f"{base} has no revision {rev}"
+        elif int(rev) < 1 or int(rev) > (rec.get("revision") or 0):
+            return None, f"{base} has no revision {rev}" if rec.get("revision") else f"{base} has no revisions"
+    if finding and not any(f.get("n") == int(finding) for f in rec.get("findings") or []):
+        return None, f"{base} has no finding F{finding}"
+    return base + (f"@{rev}" if rev else "") + (f"#F{finding}" if finding else ""), None
+
+
 def check(tx: Tx, project: Project, refs: list[str], note: str | None = None, note_cap: int | None = None
           ) -> list[str]:
     """Validate locators (and a note's length); return them normalised: branch names pinned to commits."""
@@ -45,15 +79,12 @@ def check(tx: Tx, project: Project, refs: list[str], note: str | None = None, no
     out, bad = [], []
     outputs = None
     for ref in refs:
-        m = RECORD.match(ref)
-        if m:
-            rec = _record(tx, m[1])
-            if rec is None:
-                bad.append(f"{ref}: no such record")
-            elif m[2] and not any(f.get("n") == int(m[2]) for f in rec.get("findings") or []):
-                bad.append(f"{ref}: {m[1]} has no finding F{m[2]}")
-            else:
-                out.append(ref)
+        found, why = canonical(tx, ref)
+        if why:
+            bad.append(f"{ref}: {why}")
+            continue
+        if found:
+            out.append(found)
             continue
         if ref.startswith("research/") or ref.startswith("docs/"):
             outputs = outputs if outputs is not None else _outputs(tx)
@@ -104,11 +135,14 @@ def expand(tx: Tx, project: Project, refs: list[str], since: str | None = None) 
                 rec = tx.get(m[1])
                 if rec is None:
                     line = "gone"
-                elif m[2]:
-                    f = next((x for x in rec.get("findings") or [] if x.get("n") == int(m[2])), {})
+                elif m[3]:
+                    f = next((x for x in rec.get("findings") or [] if x.get("n") == int(m[3])), {})
                     line = f"{f.get('category')} · {f.get('severity')} · {f.get('status')} · {f.get('text', '')[:80]}"
+                elif m[2] and rec["_label"] == "Document":
+                    sealed = tx.get(f"{m[1]}@{m[2]}", "DocRevision")
+                    line = f"{sealed['source_path']} revision {m[2]}, {sealed['size']} bytes" if sealed else "gone"
                 else:
-                    line = brief(rec)
+                    line = brief(rec) + (f"  @{m[2]}" if m[2] else "")
                     if since and rec.get("updated_at", "") > since:
                         line += "  (changed since)"
             else:
