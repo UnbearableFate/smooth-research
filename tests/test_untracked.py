@@ -84,13 +84,14 @@ def test_a_file_the_run_made_and_git_ignores_does_not_spoil_a_test(project, rl):
         assert tasks.test_state(tx, project.project, t, flow.head(project, "T-0001")).outcome == "pass"
 
 
-def test_a_run_registration_lists_the_files_it_may_use_that_no_commit_holds(project, rl):
+def test_a_run_registration_lists_the_files_it_may_use_that_no_commit_holds(project, rl, monkeypatch):
     flow.dispatched(project, rl)
     wt = flow.worktree(project, "T-0002")
+    monkeypatch.chdir(wt)  # the researcher works in its worktree: the code a run on this machine runs is there
     (wt / "scratch.txt").write_text("x\n")
     out = ok(rl("run", "register", "--task", "T-0002", "--request-id", "r-1", "--arm", "single", "--seed", 0,
                 "--config", json.dumps({"k": 1}), "--minutes", 1, who="researcher-T-0002"))
-    assert "files git does not track in T-0002's worktree (scratch.txt)" in out and "commit them first" in out
+    assert "files git does not track in" in out and "scratch.txt" in out and "commit them first" in out
     (wt / "src" / "avg" / "sim.py").write_text((wt / "src" / "avg" / "sim.py").read_text() + "\n# edit\n")
     code, _, err = rl("run", "register", "--task", "T-0002", "--request-id", "r-2", "--arm", "single", "--seed", 1,
                       "--config", json.dumps({"k": 1}), "--minutes", 1, who="researcher-T-0002")
@@ -130,7 +131,7 @@ def test_a_test_command_that_runs_too_long_is_killed_with_everything_it_started_
 # -- E6: a run on this machine's resource is checked like one without a resource ---------------------------------
 
 
-def test_a_run_on_a_resource_of_this_machine_with_a_commit_is_checked_for_changed_files_too(project, rl):
+def test_a_run_on_a_resource_of_this_machine_with_a_commit_is_checked_for_changed_files_too(project, rl, monkeypatch):
     import yaml
     path = project.project.root / "smooth-research.yaml"
     config = yaml.safe_load(path.read_text())
@@ -138,6 +139,7 @@ def test_a_run_on_a_resource_of_this_machine_with_a_commit_is_checked_for_change
     path.write_text(yaml.safe_dump(config, sort_keys=False))
     flow.dispatched(project, rl)
     wt = flow.worktree(project, "T-0002")
+    monkeypatch.chdir(wt)
     head = flow.head(project, "T-0002")
     (wt / "src" / "avg" / "sim.py").write_text((wt / "src" / "avg" / "sim.py").read_text() + "\n# edit\n")
     (wt / "scratch.txt").write_text("x\n")
@@ -334,3 +336,28 @@ def test_the_untracked_files_of_a_submodule_are_named_as_seen_from_the_directory
     (repo / "evaluation" / "smoke.sh").unlink()
     (repo / "top.sh").unlink()
     assert gitops.source_state(repo / "proj").untracked == []
+
+
+def test_a_run_on_this_machine_is_checked_where_it_will_run_not_in_another_checkout_of_the_commit(project, rl, monkeypatch):
+    """The wrapper of a local job checks the checkout it starts in: so does the registration. The main checkout and the
+    task's worktree are at the same commit; what one holds is not the other's (review point 4)."""
+    import yaml
+    path = project.project.root / "smooth-research.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["compute"] = {"default": "here", "resources": {"here": {"kind": "local"}}}
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    git(project.project.root, "add", "smooth-research.yaml")
+    git(project.project.root, "commit", "-qm", "a local resource")
+    flow.dispatched(project, rl)
+    wt = flow.worktree(project, "T-0002")
+    head = flow.head(project, "T-0002")
+    git(project.project.root, "merge", "-q", "--ff-only", head)  # the same commit in both checkouts
+    assert git(project.project.root, "rev-parse", "HEAD") == head
+    args = ("run", "register", "--task", "T-0002", "--arm", "single", "--seed", 0, "--config", json.dumps({"k": 1}),
+            "--minutes", 1, "--resource", "here", "--commit", head)
+    (project.project.root / "plan.md").write_text("changed in the main checkout\n")  # a tracked file, there only
+    monkeypatch.chdir(project.project.root)  # registered from the main checkout: the job runs there
+    code, _, err = rl(*args, "--request-id", "r-1", who="researcher-T-0002")
+    assert code == 1 and "uncommitted changes" in err and str(project.project.root) in err
+    monkeypatch.chdir(wt)  # from the task's worktree, which is clean: the job runs there, and nothing is wrong
+    ok(rl(*args, "--request-id", "r-2", who="researcher-T-0002"))

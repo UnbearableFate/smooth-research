@@ -214,8 +214,9 @@ def _register(rl, *extra):
               json.dumps({"k": 1}), "--minutes", "1", *extra, who=R)
 
 
-def test_a_retry_is_checked_as_its_run_whatever_flag_it_gives(project, rl):
+def test_a_retry_is_checked_as_its_run_whatever_flag_it_gives(project, rl, monkeypatch):
     flow.dispatched(project, rl)
+    monkeypatch.chdir(flow.worktree(project, "T-0002"))  # the researcher works in its worktree: the run runs there
     first = json.loads(ok(_register(rl, "--request-id", "a")))
     run = first.get("run") or task(project, first["attempt"])["run_id"]
     sim = flow.worktree(project, "T-0002") / "src" / "avg" / "sim.py"

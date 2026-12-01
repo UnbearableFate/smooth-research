@@ -86,10 +86,13 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
     runs_here = category != "trial" and (commit is None or res is None or not res.remote)
     loose: list[str] = []
     if runs_here:
-        found = gitops.source_state(gitops.checkout_in(store.project, task_id))
+        # the code a run on this machine runs is the checkout it is started in (the wrapper of its job checks that one,
+        # design 12-01, E6); one for an executor to fetch is the task's worktree at the commit it is recorded at
+        where = store.project.checkout if res is None or not res.remote else gitops.checkout_in(store.project, task_id)
+        found = gitops.source_state(where)
         if found.dirty:
-            raise RLError("INVALID", f"{task_id}'s worktree has uncommitted changes: the run would be recorded at "
-                                     "a commit that is not the code it runs; commit first (trials are not checked)")
+            raise RLError("INVALID", f"{where} has uncommitted changes: the run would be recorded at a commit that is "
+                                     "not the code it runs; commit first (trials are not checked)")
         loose = found.untracked  # only listed (design 12-01, D5): what the run uses that is not in its commit
     if commit is None:
         commit = gitops.head(store.project, task_id)
