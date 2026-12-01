@@ -305,13 +305,13 @@ def exec_coordinator(store: Store) -> None:
     with store.read() as tx:
         items = inbox.for_recipient(tx, store.project.config, "coordinator")
     first = (f"{NOTICE} You are coordinator. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
-             "waits on you. ") + " | ".join(notice_line(i) for i in items[:3])
+             "waits on you. ") + " | ".join(notice_line(i) for i in items[:FIRST_ITEMS])
     args = launch.launch_args(store, entry, "coordinator", "coordinator", host_session, resume=bool(resume))
     argv = [adapters.EXECUTABLES[entry.entry], *[a for a in args if a], first]
     env = {**os.environ, "SMOOTH_RESEARCH_PROJECT": root, "SMOOTH_RESEARCH_SESSION": "coordinator",
            "SMOOTH_RESEARCH_RL": rl}
     if items:
-        mark_told(store, sid, items[:3], "in the first prompt")
+        mark_told(store, sid, items[:FIRST_ITEMS], "in the first prompt")
     os.chdir(root)
     try:
         os.execvpe(argv[0], argv, env)
@@ -834,18 +834,23 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
                     "its first prompt was not typed (the pane no longer shows its agent ready); rl session open "
                     f"{name} finds it again")
     first = first_prompt(store, name, items, moved)
-    why = type_items(store, s, started["pane"], items, first)
+    why = type_items(store, s, started["pane"], items[:FIRST_ITEMS], first)  # told: what the prompt shows, no more
     if unbound:
         return (f"{name}: its pane was started ({started['pane']}) but the record of it could not be written; its "
                 "first prompt " + ("was typed" if why is None else why if delivered(why) else f"was not typed: {why}"))
     return f"{name}: opened ({entry})" + ("" if why is None else f"; its first prompt: {why}")
 
 
+FIRST_ITEMS = 3  # the items a first prompt shows (and, with it, the ones noted as told: the rest are told next time)
+
+
 def first_prompt(store: Store, name: str, items: list[inbox.Item], moved: str | None = None) -> str:
-    """What a session is told when it starts: who it is, to read its pack, and its first items."""
+    """What a session is told when it starts: who it is, to read its pack, and its first items (FIRST_ITEMS of them: the
+    caller notes as told those it passes with the text, design 2026-12-01, B4, never the ones the text left out)."""
     rl = launch.rl_command(store.project)
     return (f"{NOTICE} You are {name}. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
-            "waits on you. ") + (f"({moved}.) " if moved else "") + " | ".join(notice_line(i) for i in items[:3])
+            "waits on you. ") + (f"({moved}.) " if moved else "") + " | ".join(
+                notice_line(i) for i in items[:FIRST_ITEMS])
 
 
 def deliver_first(store: Store, name: str) -> str | None:
@@ -861,7 +866,7 @@ def deliver_first(store: Store, name: str) -> str | None:
     if info is None or info.get("agent_status") not in ("idle", "done"):
         return None  # not at rest: the observer types what waits for it when it is
     note_host_session(store, s, pane, info["agent_status"])  # at rest at last: its conversation's id, once
-    return type_items(store, s, pane, items, first_prompt(store, name, items))
+    return type_items(store, s, pane, items[:FIRST_ITEMS], first_prompt(store, name, items))
 
 
 def close(store: Store, name: str, why: str, force: bool = False) -> str:

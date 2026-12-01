@@ -281,6 +281,14 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     sessions.note_host_session(store, s, pane, status)  # a conversation whose id is not known yet: asked once, now at rest
     if name in TALKS_WITH_USER and sessions.user_talking(store, s):
         return None
+    if not s.get("last_prompt_at"):
+        # nothing was ever typed to it: it was opened at a dialog, and that is answered now (rl agent answer found it still
+        # working, or someone answered it in its pane): its first prompt, once, even when nothing waits on it yet (B4)
+        why = sessions.deliver_first(store, name)  # (it reads the record again: None when typed, or when none is due)
+        with store.read() as tx:
+            typed = (sessions.open_record(tx, name) or {}).get("last_prompt_at")
+        if why or typed:
+            return f"{name}: its first prompt " + (f"not typed ({why})" if why else "typed")
     told, reminded = s.get("told") or {}, s.get("reminded") or {}
     with store.read() as tx:  # what was typed TYPE_TRIES times and not taken up is typed no more (bugfix design 2)
         items = sessions.still_typed(tx, name, items)
