@@ -502,7 +502,7 @@ class Store:
     def _left(until: float) -> float:
         return max(0.05, until - time.monotonic())
 
-    def _ready(self, timeout: float | None = None, until: float | None = None) -> None:
+    def _ready(self, timeout: float | None = None, until: float | None = None, choose_rl: bool = False) -> None:
         """Once per store: an older project is upgraded in place (upgrade.migrate); a newer one is only read.
         timeout: the caller's wait for the lock (the upgrade itself takes as long as it takes); until: the end of the
         caller's whole wait (time.monotonic()), which the check shares with the lock and the open that follow, and with
@@ -524,7 +524,7 @@ class Store:
                                            f"{SCHEMA_VERSION}, after upgrading them in place, which --read-only does "
                                            "not do. Run rl upgrade without --read-only (it keeps a copy of the old "
                                            "database), or read them with the plugin version that wrote them")
-            self.upgraded = migrate(self, timeout, until)
+            self.upgraded = migrate(self, timeout, until, choose_rl=choose_rl)
         elif version > SCHEMA_VERSION:
             self.newer = version
         elif not self.read_only and switch.unfinished(self.project):
@@ -535,11 +535,11 @@ class Store:
         self._checked = True
 
     @contextmanager
-    def read(self, timeout: float | None = None) -> Iterator[Tx]:
+    def read(self, timeout: float | None = None, *, choose_rl: bool = False) -> Iterator[Tx]:
         """One consistent read. timeout: how long to wait for the records in all (LOCK_TIMEOUT_S by default): the format
-        check, the lock and the open share it."""
+        check, the lock and the open share it. choose_rl: a migration also chooses this build's launcher."""
         until = self._budget(timeout)
-        self._ready(self._left(until), until)
+        self._ready(self._left(until), until, choose_rl=choose_rl)
         with self._lock(exclusive=False, timeout=self._left(until)), self._open(write=False, until=until) as db, \
                 db.read() as txn:
             tx = Tx(txn, False, self.actor, self.project)

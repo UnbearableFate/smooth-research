@@ -1,23 +1,18 @@
-"""The one-way switch of the records library, and the state files that go with it (design 2026-12-01, 2.2).
+"""Recoverable launcher and storage upgrades (design 2026-12-01, 2.2).
 
-Record format 9 is written by LatticeDB 0.18; a file it wrote cannot be opened by LatticeDB 0.15, which every build up
-to 0.7.0 runs. So moving a project from format 8 to 9 is a switch, not only a migration: it keeps a copy of the old
-files, chooses the plugin that runs the project from then on, migrates the records in one transaction and leaves a
-marker that tells every launcher the records are in the new storage format. The order, under the store's exclusive
-lock (upgrade.migrate runs it):
+Schema 9 introduced LatticeDB 0.18 and its storage format. Moving from schema 8 or updating a project's launcher
+for a later schema uses the same recoverable steps. Under the store's exclusive lock:
 
 1. the loaded native engine is the locked one (engine_check);
-2. without a switch record: the backup (the whole set of database files, the pin, the project's pyproject.toml and
-   uv.lock), then the switch record research/state/switch.json; with one (an interrupted switch), that backup and
-   its original pin are kept;
+2. the switch record research/state/switch.json names the backup (database files, pin, pyproject.toml and uv.lock).
+   An interrupted switch keeps its original pin and reuses the backup when it still matches the records;
 3. the pin is written (this build);
 4. the migration and the project.upgrade event commit in one transaction;
 5. the format marker research/state/rl-format is written, and the switch record deleted.
 
-Where it stops, the next command goes on: before the commit the records are still format 8 and the record is there, so
-step 1 to 4 run again on the same backup; after it the records are format 9 and only step 5 remains (finish). A Python
-exception before the commit puts the original pin back and deletes the record (abort). The marker is what bin/rl
-reads: with the record there and no marker, no launcher touches the project's own environment.
+After an interruption, steps 1 to 4 are retried if the records still use the old schema. After the commit only step
+5 remains. A Python exception before the commit restores the original pin and removes the switch record. For the
+storage switch, a pending switch record without the marker also tells the launcher to leave the project's environment alone.
 """
 
 from __future__ import annotations
@@ -238,9 +233,8 @@ def backup_complete(project, rel: str | None) -> bool:
 
 
 def begin(store, version: int, data_version: int | None = None) -> dict:
-    """Steps 1 to 3 of a switch, under the exclusive lock: the engine, the switch record and the backup it names (or the
-    record of the interrupted switch), the pin. Returns the record. Nothing is written when the engine is not the right
-    one or when the process is not run by a plugin's bin/rl.
+    """Prepare a migration that changes the storage format or chooses a launcher. Under the exclusive lock, check
+    the engine, write or resume the switch record and its backup, and choose the launcher.
 
     The record is written first, naming the directory the backup goes to, so a switch that stopped has one backup and
     one original pin to go on from. A backup the records have moved on from (data_version: an older plugin, or a process
@@ -251,6 +245,10 @@ def begin(store, version: int, data_version: int | None = None) -> dict:
     rl = launch.own_rl()
     why = launch.unusable(rl) if rl else "no plugin's bin/rl started this process"
     if why:
+        if not needs_switch(project):
+            raise RLError("UPGRADE_NEEDED", f"this project's records are in format {version}; format "
+                          f"{SCHEMA_VERSION} needs this build's launcher. Run `<plugin>/bin/rl upgrade --use-this` "
+                          f"to update the records and their launcher together ({why})")
         raise RLError("UPGRADE_NEEDED",
                       f"this project's records are in format {version} (LatticeDB 0.15); this CLI writes format "
                       f"{SCHEMA_VERSION} (LatticeDB {ENGINE_VERSION}), which the older plugins cannot open. The step "

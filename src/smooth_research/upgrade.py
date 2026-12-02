@@ -179,6 +179,7 @@ MIGRATIONS: list[Migration] = [
     Migration(8, "attempts keep their expected duration, start and disposal; staged code says its layout", _v8),
     Migration(9, "records on LatticeDB 0.18; the project has an identity (project_id); new fields for dialogs, "
                  "attempt names and deliveries", _v9),
+    Migration(10, "tasks can record an explicit dispatch wait; existing tasks have none", lambda tx: []),
 ]
 
 
@@ -267,16 +268,18 @@ def _stored_version(store: "Store") -> int | None:
     return _stored(store)[0]
 
 
-def migrate(store: "Store", timeout: float | None = None, until: float | None = None) -> dict | None:
+def migrate(store: "Store", timeout: float | None = None, until: float | None = None,
+            *, choose_rl: bool = False) -> dict | None:
     """Bring an older store up to SCHEMA_VERSION; None when it already is (or is newer). Holds the write lock
     throughout, so concurrent CLIs wait and then find it upgraded. timeout: the wait for that lock (a hook's
     budget: when it runs out, the next ordinary command upgrades); until (time.monotonic()): the end of the caller's whole
     wait, of which what its look at the records took is already spent, so the wait for the lock and for the records to
     open is what is left of it, not a second budget. Records whose files are in an older storage
     format than this build writes are switched (switch.py: engine check, backup with a switch record, pin, the
-    migration in one transaction, marker); others are backed up and migrated as they are. A store already at
+    migration in one transaction, marker). An existing or explicitly selected launcher uses the same recoverable pin
+    step before the migration commits, even with the same storage format. An unpinned project can migrate directly. A store at
     SCHEMA_VERSION whose switch stopped after its commit is only finished."""
-    from . import switch
+    from . import launch, switch
     from .store import Tx
     project = store.project
     with store._lock(exclusive=True, timeout=timeout if until is None else store._left(until)):
@@ -285,7 +288,14 @@ def migrate(store: "Store", timeout: float | None = None, until: float | None = 
             if version == SCHEMA_VERSION and switch.unfinished(project):
                 switch.finish(project)
             return None
-        record = switch.begin(store, version, data_version) if switch.needs_switch(project) else None
+        switched = switch.needs_switch(project)
+        pending = switch.read_record(project)
+        if not switched and not choose_rl and launch.read_pin(project)[0]:
+            if not pending or launch.own_rl() != pending.get("target"):
+                raise RLError("UPGRADE_NEEDED", f"this project has a launcher pinned to its records in format {version}; "
+                              "run the new plugin's `<plugin>/bin/rl upgrade --use-this` to update both together")
+        repin = switched or choose_rl or pending is not None
+        record = switch.begin(store, version, data_version) if repin else None
         backup = project.abs(record["backup"]) if record else switch.make_backup(
             project, version, {"data_version": data_version})
         changes = []
@@ -308,7 +318,7 @@ def migrate(store: "Store", timeout: float | None = None, until: float | None = 
         except BaseException as exc:
             # Only a migration that is known not to have committed is taken back (the pin, the record): an interrupt
             # or an error after (or around) the commit leaves the record, as a kill would, and the next command
-            # finishes the switch; a pin put back under records that are format 9 would shut the project out.
+            # finishes the switch; a pin put back after the new schema committed could shut the project out.
             if record is None or committed or not isinstance(exc, Exception):
                 raise
             try:
@@ -332,7 +342,7 @@ def migrate(store: "Store", timeout: float | None = None, until: float | None = 
         if stopped:
             changes.append(stopped)
     return {"from": version, "to": SCHEMA_VERSION, "backup": str(backup), "changes": changes,
-            "switched": record is not None}
+            "switched": switched, "repinned": repin}
 
 
 PROTECTED = ("research/state", "research/documents")  # the database and the sealed objects

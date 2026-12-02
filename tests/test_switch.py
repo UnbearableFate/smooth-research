@@ -1,4 +1,4 @@
-"""The switch of the records library from format 8 (LatticeDB 0.15) to format 9 (LatticeDB 0.18), design 2026-12-01
+"""The switch of the records library from LatticeDB 0.15 to LatticeDB 0.18, design 2026-12-01
 2.2: the engine check, the backup with its switch record, the pin, the migration in one transaction and the format
 marker; where it stops, the next command goes on from the same backup and the original pin.
 
@@ -162,12 +162,12 @@ def test_a_format_8_project_is_switched_with_a_backup_the_pin_and_the_marker(whi
     done = run_cli(root, "status", rl=new)
     assert done.returncode == 0, done.stderr
     # the command that opened the records says what it did, and what changes for older sessions and observers
-    assert "notice: the records were upgraded from format 8 to 9 in place; the copy of the old database is " in done.stdout
+    assert f"notice: the records were upgraded from format 8 to {schema.SCHEMA_VERSION} in place" in done.stdout
     assert "an observer (rl watch) of an older plugin stops at its next beat, and rl resume starts a new one" in done.stdout
     state = root / "research/state"
-    # the records are format 9 with the project's identity, the pin and the marker are the new build's
+    # The upgraded records have the project's identity, and the pin and marker are the new build's.
     m = meta(root)
-    assert m["schema_version"] == 9 and len(m["project_id"]) == 12 and "branch_prefix" not in m
+    assert m["schema_version"] == schema.SCHEMA_VERSION and len(m["project_id"]) == 12 and "branch_prefix" not in m
     assert (state / "rl").read_text().strip() == new and (state / "rl-format").read_text().strip() == "2"
     assert not (state / "switch.json").exists()
     # the backup is whole, byte for byte what 0.15 wrote (the write-ahead log too), with the pin it replaced
@@ -229,12 +229,12 @@ def test_a_switch_killed_at_any_step_goes_on_from_the_same_backup_and_original_p
             assert (state / "rl").read_text().strip() == first  # the pin already names the new build
         if die == "after-record":
             assert not (root / named_before).exists()  # named by the record, not made yet: the record is the first step
-    if die == "before-marker":  # committed: the records are 9, the record waits for its last step
+    if die == "before-marker":  # committed: only the last step waits
         assert (state / "switch.json").exists() and not (state / "rl-format").exists()
     # the next command, run by another build, completes it
     done = run_cli(root, "status", rl=second, build="ssss-1")
     assert done.returncode == 0, done.stderr
-    assert meta(root)["schema_version"] == 9
+    assert meta(root)["schema_version"] == schema.SCHEMA_VERSION
     assert (state / "rl-format").read_text().strip() == "2" and not (state / "switch.json").exists()
     assert (state / "rl").read_text().strip() == (first if die == "before-marker" else second)
     [event] = events(root, "project.upgrade")
@@ -384,7 +384,7 @@ def test_a_pin_repair_that_fails_is_a_warning_and_the_command_still_succeeds(tmp
     assert code == 0 and result["id"] == "H-0003" and any("was not chosen" in w for w in result["warnings"])
 
 
-def test_every_format_upgrades_to_the_same_complete_9(tmp_path, monkeypatch):
+def test_every_format_upgrades_to_the_same_complete_current_format(tmp_path, monkeypatch):
     seen = {}
     for name in ("schema-5", "schema-6", "schema-7", "schema-8", "schema-9"):
         root = tmp_path / name
@@ -395,7 +395,7 @@ def test_every_format_upgrades_to_the_same_complete_9(tmp_path, monkeypatch):
             seen[name] = (m["schema_version"], len(m["project_id"]), "branch_prefix" in m)
         assert (root / "research/state/rl-format").read_text().strip() == "2"
         assert not (root / "research/state/switch.json").exists()
-    assert set(seen.values()) == {(9, 12, False)}
+    assert set(seen.values()) == {(schema.SCHEMA_VERSION, 12, False)}
 
 
 def test_two_projects_made_in_the_same_second_have_different_ids_and_prefixes(tmp_path):
@@ -413,14 +413,50 @@ def test_two_projects_made_in_the_same_second_have_different_ids_and_prefixes(tm
 
 
 def test_a_restored_project_keeps_the_meta_of_its_snapshot_and_nothing_else(tmp_path):
-    data = json.loads((FIXTURES / "projects/schema-9/snapshot.json").read_text())
+    latest = FIXTURES / f"projects/schema-{schema.SCHEMA_VERSION}"
+    data = json.loads((latest / "snapshot.json").read_text())
     root = tmp_path / "again"
-    snapshot.restore(str(FIXTURES / "projects/schema-9"), str(root))
+    snapshot.restore(str(latest), str(root))
     assert meta(root) == data["meta"]  # the same project, continued: its id kept, no key added
     old = tmp_path / "older"
     snapshot.restore(str(FIXTURES / "projects/schema-8"), str(old))
     m = meta(old)  # an older snapshot is migrated like one upgraded in place: a new id, no branch prefix
-    assert m["schema_version"] == 9 and "branch_prefix" not in m and m["project_id"] != data["meta"]["project_id"]
+    assert m["schema_version"] == schema.SCHEMA_VERSION and "branch_prefix" not in m
+    assert m["project_id"] != data["meta"]["project_id"]
+
+
+@pytest.mark.parametrize("die", ["before-commit", "before-marker"])
+def test_an_interrupted_same_engine_upgrade_already_points_sessions_at_the_new_launcher(tmp_path, monkeypatch, die):
+    from smooth_research import store as store_mod
+
+    root = tmp_path / "project"
+    with monkeypatch.context() as older:
+        for module in (schema, store_mod, upgrade, snapshot, switch):
+            older.setattr(module, "SCHEMA_VERSION", 9)
+        snapshot.restore(str(FIXTURES / "projects/schema-9"), str(root))
+        identity = meta(root)["project_id"]
+    project = find_project(str(root))
+    old, new = plugin(tmp_path / "old", "oooo-2"), plugin(tmp_path / "new", "nnnn-2")
+    launch.write_pin(project, old)
+    for inherited in (None, old):
+        console = run_cli(root, "status", rl=inherited)
+        assert console.returncode == 1 and "upgrade --use-this" in console.stderr
+    assert upgrade.stored_meta(Store(project, "test"))["schema_version"] == 9
+    assert launch.read_pin(project)[0] == old and not switch.unfinished(project)
+    assert not (project.state_dir / "backups").exists()
+
+    stopped = run_cli(root, "upgrade", "--use-this", rl=new, die=die)
+    assert stopped.returncode == -signal.SIGKILL, stopped.stderr
+    assert launch.read_pin(project)[0] == new and switch.unfinished(project)
+
+    done = run_cli(root, "status", rl=new)
+    assert done.returncode == 0, done.stderr
+    assert launch.read_pin(project)[0] == new and not switch.unfinished(project)
+    assert meta(root)["schema_version"] == schema.SCHEMA_VERSION and meta(root)["project_id"] == identity
+    backups = list(project.state_dir.glob("backups/schema-9-*"))
+    assert len(backups) == 1
+    assert json.loads((backups[0] / "backup.json").read_text())["pin"] == old
+    assert len([e for e in events(root, "project.upgrade") if "schema 9 -> 10" in e["summary"]]) == 1
 
 
 def test_a_write_made_after_the_backup_is_in_the_backup_the_switch_ends_with(tmp_path, old_engine):
@@ -465,7 +501,7 @@ def test_a_write_made_after_the_backup_is_in_the_backup_the_switch_ends_with(tmp
 
 def test_an_interrupt_after_the_commit_does_not_put_the_pin_back_the_next_command_finishes_the_switch(
         tmp_path, monkeypatch):
-    """Review 1, high 2: Ctrl-C right after the migration committed: the records are format 9, so the pin must stay
+    """Review 1, high 2: Ctrl-C right after the migration committed: the upgraded records need the pin to stay
     on the new build and the record must stay for the next command (a pin put back would shut the project out)."""
     from latticedb import Transaction
     root = format8_project(tmp_path, "clean")
@@ -486,7 +522,7 @@ def test_an_interrupt_after_the_commit_does_not_put_the_pin_back_the_next_comman
     monkeypatch.setattr(Transaction, "commit", real)
     assert (state / "rl").read_text().strip() == new and (state / "switch.json").exists()
     assert not (state / "rl-format").exists()
-    assert meta(root)["schema_version"] == 9  # the records are 9: the commit stands
+    assert meta(root)["schema_version"] == schema.SCHEMA_VERSION  # the commit stands
     assert (state / "rl-format").read_text().strip() == "2" and not (state / "switch.json").exists()  # finished by that open
     assert len(events(root, "project.upgrade")) == 1
 

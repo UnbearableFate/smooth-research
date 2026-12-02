@@ -1,4 +1,4 @@
-"""Record types, enumerations and relations of the research graph (schema 9).
+"""Record types, enumerations and relations of the research graph (schema 10).
 
 Hypotheses, experiments, evidence, decisions, tasks, papers and phases are graph nodes; documents, runs, attempts,
 execution references, observations, results, usage, sessions, dialogue entries, asks, tickets and events are
@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 # Schema 9 (design 2026-12-01) also moves the records to LatticeDB 0.18 (RECORDS_FORMAT 2), whose files 0.15 cannot
 # open: that step is a switch (switch.py), not only a migration. Schema 9 is settled all at once: a later change of
 # the format is schema 10, never a rewrite of 9.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 # The storage format of the records library this build writes: 1 is LatticeDB 0.15 (builds up to 0.7.0; no marker
 # file), 2 is LatticeDB 0.18 (schema 9 on). research/state/rl-format holds the project's; bin/rl declares the same
 # number as records_format= (tests check the two agree). ENGINE_VERSION is the exact LatticeDB this build locks
@@ -140,7 +140,9 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        fast_lane=F("bool"), scientist_session=F(), dispatch_note=F(), state_note=F(), sealed_design=F("json"),
        flags=F("json"), merge_proc=F("json"), merge_contained=F("bool"),
        # schema 9: every delivery, in order: commit, outputs, limitations, state_note, conclusion, time, by
-       deliveries=F("json")),
+       deliveries=F("json"),
+       # schema 10: the target, note and revision of an explicit wait held by the task's current holder
+       dispatch_wait_on=F("json")),
     # scientist_limit: older records only (schema 6 removes it)
     _e("Phase", "PH", graph=True, title=F(required=True), budget=F(), scientist_limit=F("int")),
     # an ask is on a task, or (the user's approval of a recorded tree) on a decision

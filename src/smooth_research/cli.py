@@ -506,11 +506,12 @@ def _use_this(store: Store) -> dict:
     if why:
         raise RLError("INVALID", f"{why}: rl upgrade --use-this chooses a plugin's bin/rl")
     before, _ = launch.read_pin(store.project)
-    with store.read():  # opening the records is where an older storage format is switched
+    with store.read(choose_rl=True):
         pass
-    if store.upgraded and store.upgraded.get("switched"):
+    if store.upgraded and store.upgraded.get("repinned"):
         report = upgrade.report(store)
-        head = (f"the records were switched to format {schema.SCHEMA_VERSION} and the project runs on {me} (build "
+        action = "switched" if store.upgraded.get("switched") else "upgraded"
+        head = (f"the records were {action} to format {schema.SCHEMA_VERSION} and the project runs on {me} (build "
                 f"{upgrade.build()}) from now on: every rl, hook and the observer forward to it; the copy of the "
                 f"old records is {store.project.rel(store.upgraded['backup'])}")
         return {**report, "summary": head + "\n" + report["summary"]}
