@@ -21,10 +21,10 @@ from .roles import Actor, parse, task_of
 from .runs import executing
 from .schema import TASK_DONE
 from .store import Store, Tx
-from .tasks import phase_tasks, schedule_lines, waits_on, work_dir
+from .tasks import dispatch_wait, phase_tasks, schedule_lines, waits_on, work_dir
 from .usage_view import task_usage_short, usage_line
 from .util import RLError, now_utc
-from .verify import hypothesis_lines, task_lines
+from .verify import design_count, hypothesis_lines, task_lines
 
 BUDGETS = {"coordinator": 6000, "scientist": 12000, "researcher": 7000, "reviewer": 6000, "advisor": 6000,
            "tree": 12000}
@@ -202,7 +202,10 @@ def _task_card(store: Store, tx: Tx, t: dict) -> list[str]:
                 "merge_note", "worktree", "branch"):
         if t.get(key) not in (None, ""):
             lines.append(f"{key}: {_worktree(store, t) if key == 'worktree' else t[key]}")
-    waiting = waits_on(tx, t["id"])
+    wait = dispatch_wait(tx, t)
+    if wait:
+        lines.append(f"dispatch wait: {wait.text}")
+    waiting = [dep for dep in waits_on(tx, t["id"]) if not wait or dep != wait.target]
     if waiting:
         lines.append(f"waits on {', '.join(waiting)} (not accepted yet): " + (
             "do what does not need it (you may end your turn: when it is accepted you are told, and rl inbox lists it), "
@@ -340,6 +343,9 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
         k = tx.require(e["id"])
         work.append(f"{k['id']} {k['kind']}/{k['state']}" + (f" ({k['holder']})" if k.get("holder") else "")
                     + f" {k['title']}")
+        wait = dispatch_wait(tx, k)
+        if wait:
+            work.append(f"  dispatch wait: {wait.text}")
         exp = task_experiment(tx, k["id"]) if k["kind"] == "execute" else None
         if exp:
             work.append("  " + brief(exp))
@@ -521,16 +527,28 @@ def _advisor(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], b
 
 def item(store: Store, who: str, n: int) -> dict:
     """`rl inbox --item N`: one item with its subject expanded, its check lines and the next commands (8.11)."""
-    with store.read() as tx:
+
+    def subject(tx):
         items = inbox.for_recipient(tx, store.project.config, who)
         if not 1 <= n <= len(items):
             raise RLError("NOT_FOUND", f"{who} has {len(items)} item(s)")
         it = items[n - 1]
-        lines = inbox.render([it], who).splitlines()[1:]
         try:  # a subject that names no record (the tree, a session) is shown as it is
             rec = tx.get(it.subject.split("#")[0])
         except RLError:
             rec = None
+        return it, rec
+
+    def scan(tx):
+        _, rec = subject(tx)
+        if rec and rec["_label"] == "Task":
+            design_count(store.project, rec)
+
+    gitops.warm(store)  # settle the item order before asking git about its subject
+    gitops.warm(store, scan=scan)
+    with store.read() as tx:
+        it, rec = subject(tx)
+        lines = inbox.render([it], who).splitlines()[1:]
         lines += ["", "subject:"] + (refs.expand(tx, store.project, [it.subject.split("#")[0]]) if rec
                                      else [it.subject])
         if rec and rec["_label"] == "Task":

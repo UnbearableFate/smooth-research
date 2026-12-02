@@ -94,7 +94,10 @@ def check_run(manifest: dict, name: str, seed, config: dict | None, split=None) 
     config, split = effective(manifest, name, config, split)
     out = []
     seeds = a.get("seeds", [None])
-    if seeds != [None] and (seed is None or str(seed) not in {str(s) for s in seeds}):
+    if seeds == []:
+        if seed is not None:
+            out.append(f"arm {name} specifies no seed, but the run gives {seed!r}")
+    elif seeds != [None] and (seed is None or str(seed) not in {str(s) for s in seeds}):
         out.append(f"seed {seed!r} is not one of arm {name}'s seeds ({', '.join(map(str, seeds))})")
     allowed = [str(k) for k in manifest.get("allowed") or []]
     expected = config_digest(name, seed, a.get("split"), a.get("config") or {}, allowed)

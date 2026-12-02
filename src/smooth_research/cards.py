@@ -144,6 +144,9 @@ whole once, at the start, then work from the section the source names; reread wh
      tests; commit; `rl experiment set E-x --manifest <path> --protected "<path::symbol>,.." --semantic-tests
      "<command>"`. Usually `rl task test T-x` and a review come before `rl task dispatch T-x --note ..`; skipping
      them is flagged (untested, unreviewed, open-findings).
+     If the design must wait for a decision or another task, keep it and record
+     `rl task block T-x --waits-on RQ-y|T-y --note "<what you need>"`. The inbox brings back the review or
+     next step when the target ends. Use `rl task block T-x --clear-wait` to resume early.
      Before asking for the design review, run the manifest's own test arms (the arms that run tests), or commands
      of the same scope, at the design commit, in the environment of the real runs (put the variables it needs,
      such as TMPDIR, into the command). Read how many tests ran, were deselected, skipped and failed: an exit code
@@ -155,7 +158,8 @@ whole once, at the start, then work from the section the source names; reread wh
    --reason ..`. Delivered untested, or the mainline moved since: accepting still merges, flagged; a `merge-check`
    item then asks you to test the merged mainline (its steps, then `rl task test T-x`), `merge-failed` to fix
    it. After that, clean up the task's worktree as the output says: whether to remove it, and what to keep, is
-   your call. A blocker: `rl task answer T-x --text ..` or `rl task cancel T-x --reason ..`.
+   your call. Close a finished review you commissioned using the inbox's `rl session close NAME --expect S-x`
+   command. A blocker: `rl task answer T-x --text ..` or `rl task cancel T-x --reason ..`.
    Results change the plan: change it yourself. What the user set (decision rule, scope, budget, constraints) is
    not yours: `rl request --stuck .. --options .. --recommend ..`. Another judgement: `rl advise ask --question ..`.
 4. A result that raises a new question: a candidate, `rl hypothesis add --title .. --statement .. --purpose ..

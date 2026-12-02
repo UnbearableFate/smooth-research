@@ -61,6 +61,41 @@ def test_the_latest_format_has_a_frozen_project():
     assert (FROZEN / LATEST / "snapshot.json").is_file()
 
 
+def test_dispatch_wait_survives_restore_and_older_tasks_keep_no_wait(tmp_path, rl, monkeypatch):
+    from smooth_research import inbox
+
+    old = tmp_path / "old"
+    with monkeypatch.context() as older:
+        for module in (schema, snapshot, store_mod, upgrade):
+            older.setattr(module, "SCHEMA_VERSION", 9)
+        snapshot.restore(str(FROZEN / "schema-9"), str(old))
+    code, out, err = rl("--project", old, "upgrade")
+    assert code == 0 and "from format 9 to 10 in place" in out, err
+    with Store(find_project(str(old)), "test").read() as tx:
+        assert tx.meta()["schema_version"] == schema.SCHEMA_VERSION
+        assert not any(t.get("dispatch_wait_on") for t in tx.all("Task"))
+        assert len(tx.events("project.upgrade")) == 2
+    assert len(list((old / "research/state/backups").glob("schema-9-*"))) == 1
+
+    new = tmp_path / "new"
+    snapshot.restore(str(FROZEN / "schema-10"), str(new))
+    restored = Store(find_project(str(new)), "test")
+    with restored.read() as tx:
+        task = tx.require("T-0001")
+        assert task["state"] == "active" and task["holder"] == "scientist-H1"
+        assert task["dispatch_wait_on"]["target"] == "RQ-0002"
+        items = inbox.for_recipient(tx, restored.project.config, "scientist-H1")
+        assert any(i.type == "dispatch-wait" for i in items)
+        assert not any(i.type == "hypothesis-task" for i in items)
+    code, _, err = rl("--project", new, "request", "answer", "RQ-0002", "--by", "user", "--text", "yes",
+                      who="coordinator")
+    assert code == 0, err
+    with restored.read() as tx:
+        items = inbox.for_recipient(tx, restored.project.config, "scientist-H1")
+        assert not any(i.type == "dispatch-wait" for i in items)
+        assert any(i.type == "hypothesis-task" and "RQ-0002" in i.note for i in items)
+
+
 def test_a_project_from_before_the_redesign_is_refused_with_what_to_do(tmp_path, rl, monkeypatch):
     root, _ = restored("schema-5", tmp_path, monkeypatch)
     _set_version(root, 4)

@@ -70,6 +70,11 @@ def mainline_text(tx: Tx, project: Project, task: dict) -> str | None:
     return f"merge {task['merge_commit'][:12]} " + (state.text() if state.record else "held the delivery already")
 
 
+def design_count(project: Project, task: dict) -> int | None:
+    base = task.get("design_commit")
+    return gitops.commits_after_known(project, base, task.get("delivered_commit"), task.get("branch")) if base else None
+
+
 def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
     """9.2: for an execute or prep task. Every line that needs git says it does not know when git cannot say (a
     snapshot of records only), and the others are written all the same."""
@@ -79,9 +84,16 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
     head = f"{tid} " + (acceptance_text(tx, task) if task["state"] == "accepted" else task["state"]) \
         + (f" · held by {task['holder']}" if task.get("holder") else "")
     if task.get("branch"):
-        n = _safe(lambda: str(gitops.commits_after(project, base, tip)), default=UNKNOWN) if base and tip else None
-        head += f" · branch {task['branch']}" + (f", {n} commit(s) after design {base[:9]}" if base else "")
+        head += f" · branch {task['branch']}"
+    if base:
+        count = design_count(project, task)
+        head += (f" · {count} commit(s) after design {base[:9]}" if count is not None else
+                 f" · cannot count commits after design {base[:9]}")
     lines = [head]
+    from .tasks import dispatch_wait
+    wait = dispatch_wait(tx, task)
+    if wait:
+        lines.append(f"dispatch wait: {wait.text}")
     attempts = [a for r in tx.all("Run", task_id=tid) for a in tx.all("Attempt", run_id=r["id"])]
     ended = [a for a in attempts if a["execution_state"] == "ended"]
     ok = [a for a in ended if a["outcome"] == "success"]
@@ -160,7 +172,9 @@ def hypothesis_lines(tx: Tx, task: dict, project: Project | None = None) -> list
     """9.3: for a hypothesis task the coordinator receives."""
     hyps = [tx.require(e["id"]) for e in tx.out(task["id"], "targets") if e["id"].startswith("H-")]
     decs = [d for d in tx.all("Decision", task_id=task["id"]) if d["kind"] in ("verdict", "stop")]
-    lines = []
+    from .tasks import dispatch_wait
+    wait = dispatch_wait(tx, task)
+    lines = [f"dispatch wait: {wait.text}"] if wait else []
     for h in hyps:
         d = next((x for x in reversed(decs) if any(e["id"] == h["id"] for e in tx.out(x["id"], "decides"))), None)
         if d is None:

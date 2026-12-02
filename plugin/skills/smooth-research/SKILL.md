@@ -74,8 +74,9 @@ draws it; the observer redraws it while it runs).
 
 - `{{rl}} session open NAME` opens a session (or tells an open one what waits on it); `--print` prints the
   command to start it in a terminal without herdr.
-- `{{rl}} session close NAME [--force]` closes one; `{{rl}} session list` lists them. Sessions are closed by the
-  command that ends their work (accepting or cancelling its task), only while idle.
+- `{{rl}} session close NAME [--expect S-x | --force]` closes one; `{{rl}} session list` lists them. A task or
+  review's original delegator receives the closing instruction. Use the command with `--expect` from the inbox
+  to close that idle session once its work is done.
 - `{{rl}} watch` is the optional observer (`{{rl}} resume` starts it): it redraws the research page, delivers
   notices that did not get through to open idle sessions, reminds once of what waits longer than
   `agents.deadlines`, reports sessions at a dialog, and opens the session of one whose work did not reach it (not

@@ -281,6 +281,8 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     sessions.note_host_session(store, s, pane, status)  # a conversation whose id is not known yet: asked once, now at rest
     if name in TALKS_WITH_USER and sessions.user_talking(store, s):
         return None
+    if any(i.type == "close-session" for i in items) and sessions.closing_status(s, pane, info) not in ("idle", "done"):
+        items = inbox.work(items)
     if not s.get("last_prompt_at"):
         # nothing was ever typed to it: it was opened at a dialog, and that is answered now (rl agent answer found it still
         # working, or someone answered it in its pane): its first prompt, once, even when nothing waits on it yet (B4)
@@ -296,31 +298,35 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     # a reminder is for what waits on the session to be handled: not for what was told it to stop (a notice to stop is
     # told once and is no work, C4), nor for what waits on the user (C7)
     late = [i for i in items if i.told_in(told) and i.key() not in reminded and i.type not in inbox.WAIT_ON_USER
-            and i.type not in inbox.STOP_TYPES and sessions._minutes(i.since) >= deadline_minutes(config, i.type)]
+            and i.type not in inbox.STOP_TYPES
+            and sessions._minutes(told[i.key()] if i.type == "close-session" else i.since)
+            >= deadline_minutes(config, i.type)]
     with sessions.handoff():  # one deadline for the writes of this session's delivery, not one per write
         return _deliver(store, s, pane, name, new, late)
 
 
 def _deliver(store: Store, s: dict, pane: str, name: str, new: list[inbox.Item], late: list[inbox.Item]) -> str | None:
     if new:
-        why = sessions.type_items(store, s, pane, new)
+        shown = [i for n, i in enumerate(new) if n < sessions.SHOWN or i.type != "close-session"]
+        why = sessions.type_items(store, s, pane, shown, sessions.notice_text(new))
         if why is None:
-            return f"{name}: told " + ", ".join(i.key() for i in new)
+            return f"{name}: told " + ", ".join(i.key() for i in shown)
         return f"{name}: {why}" if sessions.delivered(why) else f"{name}: not told ({why})"
     if late:
         text = sessions.notice_text(late, " — waiting a while: handle them, or say in rl inbox why not; you may "
                                           "end your turn when nothing waits on you.")
-        why = sessions.type_items(store, s, pane, late, text, tell=False)
+        shown = [i for n, i in enumerate(late) if n < sessions.SHOWN or i.type != "close-session"]
+        why = sessions.type_items(store, s, pane, shown, text, tell=False)
         if why is None:
             stamp = now_utc()
 
             def noted(tx) -> None:
                 rec = tx.require(s["id"], "Session")
-                tx.update(s["id"], {"reminded": {**(rec.get("reminded") or {}), **{i.key(): stamp for i in late}}})
+                tx.update(s["id"], {"reminded": {**(rec.get("reminded") or {}), **{i.key(): stamp for i in shown}}})
             if not sessions.settle(store, noted):
-                return f"{name}: reminded of {', '.join(i.key() for i in late)}, but the record of it could not be " \
+                return f"{name}: reminded of {', '.join(i.key() for i in shown)}, but the record of it could not be " \
                        "written; it may be reminded once more"
-            return f"{name}: reminded of " + ", ".join(i.key() for i in late)
+            return f"{name}: reminded of " + ", ".join(i.key() for i in shown)
         return f"{name}: reminder {why}" if sessions.delivered(why) else f"{name}: not reminded ({why})"
     return None
 
@@ -371,6 +377,27 @@ def _reopen_one(store: Store, name: str, its: list[inbox.Item], wait_s: float) -
     return sessions.open_session(store, name, expect=(last or {}).get("id", ""))
 
 
+def closing_notices(store: Store, items: list[inbox.Item], opened: list[dict]) -> list[inbox.Item]:
+    """The observer offers closing instructions only when both sessions are open and the target is at rest."""
+    by_id = {s["id"]: s for s in opened}
+    panes = {s["name"] for s in opened if not s.get("terminal")}
+    ready = []
+    for item in items:
+        if item.type != "close-session" or item.to not in panes:
+            continue
+        target = by_id.get(item.extra["rev"])
+        if not target or target.get("terminal") or sessions.starting(target):
+            continue
+        try:
+            pane, info = launch.bound(store, target)
+            status = sessions.closing_status(target, pane, info)
+        except RLError:
+            continue
+        if status in ("idle", "done"):
+            ready.append(item)
+    return ready
+
+
 def beat(store: Store) -> dict:
     """One pass: tell, remind, note dialogs, redraw."""
     config = store.project.config
@@ -387,13 +414,15 @@ def beat(store: Store) -> dict:
         for it in inbox.work(items):  # what only reports is not typed (2.5)
             if it.to != "user":
                 by_to.setdefault(it.to, []).append(it)
-        needing = {n: [i for i in its if i.type not in inbox.STOP_TYPES] for n, its in by_to.items()}  # (opens, C4)
+        needing = {n: inbox.has_work(its) for n, its in by_to.items()}
         opened.sort(key=lambda s: s["name"] == "coordinator")  # what the others hear may be news to it
         try:
             seen, stopped = observe.limits(store, opened, by_to)
             done += seen
         except RLError as exc:
             done.append(f"usage limits: {exc.message}")
+        for it in closing_notices(store, items, opened):  # only for already-open sessions, outside the records lock
+            by_to.setdefault(it.to, []).append(it)
         for s in opened:
             try:
                 if s["name"] in stopped:  # stopped by its usage limit: nothing typed until it has passed (5.1), but whether

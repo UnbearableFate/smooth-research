@@ -16,14 +16,14 @@ The command that hands work on tells the session that takes it, and opens that s
 | --- | --- |
 | `{{rl}} task release T-x` | the scientist of its hypothesis (`scientist-H1`) |
 | `{{rl}} task dispatch` / `answer` | `researcher-T-x` (a task dispatched before its prerequisites are accepted: nobody yet) |
-| `{{rl}} task block` | the task's creator |
+| `{{rl}} task block --reason` | the task's creator |
 | `{{rl}} task deliver` | the task's creator |
 | `{{rl}} task return` | the holder |
 | `{{rl}} task accept` | the holders of the tasks that waited on it (a dispatched one gets its branch now), or their creators |
 | `{{rl}} task cancel` / `claim` | the holder, when it is busy (cancel) or the task was taken from it (claim) |
 | `{{rl}} review request` / `answer` | the reviewer (a recheck wakes the same session) / the author |
 | `{{rl}} discuss`, `reply`, `question` | the other party |
-| `{{rl}} request` / `request answer` | the coordinator / the scientist that asked |
+| `{{rl}} request` / `request answer` | the coordinator / the scientist that asked and holders of tasks explicitly waiting for the answer |
 | `{{rl}} advise ask` / `answer` | the advisor / the scientist |
 | `{{rl}} run ended` | the submitter |
 | `{{rl}} run usage` | the hypothesis task's holder at an envelope line; the coordinator too at the last one |
@@ -53,11 +53,14 @@ prints the command that starts the session in a terminal.
   researcher-T-x`.
 - `{{rl}} task claim T-x` also takes a task back: its creator or the coordinator becomes the holder and the earlier
   holder is told.
-- Sessions close only through the command that ends their work, and only while idle: accepting or cancelling a
-  task closes its researcher and the reviewers of its rounds; a hypothesis task also its scientist and the
-  sessions under it. A session closed by hand while its work goes on keeps the work: it is opened again when there
-  is something for it to do. Others stay open (idle costs no tokens); `{{rl}} status` lists those whose work ended:
-  `{{rl}} session close NAME`.
+- A holder can pause work on a design with `{{rl}} task block T-x --waits-on RQ-y|T-y --note ".."`. The holder
+  keeps the task, and the review or next step returns when the request or prerequisite ends. Use
+  `{{rl}} task block T-x --clear-wait` to resume early. A task dependency stays on the graph.
+- An author who accepts or cancels a task they dispatched also tries to close its idle researcher. Automatic
+  acceptance and cancellation by someone else leave that instruction with the delegator. A review's author
+  receives the closing instruction when the round ends. Follow the inbox's `{{rl}} session close NAME --expect S-x`
+  instruction when the target is idle and has finished its work. The observer can remind the delegator in an
+  already-open idle pane. `{{rl}} status` and `{{rl}} session list` show other sessions to close by hand.
 - Waiting: when nothing waits on a session it ends its turn; a command tells it when something does. Waiting for
   its own short job is fine.
 

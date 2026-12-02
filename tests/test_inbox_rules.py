@@ -124,7 +124,7 @@ def test_the_end_of_a_review_job_of_a_cancelled_task_goes_to_whoever_decides_it_
     attempt = register_review_test(rl)
     ok(rl("run", "record", "--attempt", attempt, "--state", "running", who=RV))
     ok(rl("task", "cancel", "T-0002", "--reason", "not needed", who="coordinator"))
-    assert RV not in opened(project)  # its work ended with the task: its session was closed
+    assert RV in opened(project)  # The coordinator did not delegate the round, and its reviewer still has a job.
     starts = len([c for c in fake.calls if c[:2] == ("agent", "start")])
     code, out, err = rl("--json", "run", "record", "--attempt", attempt, "--state", "ended", "--outcome", "failed", who=R)
     assert code == 0, err
@@ -132,7 +132,8 @@ def test_the_end_of_a_review_job_of_a_cancelled_task_goes_to_whoever_decides_it_
     assert {i.type for i in flow.items(project, S)} >= {"test-job-ended"}
     assert [i for i in flow.items(project, RV) if i.type == "test-job-ended"] == []
     started = [c for c in fake.calls if c[:2] == ("agent", "start")][starts:]
-    assert not any(launch.herdr_name(project, RV) == c[2] for c in started)  # the closed reviewer is not opened for it
+    assert not any(launch.herdr_name(project, RV) == c[2] for c in started)
+    assert any(i.type == "close-session" and i.frm == RV for i in flow.items(project, S, reports=True))
 
 
 # -- C4: a notice to stop is told once, not reminded -----------------------------------------------------------------------

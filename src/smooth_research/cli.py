@@ -236,9 +236,9 @@ def cmd_pack(args):
 def cmd_inbox(args):
     store = _store(args)
     who = pack.who_for(_actor(args), args.for_).name if (args.for_ or _actor(args)) else "user"
-    gitops.warm(store)  # the list and one item of it alike: what git must say is asked before the records' lock is taken
     if args.item:
         return pack.item(store, who, args.item)
+    gitops.warm(store)
     with store.read() as tx:
         items = inbox.for_recipient(tx, store.project.config, who)
     return {"items": [i.__dict__ for i in items], "summary": inbox.render(items, who)}
@@ -404,7 +404,8 @@ def cmd_session(args):
     from .roles import parse
     parse(args.name)  # a name rl knows (coordinator, scientist-H1, researcher-T-x, reviewer-RV-x, advisor-AD-x)
     if args.action == "close":
-        return {"summary": sessions.close(store, args.name, "closed by hand", force=args.force)}
+        why = sessions.DELEGATED_CLOSE if args.expect is not None else "closed by hand"
+        return {"summary": sessions.close(store, args.name, why, force=args.force, expect=args.expect)}
     if args.print_:
         return {"summary": sessions.print_command(store, args.name)}
     problem = herdr.problem()
@@ -430,8 +431,10 @@ def cmd_doctor(args):
 def cmd_show(args):
     store = _store(args)
     out = research.show(store, args.id)
+    rec = out.get("record") or {}
+    if rec.get("_label") == "Task" and rec["kind"] in ("execute", "prep"):
+        verify.design_count(store.project, rec)
     with store.read() as tx:
-        rec = out.get("record") or {}
         if rec.get("_label") == "Task" and rec["kind"] in ("execute", "prep"):
             try:
                 lines = verify.task_lines(tx, store.project, rec)
@@ -643,6 +646,10 @@ def cmd_task(args):
     if a == "dispatch":
         return tasks.dispatch(store, actor, args.id, args.note)
     if a == "block":
+        if args.waits_on is not None or args.clear_wait:
+            return tasks.set_dispatch_wait(store, actor, args.id, args.waits_on, args.note)
+        if args.note is None:
+            raise RLError("INVALID", "--reason needs --note explaining the blocker")
         return tasks.block(store, actor, args.id, args.reason, args.note)
     if a == "answer":
         return tasks.answer(store, actor, args.id, args.text)
@@ -656,6 +663,7 @@ def cmd_task(args):
     if a == "return":
         return tasks.return_task(store, actor, args.id, args.reason)
     if a == "check":
+        gitops.warm(store, scan=lambda tx: verify.design_count(store.project, tx.require(args.id, "Task")))
         with store.read() as tx:
             t = tx.require(args.id, "Task")
             lines = verify.hypothesis_lines(tx, t) if t["kind"] == "hypothesis" else \
@@ -673,17 +681,34 @@ def cmd_phase(args):
     return tasks.phase_add(store, actor, args.id, L(args.tasks))
 
 
+REQUEST_NEW = ("stuck", "options", "recommend", "cost", "task", "kind")
+REQUEST_ANSWER = ("by", "text", "approve", "change")
+
+
 def cmd_request(args):
+    for action, options in (("new", REQUEST_NEW), ("answer", REQUEST_ANSWER)):
+        if args.action != action:
+            for option in options:
+                if getattr(args, option) not in (None, False):
+                    raise RLError("INVALID", f"--{option} is only for rl request {action}")
+    if args.action == "new":
+        if args.id is not None:
+            raise RLError("INVALID", "rl request new takes no request ID; use --task to name a task")
+        if not (args.stuck and args.options and args.recommend):
+            raise RLError("INVALID", "rl request [new] --stuck .. --options .. --recommend .. [--cost ..] "
+                                     "[--task T-x] [--kind approval]")
+    elif not args.id:
+        raise RLError("INVALID", f"rl request {args.action} needs an RQ ID")
+    elif args.action == "answer" and not (args.by and args.text):
+        raise RLError("INVALID", "rl request answer needs --by and --text")
     store, actor = _store(args), _actor(args)
     if args.action == "forward":
         return tasks.forward(store, actor, args.id)
     if args.action == "answer":
         choice = "approve" if args.approve else "change" if args.change else None
         return tasks.answer_ask(store, actor, args.id, args.by, args.text, choice)
-    if not (args.stuck and args.options and args.recommend):
-        raise RLError("INVALID", "rl request --stuck .. --options .. --recommend .. [--cost ..] [--task T-x] "
-                                 "[--kind approval]")
-    return tasks.ask(store, actor, args.stuck, args.options, args.recommend, args.cost, args.task, args.kind)
+    return tasks.ask(store, actor, args.stuck, args.options, args.recommend, args.cost, args.task,
+                     args.kind or "decision")
 
 
 def cmd_review(args):
@@ -925,7 +950,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("name", nargs="?")
     sp.add_argument("--print", dest="print_", action="store_true",
                     help="print the command that opens it by hand (no herdr needed)")
-    sp.add_argument("--force", action="store_true", help="close it whatever its agent is doing")
+    close = sp.add_mutually_exclusive_group()
+    close.add_argument("--force", action="store_true", help="close it whatever its agent is doing")
+    close.add_argument("--expect", metavar="S-x", help="close this specific instance once its delegated work is done")
     add("view", cmd_view, "draw docs/research.html now")
     add("doctor", cmd_doctor, "check sealed documents, run records and that every unfinished record waits on someone")
     sp = add("show", cmd_show, "one record with its relations (DOC ids print the sealed text)")
@@ -1122,8 +1149,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--note")
     s = ss.add_parser("block")
     s.add_argument("id")
-    s.add_argument("--reason", required=True, choices=["design", "mandate", "question"])
-    s.add_argument("--note", required=True)
+    mode = s.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--reason", choices=["design", "mandate", "question"], help="hand a blocker to its answerer")
+    mode.add_argument("--waits-on", metavar="RQ-x|T-x", help="pause dispatch work while retaining the task")
+    mode.add_argument("--clear-wait", action="store_true", help="clear the explicit dispatch wait")
+    s.add_argument("--note", help="required with --reason or --waits-on")
     s = ss.add_parser("answer")
     s.add_argument("id")
     s.add_argument("--text", required=True)
@@ -1155,6 +1185,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("request", cmd_request, "decision requests: rl request --stuck .. --options .. --recommend ..; forward; "
                                      "answer")
+    sp.usage = ("rl request [new] --stuck .. --options .. --recommend .. [--cost ..] [--task T-x] "
+                "[--kind decision|approval]\n"
+                "       rl request forward RQ-x\n"
+                "       rl request answer RQ-x --by coordinator|user --text .. [--approve | --change]")
+    sp.description = ("An approval asks the user. For a question about a task's local queue, use "
+                      "rl task block T-x --reason question --note ..")
     sp.add_argument("action", nargs="?", choices=["new", "forward", "answer"], default="new")
     sp.add_argument("id", nargs="?")
     sp.add_argument("--stuck")
@@ -1162,7 +1198,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--recommend")
     sp.add_argument("--cost")
     sp.add_argument("--task")
-    sp.add_argument("--kind", choices=["decision", "approval"], default="decision")
+    sp.add_argument("--kind", choices=["decision", "approval"])
     sp.add_argument("--by", choices=["coordinator", "user"])
     sp.add_argument("--text")
     choice = sp.add_mutually_exclusive_group()
@@ -1429,20 +1465,43 @@ def _main(args) -> int:
 
 
 def handoff(store: Store, args, result: dict) -> list[str]:
-    """After a command that hands work on (design 3.2, 3.3): close the idle sessions whose work it ended
-    (result["close"]: task ids), then tell the sessions it handed work to (result["wake"]: session names; the
-    caller itself is left out). Never fails the command: what could not be done is said in the lines."""
+    """After the records commit, try the accepting or cancelling author's researcher and announce the handoff."""
     from . import sessions
     me = getattr(_actor(args), "name", None)
     lines: list[str] = []
-    for tid in result.get("close") or []:
-        try:
-            lines += sessions.close_for_task(store, tid)
-        except Exception as exc:  # a closing that fails leaves a session open, which rl status lists
-            lines.append(f"sessions of {tid} not closed: {exc}")
     names = [n for n in result.get("wake") or [] if n and n != me]
+    task_ids = result.get("close") or []
+    review_id = result.get("id") if args.command == "review" and args.action == "answer" else None
+    closures = []
+    shown = []
     try:
-        lines += sessions.wake_all(store, names)
+        closures = sessions.handoff_closures(store, task_ids, review_id)
+    except Exception as exc:
+        lines.append(f"could not read session closing instructions: {exc}; see rl inbox")
+    for item in closures:
+        if item.to != me:
+            names.append(item.to)
+            continue
+        if (item.subject in task_ids and args.command == "task" and args.action in ("accept", "cancel")
+                and herdr.problem() is None):
+            try:
+                lines.append(sessions.close(store, item.frm, f"{item.subject} ended", expect=item.extra["rev"]))
+            except Exception as exc:
+                lines.append(f"{item.frm}: could not close ({exc})")
+        else:
+            shown.append(item)
+    if shown:
+        try:
+            with store.read() as tx:
+                sender = sessions.open_record(tx, me)
+            shown = [i for i in shown if not i.told_in((sender or {}).get("told") or {})]
+            if sender and shown and not sessions.mark_told(store, sender["id"], shown, "included in the command output"):
+                lines.append("could not record the closing instructions as delivered")
+        except Exception as exc:
+            lines.append(f"could not record the closing instructions as delivered: {exc}")
+        lines += [i.cmd for i in shown]
+    try:
+        lines += sessions.wake_all(store, names, closures) if closures else sessions.wake_all(store, names)
     except Exception as exc:  # the records are written; the notice is only a pointer
         lines.append(f"could not notify {', '.join(names)}: {exc}; remedy: rl resume")
     if result.get("focus") and result["focus"] != me:  # the session the user talks to next: its tab in front

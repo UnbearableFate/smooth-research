@@ -24,11 +24,12 @@ from datetime import datetime, timezone
 from . import gitops
 from .project import limit, reviews_per_round
 from .research import parent_of
-from .reviews import ENDED, ended, open_issues, open_notes, pass_key, target_text
+from .reviews import ended, open_issues, open_notes, pass_key, round_author, round_ended, target_text
 from .roles import scientist_of, session_name, task_of
 from .runs import executing, hears, settled
 from .schema import TASK_DONE
 from .store import Tx
+from .tasks import dispatch_wait
 from .util import RLError, now_utc, parse_time
 
 
@@ -53,13 +54,14 @@ class Item:
         the instance of the cause (the event, decision, revision or pass that made it), and one cause is one key,
         whatever is booked meanwhile (more usage on a line already crossed, a reminder, a notice, a redrawn dialog)."""
         base = f"{self.type}:{self.subject}:{self.to}"
+        resumed = f"+wait:{self.extra['dispatch_wait']}" if self.extra.get("dispatch_wait") else ""
         if "pass" in self.extra:
-            return f"{base}#{self.extra['pass']}"
+            return f"{base}#{self.extra['pass']}{resumed}"
         base = f"{base}@{self.extra['rev']}" if self.extra.get("rev") is not None else base
         came = self.extra.get("prerequisites")  # the prerequisites that came in while it was held: news once
         base += "" if not came else "+prerequisites" if came == "in" else f"+prerequisites:{came}"
         base += f"+gone:{self.extra['gone']}" if self.extra.get("gone") else ""  # one cancelled: news too
-        return base + (f"!{self.extra['msg']}" if self.extra.get("msg") else "")  # each message its own item
+        return base + resumed + (f"!{self.extra['msg']}" if self.extra.get("msg") else "")  # each message its own item
 
     def told_in(self, told: dict) -> bool:
         """Whether a session's told record (item key -> when) says it was told of this item: of its key; or, for an
@@ -122,6 +124,12 @@ class Rules:
         self.asks = tx.all("Ask")
         self.attempts = tx.all("Attempt")
         self.runs = {r["id"]: r for r in tx.all("Run")}
+        self._work_attempts: dict[str, list[str]] = {}
+        self._work_sequence: dict[str, int] = {}
+        for attempt in self.attempts:
+            run = self.runs.get(attempt["run_id"]) or {}
+            if run.get("task_id") and run.get("purpose") not in TEST_PURPOSES:
+                self._work_attempts.setdefault(run["task_id"], []).append(attempt["id"])
         self.test_attempts = {x["attempt"] for t in self.tasks for x in t.get("tests") or [] if x.get("attempt")}
         self.decisions = tx.all("Decision")
         self.messages = tx.all("Message")
@@ -133,6 +141,7 @@ class Rules:
         self._results: list[dict] | None = None
         self._usage_log: list[tuple[dict, dict, list[tuple[str | None, bool]]]] | None = None
         self._holders: dict[str, list[dict]] | None = None
+        self._resumed: set[str] = set()
 
     # -- shared facts -------------------------------------------------------------------------------------------
 
@@ -185,18 +194,27 @@ class Rules:
         return [a for a in self.asks if a.get("task_id") == tid and a["kind"] == "decision"
                 and a["state"] in ("open", "forwarded")]
 
+    def scientist_children_ready(self, kids: list[dict], holder: str | None) -> list[dict]:
+        return [k for k in kids if k["state"] == "active" and k.get("holder") == holder
+                and not self.unfinished_deps(k) and not self.waiting_rounds([k["id"]]) and not self.task_jobs(k["id"])
+                and not self.dispatch_pending(k)]
+
     def scientist_waits(self, task: dict) -> str | None:
         """Why a scientist's task waits on someone else or on something external (None: it waits on the scientist).
         A task under it that the scientist does itself and that can go on is work for it now, whatever else waits."""
         kids = self.children(task["id"])
         holder = task.get("holder")
-        own = [k for k in kids if k["state"] == "active" and k.get("holder") == holder and not self.unfinished_deps(k)
-               and not self.waiting_rounds([k["id"]]) and not self.task_jobs(k["id"])]
-        if own:
+        if self.scientist_children_ready(kids, holder):
             return None
+        own_wait = dispatch_wait(self.tx, task)
+        if own_wait and own_wait.pending:
+            return own_wait.text
         waiting = self.unfinished_deps(task)
         if waiting:
             return f"its prerequisites: {', '.join(d['id'] for d in waiting)}"
+        for k in kids:
+            if k.get("holder") == holder and self.dispatch_pending(k):
+                return f"{k['id']} is waiting to resume dispatch work"
         held = [k for k in kids if k["state"] in ("open", "active") and k.get("holder") == holder
                 and self.unfinished_deps(k)]  # a task of its own that waits on tasks outside the hypothesis (C7)
         if held:
@@ -238,6 +256,9 @@ class Rules:
         return ",".join(sorted(late)) or None
 
     def researcher_waits(self, task: dict) -> str | None:
+        wait = dispatch_wait(self.tx, task)
+        if wait and wait.pending:
+            return wait.text
         waiting = self.unfinished_deps(task)
         if waiting:
             return f"its prerequisites: {', '.join(d['id'] for d in waiting)}"
@@ -254,6 +275,31 @@ class Rules:
 
     def add(self, **kw) -> None:
         self.items.append(Item(**kw))
+
+    def dispatch_pending(self, task: dict) -> bool:
+        wait = dispatch_wait(self.tx, task)
+        return bool(wait and wait.pending)
+
+    def task_action(self, task: dict | None, **kw) -> None:
+        wait = dispatch_wait(self.tx, task) if task and kw["to"] == task.get("holder") else None
+        if wait:
+            if wait.pending:
+                return
+            kw["extra"] = {**kw.get("extra", {}), "dispatch_wait": wait.instance}
+            kw["since"] = max(kw["since"], wait.since)
+            kw["note"] = " · ".join(filter(None, (kw.get("note"), wait.text)))
+            self._resumed.add(task["id"])
+        self.add(**kw)
+
+    def dispatch_wait_items(self) -> None:
+        for task in self.tasks:
+            wait = dispatch_wait(self.tx, task)
+            if not wait or not task.get("holder") or task["id"] in self._resumed:
+                continue
+            self.add(type="dispatch-wait" if wait.pending else "dispatch-resumed", to=task["holder"],
+                     subject=task["id"], since=wait.since, extra={"dispatch_wait": wait.instance},
+                     ask=wait.text if wait.pending else f"check {wait.target} before continuing {task['id']}",
+                     cmd=f"rl show {wait.target}", note=wait.text if not wait.pending else None)
 
     def attempt_by_id(self) -> dict[str, dict]:
         """The attempts by id, built once for a pass (a rule that looks one up per task builds none of its own)."""
@@ -308,7 +354,8 @@ class Rules:
     def run(self) -> list[Item]:
         for rule in (self.scientist_tasks, self.researcher_tasks, self.task_results, self.reviews, self.advice,
                      self.jobs, self.coordinator, self.user, self.asks_answered, self.upstream, self.usage,
-                     self.dialogue, self.sessions_blocked, self.stopped, self.other_worktrees):
+                     self.dialogue, self.sessions_blocked, self.stopped, self.other_worktrees,
+                     self.dispatch_wait_items, self.session_closures):
             rule()
         return self.items
 
@@ -332,6 +379,13 @@ class Rules:
                              cmd=f"rl task claim {t['id']}", since=t.get("released_at") or now_utc(),
                              frm="coordinator", note=t.get("reason"))
                 elif t["state"] == "active" and t.get("holder") == who:
+                    if self.dispatch_pending(t):
+                        for child in self.scientist_children_ready(self.children(t["id"]), who):
+                            self.task_action(child, type="task-card", to=who, subject=child["id"],
+                                             ask=f"continue {child['id']}: {child['title']}",
+                                             cmd=f"rl show {child['id']}", since=self.since([child["id"]]),
+                                             extra={"rev": child["revision"]})
+                        continue
                     waits = self.scientist_waits(t)
                     if waits:
                         continue
@@ -350,7 +404,7 @@ class Rules:
                     # waited is woken (design 11, item 15)
                     came = ",".join(sorted({d["id"] for x in [t] + [k for k in kids if k.get("holder") == who]
                                             for d in self.deps(x) if d["state"] in TASK_DONE}))
-                    self.add(type=f"{t['kind']}-task" if not t.get("return_note") else "returned", to=who,
+                    self.task_action(t, type=f"{t['kind']}-task" if not t.get("return_note") else "returned", to=who,
                              subject=t["id"], ask=ask, cmd=f"rl task deliver {t['id']}",
                              extra={**({"rev": rev} if rev is not None else {}),
                                     **({"prerequisites": came} if came else {})},
@@ -483,7 +537,7 @@ class Rules:
                     note = (f"{', '.join(gone)}, which it depended on, was cancelled: go on without it, or block"
                             + (f" · {note}" if note else ""))
                     extra = {**extra, "gone": ",".join(gone)}
-                self.add(type=kind, to=who, subject=t["id"], extra=extra,
+                self.task_action(t, type=kind, to=who, subject=t["id"], extra=extra,
                          ask="fix engineering findings, run, deliver"
                          if t["kind"] == "execute" else "write the code, pass the done check, deliver",
                          cmd=f"rl task deliver {t['id']}", since=self.since([t["id"]]), frm=t["creator"],
@@ -593,10 +647,13 @@ class Rules:
             if newest and newest["id"] != r["id"]:
                 self.resting.add(r["id"])  # a newer round on the same work says what comes next
                 continue
-            author = self.round_author(r)
+            author = round_author(self.tx, r)
+            if task and task.get("holder") == author and self.dispatch_pending(task):
+                self.resting.add(r["id"])
+                continue
             left = open_issues(r)  # medium or high: a low note asks for no recheck (design 12-01, F10)
             notes = open_notes(r)
-            over = r["status"] in ENDED
+            over = ended(r, task, reviews_per_round(self.config))
             how = (f"{r['id']} passed" if r["status"] == "passed" and not left else
                    f"{r['id']} ended ({r['status']}) with {len(left)} finding(s) open, flagged on it")
             how += f" ({len(notes)} low note(s): the author may skip them)" if notes else ""
@@ -612,7 +669,7 @@ class Rules:
                     continue
                 work = task["id"]
                 if not over:
-                    self.add(type="review-verdict", to=author, subject=r["id"], frm=reviewer, since=since,
+                    self.task_action(task, type="review-verdict", to=author, subject=r["id"], frm=reviewer, since=since,
                              ask=(f"{len(left)} finding(s) open: fix them (or reject one with its reason: rl review "
                                   f"reject {r['id']}#Fn --reason ..), then ask for the recheck; or go on, and they "
                                   "stay on the record") if left else
@@ -622,15 +679,17 @@ class Rules:
                              cmd=f"rl review request {work} --recheck-of {r['id']}",
                              note=self.with_flags(r, listed(left)), extra={"pass": pass_key(r)})
                 elif author.startswith("scientist-"):
-                    self.add(type="review-verdict", to=author, subject=work, frm=reviewer, since=since,
+                    self.task_action(task, type="review-verdict", to=author, subject=work, frm=reviewer, since=since,
                              ask=f"{how}: dispatch {work}", cmd=f"rl task dispatch {work} --note ..",
-                             note=self.with_flags(r, None), extra={"pass": f"{r['id']}.{pass_key(r)}"})
+                             note=self.with_flags(r, listed(left) if dispatch_wait(self.tx, task) else None),
+                             extra={"pass": f"{r['id']}.{pass_key(r)}"})
                 else:
-                    self.add(type="review-verdict", to=author, subject=work, frm=reviewer, since=since,
+                    self.task_action(task, type="review-verdict", to=author, subject=work, frm=reviewer, since=since,
                              ask=f"{how}: go on with {work} ("
                                  + ("run, then deliver)" if task["kind"] == "execute" else "pass the done check, "
                                                                                           "deliver)"),
-                             cmd="rl pack", note=self.with_flags(r, None), extra={"pass": f"{r['id']}.{pass_key(r)}"})
+                             cmd="rl pack", note=self.with_flags(r, listed(left) if dispatch_wait(self.tx, task) else None),
+                             extra={"pass": f"{r['id']}.{pass_key(r)}"})
                 continue
             d = decisions.get(p.get("target") or r.get("target_id") or "")
             newer = [x for x in self.decisions if r.get("task_id") and x.get("task_id") == r["task_id"] and d
@@ -639,7 +698,7 @@ class Rules:
                 self.resting.add(r["id"])  # finalized, superseded by a newer draft, or its task delivered
                 continue
             if not over:
-                self.add(type="review-verdict", to=author, subject=r["id"], frm=reviewer, since=since,
+                self.task_action(task, type="review-verdict", to=author, subject=r["id"], frm=reviewer, since=since,
                          ask=(f"{len(left)} finding(s) open: write the revised draft (rl decide ..) and ask for the "
                               f"recheck, or reject a finding with its reason (rl review reject {r['id']}#Fn --reason "
                               "..); or go on, and they stay on the record") if left else
@@ -648,7 +707,7 @@ class Rules:
                          cmd=f"rl review request D-y --recheck-of {r['id']}",
                          note=self.with_flags(r, listed(left)), extra={"pass": pass_key(r)})
             else:
-                self.add(type="review-verdict", to=author, subject=d["id"], frm=reviewer, since=since,
+                self.task_action(task, type="review-verdict", to=author, subject=d["id"], frm=reviewer, since=since,
                          ask=f"{how}: finalize {d['id']}" + ("" if r["status"] == "passed" and not left else
                                                              " (the flags go with it), or write a new draft and "
                                                              "open a new round"),
@@ -656,26 +715,56 @@ class Rules:
                          extra={"pass": f"{r['id']}.{pass_key(r)}"})
 
     def went_on(self, task_id: str, rv: str) -> bool:
-        """An attempt of a non-test run of the task was registered after the round's last answer, by event seq (two
-        in the same second keep their order)."""
+        """A non-test attempt was registered or first bound to a scheduler job after the last answer."""
         # review.settled: older records (an escalated finding settled by the scientist)
         answered = [e["seq"] for kind in ("review.answered", "review.settled")
                     for e in self.tx.events(kind, rv)]
         if not answered:
             return False
-        mine = [a["id"] for a in self.attempts if (self.runs.get(a["run_id"]) or {}).get("task_id") == task_id
-                and (self.runs.get(a["run_id"]) or {}).get("purpose") not in TEST_PURPOSES]
-        return any(e["seq"] > max(answered) for att in mine for e in self.tx.events("run.register", att))
+        if task_id not in self._work_sequence:
+            last = 0
+            for att in self._work_attempts.get(task_id, ()):
+                registered = self.tx.events("run.register", att)
+                last = max(last, registered[-1]["seq"] if registered else 0, self.first_submission(att))
+            self._work_sequence[task_id] = last
+        return self._work_sequence[task_id] > max(answered)
 
-    def round_author(self, r: dict) -> str:
-        """The session that opened the round (reviews.round_author; older records: the design task's holder)."""
-        if r.get("author"):
-            return r["author"]
-        if r.get("review_kind") == "design":
-            t = self.by_id.get(r.get("task_id"))
-            if t and t.get("holder"):
-                return t["holder"]
-        return (r.get("passes") or [{}])[-1].get("requested_by") or r["requested_by"]
+    def first_submission(self, att: str) -> int:
+        """A corrected job number keeps the first binding's place in the log."""
+        tx = self.tx
+        recorded = tx.events("run.record", att)
+        if not recorded:
+            return 0
+        bound = tx.out(att, "bound_to")
+        if not bound or not bound[0].get("observation"):
+            return 0
+        ref = tx.get(bound[0]["id"], "ExecRef")
+        if not ref or ref["kind"] != "hpc_job":
+            return 0
+        edge = bound[0]
+        source = edge.get("first_observation") or edge["observation"]
+        obs = tx.get(source, "Observation")
+        if edge.get("first_observation"):
+            if edge.get("first_kind") != "hpc_job":
+                return 0
+        else:
+            # Older edges only kept the latest observation. Every rebound must be traceable through the log.
+            for event in reversed(tx.events("run.rebound", att)):
+                binding, _, reason = (event.get("summary") or "").partition(": ")
+                original = (obs or {}).get("correction_of")
+                if not original or reason != f"{source} corrects {original}":
+                    return 0
+                ref = tx.get(binding.partition(" -> ")[0], "ExecRef")
+                source, obs = original, tx.get(original, "Observation")
+            if not ref or ref["kind"] != "hpc_job":
+                return 0
+        if not obs or obs["attempt_id"] != att or obs["execution_state"] not in ("queued", "running") \
+                or obs["effect"] not in ("applied", "correction"):
+            return 0
+        if edge.get("first_event"):
+            return next((e["seq"] for e in recorded if e["id"] == edge["first_event"]), 0)
+        summary = f"{source} {obs['execution_state']}/{obs['outcome']} -> {obs['effect']}"
+        return next((e["seq"] for e in recorded if e.get("summary") == summary), 0)
 
     def advice(self) -> None:
         """A consultation waits on its advisor; its advice waits on whoever asked until it decides after it. Ruling
@@ -1112,11 +1201,63 @@ class Rules:
                              f"{t['holder']} holds it now; you may end your turn", cmd=f"rl show {t['id']}",
                              since=self.since([t["id"]]), frm=t["holder"], extra={"rev": t["revision"]})
 
+    def session_closures(self) -> None:
+        """An ended delegation's original author can close its session once the session's work is done."""
+        opened = {s["name"]: s for s in self.sessions if s["status"] == "open"
+                  and s["role"] in ("researcher", "reviewer")}
+        if not opened:
+            return
+        busy = {i.to for i in has_work(self.items)}
+        busy.update(t["holder"] for t in self.tasks if t.get("holder") and t["state"] not in TASK_DONE)
+        for att in self.attempts:
+            if att["execution_state"] == "ended":
+                continue
+            busy.add(att.get("submitted_by"))
+            ticket = (self.runs.get(att["run_id"]) or {}).get("ticket_id")
+            if ticket:
+                busy.add(session_name("reviewer", ticket))
+        tickets = {r["id"]: r for r in self.tickets if r["kind"] == "review"}
+        delegates = []
+        for name, s in opened.items():
+            subject = s["subject"]
+            if s["role"] == "researcher":
+                task = self.by_id.get(subject)
+                if not task or task["state"] not in TASK_DONE or name != session_name("researcher", subject):
+                    continue
+                events = self.tx.events("task.dispatched", subject)
+                if not events and task["kind"] == "prep" and task["creator"] == "coordinator":
+                    events = self.tx.events("task.released", subject)
+                owner = events[-1].get("actor") if events else None
+                ends = self.tx.events(f"task.{task['state']}", subject)
+            else:
+                r = tickets.get(subject)
+                if not r or not round_ended(self.tx, r):
+                    continue
+                owner = round_author(self.tx, r)
+                if not r.get("author"):
+                    requested = self.tx.events("review.requested", subject)
+                    owner = requested[0].get("actor") if requested else None
+                task = self.by_id.get(r.get("task_id"))
+                ends = self.tx.events("review.answered", subject)
+                if task and task["state"] in TASK_DONE:
+                    ends += self.tx.events(f"task.{task['state']}", task["id"])
+            if not owner or owner in ("cli", "user", name):
+                continue
+            latest = max(ends, key=lambda e: e["seq"], default={})
+            delegates.append((s, owner, latest.get("created_at") or s["created_at"]))
+        busy.update(owner for _, owner, _ in delegates)
+        for s, owner, since in delegates:
+            name, subject = s["name"], s["subject"]
+            if name not in busy:
+                self.add(type="close-session", to=owner, subject=subject,
+                         ask=f"close {name} when idle; its work on {subject} ended",
+                         cmd=f"rl session close {name} --expect {s['id']}", since=since, frm=name, extra={"rev": s["id"]})
+
 
 
 # Items that only report (design 2026-11-30 bugfix 010-012, 2.5): listed in rl inbox, the pack and rl status, but
 # they open no session, are not typed into a pane and do not stop a turn; the rest are work.
-REPORT_TYPES = frozenset({"cleanup-worktree"})
+REPORT_TYPES = frozenset({"cleanup-worktree", "dispatch-wait", "close-session"})
 
 
 # Items that tell a session to stop (design 2026-12-01, C4): handed to a session that lives, once (its Stop hook, a notice),
@@ -1254,7 +1395,7 @@ def unwatched(tx: Tx, config: dict) -> list[str]:
     subjects = {i.subject for i in items}
     out = []
     for t in rules.tasks:
-        if t["state"] in TASK_DONE or t["id"] in subjects:
+        if t["state"] in TASK_DONE or rules.dispatch_pending(t) or t["id"] in subjects:
             continue
         if t["state"] == "queued":
             continue  # on the coordinator's schedule
@@ -1284,7 +1425,7 @@ def unwatched(tx: Tx, config: dict) -> list[str]:
     return out
 
 
-ABOUT_SESSIONS = ("task-cancelled", "task-taken", "session-needs-decision")  # items about a session, not a record
+ABOUT_SESSIONS = ("task-cancelled", "task-taken", "session-needs-decision", "close-session")
 AFTER_ACCEPTANCE = ("merge-check", "merge-failed", "cleanup-worktree")  # items on an accepted task (1.3; 010-012, 5.3)
 
 

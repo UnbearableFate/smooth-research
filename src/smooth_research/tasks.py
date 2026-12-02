@@ -53,7 +53,8 @@ def _hold(tx: Tx, task: dict, holder: str | None) -> dict:
     history = list(task.get("holders") or [])
     if holder:
         history.append({"holder": holder, "at": now_utc()})
-    return {"holder": holder, "holders": history}
+    return {"holder": holder, "holders": history,
+            **({"dispatch_wait_on": None} if holder != task.get("holder") else {})}
 
 
 def hypothesis_task_of(tx: Tx, task: dict) -> dict | None:
@@ -307,22 +308,24 @@ def release(store: Store, actor: Actor, tid: str) -> dict:
 
 
 def cancel(store: Store, actor: Actor, tid: str, reason: str) -> dict:
-    """Cancel a task; its idle sessions close, a busy one is told (3.3). A released hypothesis task usually stops
-    through its scientist's stop conclusion."""
+    """Cancel a task and hand stop notices and closing instructions to their recipients."""
     fl = _check(actor, "coordinator", "scientist", what="cancelling a task")
     with store.write() as tx:
         task = tx.require(tid, "Task")
         if task["state"] in TASK_DONE:
             raise RLError("CONFLICT", f"{tid} is already {task['state']}")
-        tx.update(tid, {"state": "cancelled", "cancel_reason": reason, "revision": task["revision"] + 1})
+        tx.update(tid, {"state": "cancelled", "cancel_reason": reason, "revision": task["revision"] + 1,
+                        "dispatch_wait_on": None})
         fl.write(tx, tid)
         tx.event("task.cancelled", tid, reason)
         # the tasks that waited on it and now wait on nothing: their holder goes on without it, or their creator
         # dispatches, claims or cancels one not started (nothing is handed on here: the choice is theirs)
-        freed = [d for d in (tx.require(e["id"]) for e in tx.inc(tid, "depends_on"))
+        dependents = [tx.require(e["id"], "Task") for e in tx.inc(tid, "depends_on")]
+        freed = [d for d in dependents
                  if d["state"] in ("open", "active", "blocked") and not waits_on(tx, d["id"])]
+        resumed = dispatch_wait_holders(tx, tid, dependents)
     holder = task.get("holder")
-    told, warnings = [holder] if holder else [], []
+    told, warnings = ([holder] if holder else []) + resumed, []
     if freed:  # whoever has the item that says so now: the holder, the scientist of a released hypothesis task or
         # of the hypothesis whose card stands for a task it does itself, the creator of one not started (item 15)
         from .inbox import all_items
@@ -799,6 +802,7 @@ def _after_accept(store: Store, tid: str) -> dict:
     with store.read() as tx:
         task = tx.require(tid, "Task")
         dependents = [tx.require(e["id"]) for e in tx.inc(tid, "depends_on")]
+        wake.extend(dispatch_wait_holders(tx, tid, dependents))
     for d in dependents:
         with store.read() as tx:
             if waits_on(tx, d["id"]) or d["state"] not in ("open", "active", "blocked"):
@@ -846,7 +850,7 @@ def _after_accept(store: Store, tid: str) -> dict:
                     if parent and parent.get("composite"):
                         nxt.append(f"{parent['id']} is composite: once its children are settled, conclude it")
     nxt += worktree_hint(store, tid)
-    return {"wake": wake, "close": [tid], "next": nxt, "notes": notes}
+    return {"wake": list(dict.fromkeys(wake)), "close": [tid], "next": nxt, "notes": notes}
 
 
 # -- the worktree after acceptance (009 design 2.3: guided, never removed by rl) ------------------------------
@@ -1034,7 +1038,7 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
                 tx.event("experiment.sealed", exp["id"], f"@{exp['revision']} at {commit[:12]} by dispatch of {tid}")
             exp = tx.require(exp["id"])
             changes.update(design_commit=commit, sealed_design=sealed_copy(exp))
-        tx.update(tid, changes)
+        tx.update(tid, {**changes, "dispatch_wait_on": None})
         fl.write(tx, tid)
         tx.event("task.dispatched", tid, note or "")
     sealed = (f"; design {commit[:12]} sealed" if commit else "") + (_manifest_note(store, tid, commit) if commit
@@ -1050,10 +1054,92 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
 # -- blockers -------------------------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class DispatchWait:
+    target: str
+    pending: bool
+    text: str
+    since: str
+    instance: str
+
+
+def dispatch_wait(tx: Tx, task: dict) -> DispatchWait | None:
+    """The current wait, whose resolution is derived from its target, including on a restored snapshot."""
+    wait = task.get("dispatch_wait_on")
+    if task["state"] != "active" or not wait:
+        return None
+
+    def read():
+        target = wait["target"]
+        row = tx.get(target)
+        own = tx.events("task.dispatch_wait", task["id"])
+        at = own[-1]["created_at"] if own else task["updated_at"]
+        instance = f"{wait['revision']}.{target}"
+        note = wait["note"]
+        if row is None:
+            return DispatchWait(target, False, f"{target} is missing: check what can replace it · {note}", at, instance)
+        state = row["state"]
+        ask = row["_label"] == "Ask"
+        pending = state in ("open", "forwarded") if ask else state not in TASK_DONE
+        if pending:
+            if ask:
+                who = "the user" if state == "forwarded" or row["kind"] == "report" else "the coordinator"
+                what = row["stuck"]
+            else:
+                who = (decider(row) if state in ("delivered", "merging") else
+                       answerer(tx, row) if state == "blocked" else row.get("holder") or row["creator"])
+                what = f"{row['title']}, {state}"
+            return DispatchWait(target, True, f"waiting for {who} on {target} ({what}) · {note}", at, instance)
+        kind = f"ask.{state}" if ask else f"task.{state}"
+        ended = tx.events(kind, target)
+        since = max(at, ended[-1]["created_at"] if ended else row["updated_at"])
+        identity = ended[-1]["id"] if ended else row["updated_at"]
+        action = ("read the answer and decide how to proceed" if state == "answered" else
+                  "check the available outputs" if state == "accepted" else "check what can replace it")
+        return DispatchWait(target, False, f"{target} {state}: {action} · {note}", since, f"{instance}.{identity}")
+
+    return tx.memo(f"dispatch-wait:{task['id']}", read)
+
+
+def dispatch_wait_holders(tx: Tx, target: str, candidates: list[dict] | None = None) -> list[str]:
+    if candidates is None:
+        candidates = tx.all("Task", state="active")
+    return list(dict.fromkeys(t["holder"] for t in candidates if t.get("holder") and t["state"] == "active"
+                              and (t.get("dispatch_wait_on") or {}).get("target") == target))
+
+
+def set_dispatch_wait(store: Store, actor: Actor | None, tid: str, target: str | None, note: str | None) -> dict:
+    """The holder pauses a task's dispatch work while retaining responsibility for it."""
+    if target is not None and not (note or "").strip():
+        raise RLError("INVALID", "--waits-on needs --note explaining what the task is waiting for")
+    if target is None and note is not None:
+        raise RLError("INVALID", "--clear-wait takes no --note")
+    with store.write() as tx:
+        task = tx.require(tid, "Task")
+        if actor is None or actor.name != task.get("holder"):
+            raise RLError("INVALID", f"{tid}'s holder is the one who records or clears its dispatch wait")
+        if task["state"] not in ("active", "blocked"):
+            raise RLError("CONFLICT", f"{tid} is {task['state']}: dispatch waits are for active or blocked tasks")
+        if target is None:
+            if not task.get("dispatch_wait_on"):
+                return _result(tid, f"{tid} has no dispatch wait")
+            tx.update(tid, {"dispatch_wait_on": None, "revision": task["revision"] + 1})
+            tx.event("task.dispatch_wait_cleared", tid, "cleared by the holder")
+            return _result(tid, f"{tid} dispatch wait cleared: rl inbox shows what is next")
+        if target == tid:
+            raise RLError("INVALID", f"{tid} cannot wait on itself")
+        dep = tx.require(target, "Task", "Ask")
+        if dep["_label"] == "Task":
+            tx.link("depends_on", tid, target)
+        rev = task["revision"] + 1
+        tx.update(tid, {"state": "active", "revision": rev,
+                        "dispatch_wait_on": {"target": target, "note": note, "revision": rev}})
+        tx.event("task.dispatch_wait", tid, f"{target}: {note}")
+    return _result(tid, f"{tid} dispatch wait recorded on {target}; still held by {actor.name}")
+
+
 def block(store: Store, actor: Actor, tid: str, reason: str, note: str) -> dict:
-    """A researcher stops on something another has to decide: a design or mandate problem, or a question about what
-    is meant (8.2); the one who answers for the task is told. Waiting for another task is no blocker: the holder
-    records the dependency (rl link T-x depends_on T-y) and is told when it is accepted."""
+    """Send a design, mandate or question blocker to the person who can answer it."""
     fl = _check(actor, "researcher", what="blocking a task")
     _note(note, fl)
     with store.write() as tx:
@@ -1061,6 +1147,7 @@ def block(store: Store, actor: Actor, tid: str, reason: str, note: str) -> dict:
         if task["state"] != "active":
             raise RLError("CONFLICT", f"{tid} is {task['state']}: a task is blocked while it is worked on")
         tx.update(tid, {"state": "blocked", "block_reason": reason, "block_note": note, "answer_note": None,
+                        "dispatch_wait_on": None,
                         "revision": task["revision"] + 1})
         fl.write(tx, tid)
         tx.event("task.blocked", tid, f"{reason}: {note}")
@@ -1242,6 +1329,7 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
         at = now_utc()
         changes = {"state": "delivered", "conclusion": conclusion, "limitations": limitations,
                    "delivered_commit": head, "delivered_at": at, "state_note": note, "return_note": None,
+                   "dispatch_wait_on": None,
                    "outputs": listed, "revision": task["revision"] + 1, "merge_state": None, "merge_note": None,
                    "deliveries": _deliveries(tx, task, {"commit": head, "at": at, "by": actor.name,
                                                         "conclusion": conclusion, "limitations": limitations,
@@ -1318,6 +1406,7 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
         at = now_utc()
         tx.update(tid, {"state": "delivered", "conclusion": conclusion, "delivered_commit": head,
                         "delivered_at": at, "state_note": note, "return_note": None, "limitations": limitations,
+                        "dispatch_wait_on": None,
                         "outputs": listed, "revision": task["revision"] + 1,
                         "deliveries": _deliveries(tx, task, {"commit": head, "at": at, "by": actor.name,
                                                              "conclusion": conclusion, "limitations": limitations,
@@ -1327,6 +1416,7 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
             for old in tx.all("Ask", kind="report"):
                 if old["state"] == "open":
                     tx.update(old["id"], {"state": "closed"})
+                    tx.event("ask.closed", old["id"], f"superseded by phase report for {tid}")
             rq = tx.next_id("Ask")
             tx.create("Ask", {"id": rq, "kind": "report", "task_id": tid, "state": "open", "by": "cli",
                               "stuck": f"the phase report of {phase} is on the research page"})
@@ -1658,12 +1748,15 @@ def answer_ask(store: Store, actor: Actor, rq: str, by: str, text: str, choice: 
         if a["kind"] == "approval" and choice not in ("approve", "change"):
             raise RLError("INVALID", f"{rq} is an approval: record the user's choice with --approve or --change, and "
                                      "their words with --text")
+        if a["kind"] != "approval" and choice is not None:
+            raise RLError("INVALID", f"{rq} is a {a['kind']}: --approve and --change are only for approvals")
         if a["kind"] in ("approval", "report") and by != "user":
             fl.add("unapproved", f"{rq} is the user's to answer; the coordinator answered it")
         tx.update(rq, {"state": "answered", "answer": text, "answered_by": by, "answered_at": now_utc(),
                        "choice": choice if a["kind"] == "approval" else None})
         fl.write(tx, rq)
         tx.event("ask.answered", rq, f"by {by}" + (f" ({choice})" if choice else "") + f": {text[:200]}")
+        wake = dispatch_wait_holders(tx, rq)
     nxt = []
     if a["kind"] == "approval" and a.get("task_id"):
         with store.read() as tx:
@@ -1671,9 +1764,10 @@ def answer_ask(store: Store, actor: Actor, rq: str, by: str, text: str, choice: 
         if t and t["state"] == "queued":
             nxt.append(f"rl task release {t['id']}" if choice == "approve" else
                        f"change {t['id']} as the user said, or cancel it (rl task cancel {t['id']} --reason ..)")
-    asker = a["by"] if a["by"] not in ("cli", "coordinator") else None
+    if a["by"] not in ("cli", "coordinator"):
+        wake.append(a["by"])
     return _result(rq, f"{rq} answered by {by}" + (f": {choice}" if choice else ""), fl, next=nxt,
-                   wake=[asker] if asker else None)
+                   wake=list(dict.fromkeys(wake)) or None)
 
 
 def schedule_lines(tx: Tx) -> list[str]:

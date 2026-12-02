@@ -134,7 +134,7 @@ compute:
 
 启动失败时，CLI 关掉刚建的 tab，会话记录结束，记一条 `session.failed` 事件；交接命令照样成功，并报告没能打开。
 
-会话只由让它的工作结束的那条命令关掉，而且只关空闲的：`rl task accept` 或 `cancel` 关掉这个任务的研究者和它各轮的审核者；假设任务结束时，还关掉它的科学家和它名下剩下的会话。在忙或停在对话框的会话不关。其余情况下会话留着也没关系，空闲时不花 token；`rl status` 列出工作已结束但还开着的会话，用 `rl session close <名字>` 关掉（`--force` 不管它在做什么）。`rl session list` 列出开着的会话，以及每个会话在做什么、有没有现在要做的事。手动关掉一个工作还没结束的会话时，工作仍在它名下，有事时会再打开。只有 `rl session close` 算手动关闭：之后观察者不再替它打开，直到某条命令、`rl resume` 或 `rl session open` 再打开它；在 herdr 里直接关掉 pane 不算，记为 agent 已不在，它有没送达的工作时观察者会再打开。会话只为现在能动手的事打开：任务在等未验收的前置时，不算持有者的待办。
+评审轮结束后，发起方的 inbox 给出 `rl session close <名字> --expect S-x`。发起方验收或取消自己派发的任务时，CLI 尝试关闭该任务的空闲研究者。自动验收或他人取消时，关闭指引交给原发起方。目标仍忙、还有待办或 Herdr 状态未知时，保留会话。观察者在双方都空闲时投递关闭指引，逾期补提醒一次。只有可行动的工作才触发补开会话。`--expect` 指定应关闭的会话实例。`rl status` 与 `rl session list` 列出仍开着的会话，也可用 `rl session close <名字>` 手动关闭。用此命令手动关闭后，观察者不会补开该会话。直接关闭 Herdr pane 时，如有未送达的工作，观察者仍可补开。
 
 角色卡建议没事就结束回合；在等别人的结果时，对方的命令会告诉它。等自己的短作业时可以自己等。插件不禁止等待。
 
@@ -146,7 +146,7 @@ compute:
 |---|---|
 | `rl task release T-x` | 假设的科学家（`scientist-H1`） |
 | `rl task dispatch`、`rl task answer` | `researcher-T-x`（前置还没验收时派发的任务：先不通知，前置验收时再通知） |
-| `rl task block` | 任务的创建者 |
+| `rl task block --reason` | 任务的创建者 |
 | `rl task deliver` | 任务的创建者。旧记录里协调者建的公共准备任务完成检查通过时，交付时就验收、合并，再照 `accept` 一行通知 |
 | `rl task return` | 持有者 |
 | `rl task accept` | 依赖这个任务的任务的持有者（前置时派发的任务这时建分支）或创建者 |
@@ -355,7 +355,8 @@ compute:
 - `rl setup [--link]`：重建插件自己的 CLI 环境；`--link` 只写 `~/.local/bin/rl`（`SMOOTH_RESEARCH_BIN` 可改目录）：一个小脚本，每次调用时找已安装的插件（先 Claude Code 的，再最新的 Codex 的）运行它的 `bin/rl`，插件升级后不用重写。那里已有别的 `rl` 时不覆盖。
 - `rl resume`：一次性操作，随时可以再跑：先替换跟不上项目 rl 的观察者、把旧合并测试作业的候选分支对回记录（中断了的验收是接受者的待办，`rl task accept T-x` 完成它），再打开协调者的 pane（没打开时），然后打开所有有待办却没开着会话的会话，启动观察者（没在运行时），最后打印状态。没有 herdr 时只做第一步，并提示 `rl session open <名字> --print`。
 - `rl status`：只打印状态，不启动任何东西：观察者在不在跑（只作信息）、正在进行的工作、等用户的事、“没按流程做的事”（标记）、有事却没开会话的、工作已结束但还开着的会话、停在对话框的会话。
-- `rl session open|close|list [<名字>] [--print] [--force]`：见第 1 节“会话”。
+- `rl session open|close|list [<名字>] [--print] [--expect S-x | --force]` 见第 1 节“会话”。
+- 持有人用 `rl task block T-x --waits-on RQ-y|T-y --note "等什么"` 暂停派发工作。目标结束后，待办恢复显示评审要求或下一步。用 `rl task block T-x --clear-wait` 提前撤销，已记录的任务依赖仍保留。
 - `rl tree [prompt|check|record]`：不带子命令时打印假设树；其余见第 1 节“假设树”。
 - `rl watch [run|once|start]`：见第 1 节“观察者”。
 - `rl task accept T-x`：只合并，不跑测试，没有 `--force`；中断在合并之后的接受（`acceptance-unfinished` 待办）重跑这条命令完成。

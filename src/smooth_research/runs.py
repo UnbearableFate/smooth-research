@@ -337,10 +337,7 @@ def settled(att: dict, recorded: set | frozenset = frozenset(), run: dict | None
 
 
 def hears(att: dict, run: dict, task: dict | None) -> str | None:
-    """Who the end of an attempt is news to (design 2026-12-01, C4): for a task that was cancelled, whoever took its place,
-    the one who decides it (its scientist, the coordinator for a public preparation task): its researcher was stopped,
-    its reviewers' sessions closed with it, and a closed session is not opened for a job of work that ended; else the
-    reviewer of the round a test job belongs to; else its submitter."""
+    """Job ends go to the task's decider after cancellation, the reviewer for a review job, or the submitter."""
     if task and task.get("state") == "cancelled":
         from .tasks import decider
         return decider(task)
@@ -367,30 +364,31 @@ def handled(store: Store, actor: Actor, attempts: list[str], note: str, minutes:
     end. One still queued, running or unknown was checked: its expected end moves on by its expected duration (or
     minutes), so an overdue reminder comes again only after that."""
     need(actor, "researcher", "scientist", "reviewer", what="marking attempts handled")
-    done, moved, kept = [], [], []
+    done, moved, kept, unsent = [], [], [], []
     with store.write() as tx:
         stamp = now_utc()
         for a in attempts:
             att = tx.require(a, "Attempt")
-            if att["execution_state"] == "ended":
+            state = att["execution_state"]
+            if state == "ended":
                 tx.update(a, {"handled_at": stamp, "disposed_at": stamp, "disposed_of": att.get("last_record_id")})
                 done.append(a)
                 continue
+            if state == "prepared":
+                unsent.append(a)
             span = minutes if minutes is not None else att.get("minutes")
             if not span:
-                kept.append(a)
+                kept.append(f"{a} {state}")
                 continue
             new = _plus(stamp, span)
             tx.update(a, {"expected_end": new})
-            tx.event("run.expected", a, f"{att.get('expected_end')} -> {new}: checked, still {att['execution_state']}")
-            moved.append(f"{a} (expected end {new[11:16]} UTC)")
+            tx.event("run.expected", a, f"{att.get('expected_end')} -> {new}: checked, still {state}")
+            moved.append(f"{a} {state} (expected end {new[11:16]} UTC)")
         tx.event("run.handled", attempts[0] if attempts else None, f"{', '.join(attempts)}: {note}")
         tidy = compute.cleanup_hint(tx, store.project, done) if done else []
     parts = ([f"handled: {', '.join(done)}"] if done else []) + \
-        ([f"checked, still running: {', '.join(moved)}"] if moved else []) + \
+        ([f"checked: {', '.join(moved)}"] if moved else []) + \
         ([f"not ended and no expected duration (give --minutes to expect it later): {', '.join(kept)}"] if kept else [])
-    with store.read() as tx:
-        unsent = [a for a in attempts if tx.require(a, "Attempt")["execution_state"] == "prepared"]
     hint = [f"{a} is only prepared: rl has seen no submission of it (submitting and observing are two steps). If it was "
             f"never submitted, record that and then dispose of its end: rl run record --attempt {a} --state ended "
             f"--outcome cancelled --note \"never submitted\"; rl run handled {a} --note \"never submitted\"" for a in unsent]
@@ -472,11 +470,13 @@ def _project(att: dict, obs: dict, received: str) -> tuple[str, dict, list[str]]
     return "applied", changes, []
 
 
-def _bind(tx: Tx, attempt: str, ref: dict, record_id: str, correction_of: str | None) -> tuple[str, str | None]:
-    """Bind the attempt to the execution its observation names: (the execution ref, the one it replaced). The
-    binding edge keeps the observation that brought it. A correction of exactly that observation moves the binding
-    (a job id recorded by mistake); anything else naming another execution is a conflict, since a re-execution is a
-    new attempt."""
+def _bind(tx: Tx, attempt: str, ref: dict, record_id: str,
+          correction_of: str | None) -> tuple[str, str | None, bool]:
+    """Resolve the execution ref, any ref it replaced, and whether the caller must write the first binding.
+
+    A correction of the binding observation can move an existing edge. The first edge is written alongside
+    the run.record event so it can carry the event's identity.
+    """
     for key in ("kind", "executor_namespace", "opaque_id"):
         if not ref.get(key):
             raise RLError("INVALID", f"execution_ref needs {key}")
@@ -497,9 +497,11 @@ def _bind(tx: Tx, attempt: str, ref: dict, record_id: str, correction_of: str | 
         old, by = tx.require(bound[0]["id"], "ExecRef"), bound[0].get("observation")
         if correction_of and correction_of == by:
             tx.unlink("bound_to", attempt, old["id"])
-            tx.link("bound_to", attempt, xid, observation=record_id)
+            tx.link("bound_to", attempt, xid, observation=record_id,
+                    first_observation=bound[0].get("first_observation"), first_kind=bound[0].get("first_kind"),
+                    first_event=bound[0].get("first_event"))
             tx.event("run.rebound", attempt, f"{old['id']} -> {xid}: {record_id} corrects {correction_of}")
-            return xid, old["id"]
+            return xid, old["id"], False
         where = f"{old['id']} ({old['executor_namespace']}/{old['opaque_id']})"
         new = "a re-execution is a new attempt (rl run register --run <RUN> --request-id <new>)"
         if correction_of:
@@ -512,9 +514,7 @@ def _bind(tx: Tx, attempt: str, ref: dict, record_id: str, correction_of: str | 
                "brought it, so it cannot be moved)")
         raise RLError("CONFLICT", f"{attempt} is bound to {where}. If that id was recorded by mistake, correct the "
                                   f"observation that brought it: {fix}. If the job ran again, {new}")
-    if not bound:
-        tx.link("bound_to", attempt, xid, observation=record_id)
-    return xid, None
+    return xid, None, not bound
 
 
 def record(store: Store, obs: dict) -> dict:
@@ -557,7 +557,8 @@ def record(store: Store, obs: dict) -> dict:
             target = tx.require(obs["correction_of"], "Observation")
             if target["attempt_id"] != att["id"]:
                 raise RLError("INVALID", f"{obs['correction_of']} belongs to {target['attempt_id']}")
-        xid, replaced = _bind(tx, att["id"], ref, obs["record_id"], obs.get("correction_of")) if ref else (None, None)
+        xid, replaced, first = (_bind(tx, att["id"], ref, obs["record_id"], obs.get("correction_of"))
+                                if ref else (None, None, False))
         received = now_utc()
         effect, changes, issues = _project(att, obs, received)
         if issues:
@@ -578,7 +579,11 @@ def record(store: Store, obs: dict) -> dict:
         usage = None
         if obs.get("usage"):
             usage = _usage(tx, obs["usage"], [att["id"]])
-        tx.event("run.record", att["id"], f"{obs['record_id']} {obs['execution_state']}/{obs['outcome']} -> {effect}")
+        event = tx.event("run.record", att["id"],
+                         f"{obs['record_id']} {obs['execution_state']}/{obs['outcome']} -> {effect}")
+        if first:
+            tx.link("bound_to", att["id"], xid, observation=obs["record_id"], first_observation=obs["record_id"],
+                    first_kind=ref["kind"], first_event=event)
     tell: dict = {}
     if att["execution_state"] == "ended":
         tell = _to_tell(store, [att["id"]])

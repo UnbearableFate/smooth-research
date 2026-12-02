@@ -310,6 +310,18 @@ def commits_after(project: Project, base: str, tip: str) -> int:
     return int(out or 0)
 
 
+def commits_after_known(project: Project, base: str, delivered: str | None, branch: str | None) -> int | None:
+    """Count to the delivery, or resolve the task's branch and count in one probe outside the records lock."""
+    def ask():
+        tip = delivered or (rev(project, f"refs/heads/{branch}") if branch else None)
+        if tip is None:
+            return None
+        out = git(top(project), "rev-list", "--count", f"{base}..{tip}", check=False)
+        return int(out) if out.isdecimal() else None
+
+    return probe(f"commits-after {base} {delivered or ''} {branch or ''}", lambda: _quietly(ask))
+
+
 def merge_candidate(project: Project, task_id: str, delivered: str) -> tuple[str | None, list[str], bool]:
     """The commit an acceptance tests and moves the mainline to, made from the delivered commit itself (never from
     whatever the task branch holds now) without touching any checkout: a merge commit of the delivery (first
@@ -621,7 +633,7 @@ def _quietly(ask):
         return None
 
 
-def warm(store, passes: int = 3, deadline: float | None = None) -> None:
+def warm(store, passes: int = 3, deadline: float | None = None, scan=None) -> None:
     """Before a reader that computes the to-do list (rl status, rl inbox, rl pack, the observer's beat, the page, the
     hooks, a handover): compute it with the git facts it lacks deferred, then ask git for those outside the store
     lock, so the real read finds them answered (an unknown too: it is not asked again under the lock). A fact can
@@ -629,7 +641,7 @@ def warm(store, passes: int = 3, deadline: float | None = None) -> None:
     rounds. What may have changed is learnt again once per epoch (new_epoch: each command, each beat of the
     observer); the last complete computation is kept for the epoch (inbox.all_items), so a second warm-up, or the
     reader that follows, costs one look at the version of the records. deadline (time.monotonic): a hook's, after
-    which it stops warming."""
+    which it stops warming. A reader can supply its own scan instead of computing the entire inbox."""
     from . import inbox
     for _ in range(passes):
         left = None if deadline is None else deadline - time.monotonic()
@@ -639,7 +651,10 @@ def warm(store, passes: int = 3, deadline: float | None = None) -> None:
         token = _DEFER.set(wanted)
         try:
             with store.read(timeout=left) as tx:
-                inbox.all_items(tx, store.project.config)
+                if scan is None:
+                    inbox.all_items(tx, store.project.config)
+                else:
+                    scan(tx)
         except Exception:  # noqa: BLE001 -- a warm-up never fails the command
             return
         finally:

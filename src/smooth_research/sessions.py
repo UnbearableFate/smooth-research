@@ -15,8 +15,8 @@ yet, so a notice is only a pointer and a missed one loses nothing. By the state 
 6. anything that fails (no herdr, a timeout): the command still succeeds and says who was not told and how to
    open the session by hand.
 
-A session is closed only by the command that ends its work, and only while it is idle (close_for_task). Nothing
-here claims or assigns a task.
+A delegating session closes its idle researcher or reviewer when the delegated work ends. Nothing here claims or
+assigns a task.
 
 The coordinator may also run in a terminal outside herdr: rl start execs it there (design 2026-11-28, 3.3). Its
 record has no pane but a `terminal` (host, process id and its start), which tells whether it still runs; nothing
@@ -38,7 +38,7 @@ from pathlib import Path
 
 from . import adapters, gitops, herdr, inbox, launch, usage
 from .project import agents_value, usable_entries
-from .roles import TALKS_WITH_USER, TREE_BUILDER, parse, scientist_of, task_of
+from .roles import TALKS_WITH_USER, TREE_BUILDER, parse, task_of
 from .schema import TASK_DONE
 from .store import Store, Tx
 from .util import RLError, atomic_write, now_utc, parse_time
@@ -78,6 +78,9 @@ def finished(tx: Tx, name: str) -> bool:
     if rec["_label"] == "Task":
         return rec["state"] in TASK_DONE
     if rec["_label"] == "Ticket":
+        if rec["kind"] == "review":
+            from .reviews import round_ended
+            return round_ended(tx, rec)
         return rec["status"] in ("passed", "closed")
     return False
 
@@ -85,7 +88,7 @@ def finished(tx: Tx, name: str) -> bool:
 def notice_line(item: inbox.Item) -> str:
     note = f" — {' '.join(str(item.note).split())[:200]}" if item.note else ""
     # a dialog is answered for the instance the one told of saw: the command that names it goes with the notice
-    cmd = f" — {item.cmd}" if item.type == "session-needs-decision" and item.cmd else ""
+    cmd = f" — {item.cmd}" if item.type in ("session-needs-decision", "close-session") and item.cmd else ""
     return f"{NOTICE} {item.type} {item.subject}: {item.ask}{note}{cmd}"
 
 
@@ -101,11 +104,14 @@ def open_record(tx: Tx, name: str) -> dict | None:
     return live[-1] if live else None
 
 
-def untold(tx: Tx, config: dict, name: str, s: dict | None, work_only: bool = True) -> list[inbox.Item]:
+def untold(tx: Tx, config: dict, name: str, s: dict | None, work_only: bool = True,
+           closures: frozenset[str] = frozenset()) -> list[inbox.Item]:
     """The session's items it was not told of yet: its work items (2.5), or all of them."""
     told = (s or {}).get("told") or {}
     mine = inbox.for_recipient(tx, config, name)
-    return [i for i in (inbox.work(mine) if work_only else mine) if not i.told_in(told)]
+    regular = inbox.work(mine) if work_only else [i for i in mine if i.type != "close-session"]
+    return [i for i in [*regular, *(i for i in mine if i.type == "close-session" and i.key() in closures)]
+            if not i.told_in(told)]
 
 
 NOTICE_BUDGET_S = 90.0  # how long the writes that note what a notice did may wait for the store, in all (2.3)
@@ -406,6 +412,7 @@ def live(store: Store, name: str) -> tuple[dict | None, str | None, dict | None]
 
 
 GONE = "its agent is gone"  # the summary of the session.closed event that ends a record whose agent is not there
+DELEGATED_CLOSE = "delegated work ended"
 
 
 def end_gone(store: Store, s: dict) -> tuple[dict | None, bool]:
@@ -489,6 +496,24 @@ def user_talking(store: Store, s: dict) -> bool:
     return False
 
 
+def _idle_screen(s: dict, pane: str, status: str) -> str | None:
+    return herdr.read(pane) if status in ("idle", "done") and s["host"] in launch.UNSEEN else None
+
+
+def closing_status(s: dict, pane: str | None, info: dict | None) -> str:
+    """Check that a delegate is at rest, including dialogs Herdr does not recognize."""
+    if info is None or pane is None:
+        return "gone"
+    status = info.get("agent_status") or "unknown"
+    screen = _idle_screen(s, pane, status)
+    if screen is not None:
+        if not screen.strip():
+            return "unknown"
+        if launch.unseen(s["host"], screen):
+            return "blocked"
+    return status
+
+
 def _status(store: Store, s: dict, pane: str, info: dict) -> tuple[str, dict]:
     """The agent's state as herdr sees it, a dialog herdr reports as idle counted as one (Codex's hook review), and
     the session's record kept up to date (needs_decision, last_seq). The user's typing is not read from a change of
@@ -500,7 +525,7 @@ def _status(store: Store, s: dict, pane: str, info: dict) -> tuple[str, dict]:
         if s["name"] in TALKS_WITH_USER and s.get("host") in HOOKLESS and _minutes(s.get("last_prompt_at")) * 60 > 2 \
                 * agents_value(store.project.config, "beat_seconds"):
             note_change(store, s["name"], seq)  # it moved without a prompt of ours
-    screen = herdr.read(pane) if status in ("idle", "done") and s["host"] in launch.UNSEEN else ""
+    screen = _idle_screen(s, pane, status) or ""
     dialog, sig = None, None
     if status != "blocked" and launch.unseen(s["host"], screen):
         status = "blocked"
@@ -647,14 +672,14 @@ def delivered(why: str) -> bool:
     return why.startswith(("told (", "typed"))
 
 
-def wake(store: Store, name: str, open_it: bool = True) -> str:
+def wake(store: Store, name: str, open_it: bool = True, closures: frozenset[str] = frozenset()) -> str:
     """Tell a session what waits on it that it was not told yet (the six cases of 3.2), opening it when it has no
     live session and something waits on it (open_it). One line for the command's output; never raises."""
     with handoff():
-        return _wake(store, name, open_it)
+        return _wake(store, name, open_it, closures)
 
 
-def _wake(store: Store, name: str, open_it: bool) -> str:
+def _wake(store: Store, name: str, open_it: bool, closures: frozenset[str]) -> str:
     if name == "user":
         return "the user: it is in their to-do list (rl status); the coordinator asks them"
     try:
@@ -662,7 +687,7 @@ def _wake(store: Store, name: str, open_it: bool) -> str:
             t = terminal_coordinator(store)
             if t:
                 with store.read() as tx:
-                    items = untold(tx, store.project.config, name, t)
+                    items = untold(tx, store.project.config, name, t, closures=closures)
                 return terminal_line(t) if items else f"{name}: told already"
         problem = herdr.problem()
         if problem:
@@ -685,7 +710,7 @@ def _wake(store: Store, name: str, open_it: bool) -> str:
             return open_session(store, name, items)
         status, s = _status(store, s, pane, info)
         with store.read() as tx:
-            items = untold(tx, store.project.config, name, s)
+            items = untold(tx, store.project.config, name, s, closures=closures)
             typed = still_typed(tx, name, items)
         if status == "blocked":
             if name == "coordinator":
@@ -696,7 +721,9 @@ def _wake(store: Store, name: str, open_it: bool) -> str:
         if not items:
             return f"{name}: told already"
         if status in ("working", "unknown"):
-            return f"{name} is working: its Stop hook hands it {len(items)} new item(s) when it ends its turn"
+            n = len(inbox.work(items))
+            return (f"{name} is working: its Stop hook hands it {n} new item(s) when it ends its turn" if n else
+                    f"{name} is working: its session closing instructions are in rl inbox")
         if name in TALKS_WITH_USER and user_talking(store, s):
             who = "the coordinator" if name == "coordinator" else "the tree builder"
             return f"the user is talking to {who}: it gets the news when the user speaks next or when it ends its turn"
@@ -708,7 +735,8 @@ def _wake(store: Store, name: str, open_it: bool) -> str:
             sent = typed[:FIRST_ITEMS]  # that is answered now): what this wake brings comes with who it is and its pack,
             why = type_items(store, s, pane, sent, first_prompt(store, name, typed))  # once (design 12-01, B4)
         else:
-            why = type_items(store, s, pane, typed)
+            shown = [i for n, i in enumerate(typed) if n < SHOWN or i.type != "close-session"]
+            why = type_items(store, s, pane, shown, notice_text(typed))
         if why is None:
             return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in sent)
         return f"{name}: {why}" if delivered(why) else f"could not notify {name}: {why}; it sees the items in rl inbox"
@@ -716,13 +744,16 @@ def _wake(store: Store, name: str, open_it: bool) -> str:
         return f"could not notify {name}: {exc.message[:300]}; remedy: rl session open {name} or rl resume"
 
 
-def wake_all(store: Store, names: list[str]) -> list[str]:
+def wake_all(store: Store, names: list[str], closures: list[inbox.Item] | None = None) -> list[str]:
     """wake for each recipient once, in order (the coordinator last: what the others do may be news to it)."""
     seen = list(dict.fromkeys(n for n in names if n))
     seen.sort(key=lambda n: n == "coordinator")
     if seen:
         gitops.warm(store)
-    return [wake(store, n) for n in seen]
+    keys: dict[str, set[str]] = {}
+    for item in closures or ():
+        keys.setdefault(item.to, set()).add(item.key())
+    return [wake(store, n, closures=frozenset(keys.get(n, ()))) for n in seen]
 
 
 # -- opening and closing -----------------------------------------------------------------------------------------
@@ -743,19 +774,17 @@ def latest_row(tx: Tx, name: str) -> dict | None:
     return rows[-1] if rows else None
 
 
-def agent_gone_last(tx: Tx, name: str) -> bool:
-    """The session's last record ended because its agent was gone (the observer or a command found it so), and nothing
-    opened it since: the conversation that was told its items is not there to act on them."""
+def delivery_lost(tx: Tx, name: str) -> bool:
+    """A vanished or reclaimed pane may have received work that now needs to reach a successor."""
     closed = tx.events("session.closed", name)
     opened = tx.events("session.opened", name)
-    return bool(closed) and closed[-1].get("summary") == GONE and (not opened or opened[-1]["seq"] < closed[-1]["seq"])
+    return bool(closed) and closed[-1].get("summary") in (GONE, DELEGATED_CLOSE) and (
+        not opened or opened[-1]["seq"] < closed[-1]["seq"])
 
 
 def undelivered(tx: Tx, config: dict, name: str) -> list[inbox.Item]:
-    """The work items of a session that has none open, not told to its last one. A last one whose agent was gone was
-    told nothing that counts: a conversation that is not there took none of it up, so everything that waits is
-    undelivered (design 2026-12-01, B1)."""
-    told = {} if agent_gone_last(tx, name) else (latest_row(tx, name) or {}).get("told") or {}
+    """Work that should reach the next session, including work received during the last pane's retirement."""
+    told = {} if delivery_lost(tx, name) else (latest_row(tx, name) or {}).get("told") or {}
     return [i for i in inbox.has_work(inbox.for_recipient(tx, config, name)) if not i.told_in(told)]
 
 
@@ -890,7 +919,7 @@ def deliver_first(store: Store, name: str) -> str | None:
     return type_items(store, s, pane, items[:FIRST_ITEMS], first_prompt(store, name, items))
 
 
-def close(store: Store, name: str, why: str, force: bool = False) -> str:
+def close(store: Store, name: str, why: str, force: bool = False, expect: str | None = None) -> str:
     """Close a session with its tab, only while its agent is seen idle or done, or is gone (force: whatever it does;
     rl session close --force). Its live agent is looked up by name first, so a stale pane id does not make a working
     agent look gone. When herdr cannot answer, the record stays open."""
@@ -898,12 +927,18 @@ def close(store: Store, name: str, why: str, force: bool = False) -> str:
         s = open_record(tx, name)
     if s is None:
         return f"{name}: not open"
+    recorded_why = DELEGATED_CLOSE if expect is not None else why
+    if expect is not None:
+        if s["id"] != expect:
+            return f"{name}: left open (session changed from {expect} to {s['id']})"
+        if not _can_close_delegation(store, s):
+            return f"{name}: left open (its delegated work is still open or it has other work)"
     if s.get("terminal"):
         if terminal_alive(s) and not force:
             return f"{name}: left open (it runs in a terminal); quit it there, or rl session close {name} --force"
         with store.write() as tx:
             tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
-            tx.event("session.closed", name, why)
+            tx.event("session.closed", name, recorded_why)
             left = _work_left(tx, name)
         return f"{name}: closed ({why}){left}"
     try:
@@ -911,19 +946,34 @@ def close(store: Store, name: str, why: str, force: bool = False) -> str:
         if info is None:  # its pane id may have gone stale while its agent lives on in its tab
             again = rebind(store, name)
             if again is not None:
+                if expect is not None and again["id"] != expect:
+                    return f"{name}: left open (session changed from {expect} to {again['id']})"
                 s = again
                 pane, info = launch.bound(store, s)
-        status = (info or {}).get("agent_status") or ("gone" if info is None else "unknown")
-        if status not in ("idle", "done", "gone") and not force:  # only an agent seen at rest is closed
-            return f"{name}: left open ({status}); rl session close {name} when it is idle"
+        status = closing_status(s, pane, info) if expect is not None else (
+            (info or {}).get("agent_status") or ("gone" if info is None else "unknown"))
+        safe = ("idle", "done") if expect is not None else ("idle", "done", "gone")
+        if status not in safe and not force:
+            return (f"{name}: left open ({status}); see rl inbox for the closing instruction" if expect is not None else
+                    f"{name}: left open ({status}); rl session close {name} when it is idle")
         tab = launch.own_tab(store, s)
+        if expect is not None:
+            if not tab:
+                return f"{name}: left open (its tab could not be identified)"
+            bound_pane, live = launch.bound(store, s)
+            if closing_status(s, bound_pane, live) not in ("idle", "done") or live.get("tab_id") != tab:
+                return f"{name}: left open (no longer seen idle); see rl inbox for the closing instruction"
+            if not _can_close_delegation(store, s):
+                return f"{name}: left open (its session or work changed)"
         if tab:
             herdr.call("tab", "close", tab, timeout=30)
     except RLError as exc:
         return f"{name}: not closed ({exc.message[:200]})"
     with store.write() as tx:
+        if tx.require(s["id"], "Session")["status"] != "open":
+            return f"{name}: its session record already ended"
         tx.update(s["id"], {"status": "ended", "ended_at": now_utc()})
-        tx.event("session.closed", name, why)
+        tx.event("session.closed", name, recorded_why)
         left = _work_left(tx, name)
     return f"{name}: closed ({why}){left}"
 
@@ -937,40 +987,23 @@ def _work_left(tx: Tx, name: str) -> str:
             "it to do")
 
 
-def ending_task(tx: Tx, tid: str) -> list[str]:
-    """The sessions whose work ends with a task (3.3): its researcher and the reviewers of its rounds; for a
-    hypothesis or phase task also its scientist and the sessions of the tasks under it and of its advice."""
-    task = tx.get(tid, "Task")
-    if task is None:
-        return []
-    # its researcher, unless it holds a follow-up that is still open (roles.task_of): that work is its own still
-    names = [n for n in dict.fromkeys([f"researcher-{tid}", task.get("holder") or ""])
-             if n.startswith("researcher-") and finished(tx, n)]
-    names += [f"reviewer-{r['id']}" for r in tx.all("Ticket", task_id=tid) if r["kind"] == "review"]
-    if task["kind"] in ("hypothesis", "phase", "tree"):
-        if finished(tx, scientist_of(task)):  # a scientist on another task of its hypothesis keeps working
-            names.append(scientist_of(task))
-        for e in tx.inc(tid, "part_of"):
-            names += ending_task(tx, e["id"])
-        names += [f"advisor-{a['id']}" for a in tx.all("Ticket", task_id=tid) if a["kind"] == "advice"]
-    elif task["kind"] == "prep" and task.get("scientist_session"):
-        names.append(task["scientist_session"])
-    return names
+def _can_close_delegation(store: Store, s: dict) -> bool:
+    with store.read() as tx:
+        return any(i.type == "close-session" and i.extra["rev"] == s["id"]
+                   for i in inbox.all_items(tx, store.project.config))
 
 
-def close_for_task(store: Store, tid: str) -> list[str]:
-    """Close the idle sessions whose work ended with the task; the open ones only (nothing is said of the rest)."""
-    if herdr.problem():
+def handoff_closures(store: Store, task_ids: list[str], review_id: str | None) -> list[inbox.Item]:
+    """Closing instructions for the delegations ended by this handoff."""
+    if not task_ids and not review_id:
         return []
     with store.read() as tx:
-        names = [n for n in dict.fromkeys(ending_task(tx, tid)) if open_record(tx, n)]
-    out = []
-    for n in names:
-        try:
-            out.append(close(store, n, f"{tid} ended"))
-        except RLError as exc:
-            out.append(f"{n}: not closed ({exc.message[:200]})")
-    return out
+        subjects = set(task_ids)
+        if review_id:
+            subjects.add(review_id)
+        for tid in task_ids:
+            subjects.update(r["id"] for r in tx.all("Ticket", task_id=tid) if r["kind"] == "review")
+        return [i for i in inbox.all_items(tx, store.project.config) if i.type == "close-session" and i.subject in subjects]
 
 
 def ensure_coordinator(store: Store) -> str:
