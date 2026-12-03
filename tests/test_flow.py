@@ -20,7 +20,9 @@ def test_the_tree_is_built_first_and_its_hypothesis_task_goes_to_its_scientist_a
     c = "coordinator"
     assert types(project, c) == ["build-tree"]
     flow.tree(project, rl)
-    assert types(project, c) == ["tree-recorded"]  # the tree is recorded: the coordinator schedules it
+    assert set(types(project, c)) == {"tree-recorded", "tree-approval", "tree-repository"}
+    ok(rl("tree", "receive", "D-0001", who=c))
+    assert "tree-approval" not in types(project, c)
     ok(rl("phase", "create", "--title", "Phase 1", who=c))
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope",
           "about 1 cpu·h", "--reason", "only one", "--phase", "PH-0001", who=c))

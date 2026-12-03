@@ -70,7 +70,7 @@ def test_dispatch_wait_survives_restore_and_older_tasks_keep_no_wait(tmp_path, r
             older.setattr(module, "SCHEMA_VERSION", 9)
         snapshot.restore(str(FROZEN / "schema-9"), str(old))
     code, out, err = rl("--project", old, "upgrade")
-    assert code == 0 and "from format 9 to 10 in place" in out, err
+    assert code == 0 and "from format 9 to 11 in place" in out, err
     with Store(find_project(str(old)), "test").read() as tx:
         assert tx.meta()["schema_version"] == schema.SCHEMA_VERSION
         assert not any(t.get("dispatch_wait_on") for t in tx.all("Task"))
@@ -113,7 +113,7 @@ def test_a_project_written_by_a_newer_plugin_is_read_but_not_written(tmp_path, r
 
 def test_a_later_format_upgrades_the_frozen_project_in_place_with_a_copy(tmp_path, rl, monkeypatch):
     """A stand-in for the next record format: its migration runs once, under the lock, with a backup."""
-    root, _ = restored(LATEST, tmp_path, monkeypatch)
+    root, data = restored(LATEST, tmp_path, monkeypatch)
     nxt = schema.SCHEMA_VERSION + 1
     for module in (schema, store_mod, upgrade, snapshot):
         monkeypatch.setattr(module, "SCHEMA_VERSION", nxt, raising=False)
@@ -131,7 +131,7 @@ def test_a_later_format_upgrades_the_frozen_project_in_place_with_a_copy(tmp_pat
         assert tx.meta()["schema_version"] == nxt
         events = [e["summary"] for e in tx.all("Event")
                   if e["type"] == "project.upgrade" and f"schema {nxt - 1} -> {nxt}" in e["summary"]]
-    assert len(events) == 1 and "1 hypothesis(es) looked at" in events[0]
+    assert len(events) == 1 and f"{len(data['nodes']['Hypothesis'])} hypothesis(es) looked at" in events[0]
     assert rl("upgrade")[0] == 0  # nothing more to do the second time
     with Store(find_project(), "test").read() as tx:
         assert len([e for e in tx.all("Event") if e["type"] == "project.upgrade"

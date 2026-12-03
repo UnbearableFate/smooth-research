@@ -321,6 +321,20 @@ EXECUTING = ("queued", "running", "unknown")  # what an attempt waits on an exec
 # rl has seen no submission (it may have been submitted: submitting and observing are two steps), so it holds nobody
 
 
+def attempt_status(attempt: dict) -> str:
+    state = attempt["execution_state"]
+    if state == "unknown":
+        return "status unknown"
+    end = attempt.get("expected_end")
+    if state == "running" and end:
+        try:
+            shown = parse_time(end).astimezone(timezone.utc)
+        except RLError:
+            return state
+        return f"running (expected end {shown:%Y-%m-%d %H:%M} UTC)"
+    return state
+
+
 def executing(att: dict) -> bool:
     """The attempt is with an executor as far as the records know (design 2026-12-01, C2): the one definition of a wait on
     a job, for the rules, the doctor's check, rl status and the page."""

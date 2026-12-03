@@ -170,10 +170,11 @@ def _remind(store: Store, s: dict, pane: str, status: str, screen: str, items: l
         return f"{name}: its usage limit has passed; not reminded (it is {status} or at a dialog)"
     if name in TALKS_WITH_USER and sessions.user_talking(store, s):
         return f"{name}: its usage limit has passed; not reminded (the user talks to it)"
-    text = sessions.notice_text(items, " — your usage limit has passed: these still wait on you.")
-    why = sessions.type_items(store, s, pane, items, text, tell=False, count=False)
+    delivery = sessions.type_items(store, s, pane, items, reminder="usage",
+                                   tail=" — your usage limit has passed: these still wait on you.")
+    why = delivery.issue
     if why is None:
-        return f"{name}: its usage limit has passed; reminded of {len(items)} item(s)"
+        return f"{name}: its usage limit has passed; reminded of {len(delivery.shown)} item(s)"
     return f"{name}: its usage limit has passed; reminder {why}" if sessions.delivered(why) else \
         f"{name}: its usage limit has passed; not reminded ({why})"
 
@@ -277,8 +278,8 @@ def health(store: Store, opened: list[dict], by_to: dict[str, list[inbox.Item]],
         return [line + " (the coordinator is busy; rl status shows it)"]
     if sessions.user_talking(store, coord):
         return [line + " (the user talks to the coordinator; rl status shows it)"]
-    why = sessions.type_items(store, coord, pane, [], f"{sessions.NOTICE} {line}. Free space before jobs fail (rl "
-                              "status shows the disks).", tell=False, count=False)
+    why = sessions.type_items(store, coord, pane, [], text=f"{sessions.NOTICE} {line}. Free space before jobs fail (rl "
+                              "status shows the disks).").issue
     if why is None:
         return [line + " (told the coordinator)"]
     return [line + (f" (the coordinator was {why})" if sessions.delivered(why) else f" (not told: {why})")]

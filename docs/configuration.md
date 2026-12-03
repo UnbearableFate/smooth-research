@@ -85,7 +85,7 @@ compute:
 - 入口 `manual` 仍能解析，但打开会话时跳过它。
 - `@effort` 传给 Claude 的 `--effort`、Codex 的 `model_reasoning_effort` 或 pi 的 `--thinking`。
 
-打开会话时选一次模型：按顺序取第一个可用的条目，即不是 `manual`、命令（`claude`、`codex`、`pi`）在 PATH 上的条目；所在宿主订阅额度低的条目排到最后（见“订阅额度”，所有角色都一样）。接着上次的宿主对话重新打开时，上次的条目还在列表里、还能用，就用它。一个都没有时不开会话，命令的输出说明原因。会话打开时用的条目记在会话记录上；开着的会话不换模型，改了配置只影响之后打开的会话。rl 自己不调用任何模型。
+每次打开或重开会话，按 `models.<角色>` 的顺序取第一个可用条目。跳过 `manual` 和命令不在 PATH 上的条目，订阅额度偏低的宿主排到最后（见“订阅额度”）。选定后，如果最近一次启动的宿主对话已有 ID，且宿主、模型、`effort` 和工作目录都匹配，就接续它。其余情况开新对话，由启动提示引导读取 `rl pack` 和 `rl inbox`。一个条目都用不了时，命令说明原因。实际所用条目记在会话记录上。运行中的会话继续使用当前模型，配置更新在下一次打开时生效。
 
 `models.tree` 是建树者（会话 `tree-builder`，角色 `tree`）的模型列表，默认是每个宿主家族最好的模型、effort 为 xhigh，选法和其他角色一样；出了更好的模型就改这里。
 
@@ -104,7 +104,7 @@ compute:
 1. 还没有假设时，协调者的待办有一项 `build-tree`：运行 `rl tree open [--from <文档>...] [--note "<用户的话>"]`，在新的 herdr 标签页里打开建树者（`tree-builder`，`models.tree` 的模型），并把它的标签页切到前面。用户在 `rl start --plan plan.md --prompt "<要求>"` 里写的要求，已经记在建树请求里（记录在 Meta 的 `tree_requests`），建树者原话照读。不在 herdr 里时照样记下，`rl session open tree-builder --print` 打印手动启动的命令。
 2. 建树者运行 `rl tree prompt`（要读的文档依次取 `--from`、请求里的文档、`docs/plan.md`，带着用户的原话），写 `research/tree-draft/tree.yaml` 和 `constraints.md`，用 `rl tree check` 检查格式（只报告，不记录；每个节点一行：key、kind、标题、档位、cost、parent；档位在约束草稿里没有上限时给警告）。已经有草稿时，它的待办改为 `tree-draft`：和用户过草稿。
 3. 建树者运行 `rl view`，研究页把草稿画出来（标明是草稿），用户在页面上看全文，在建树者的窗格里直接和它对话；要改就告诉它，草稿改多少次都行。用户在建树者窗格里刚说过话时，命令和观察者不往里打字（和协调者一样，见 `agents.user_quiet_minutes`）。
-4. 用户批准后，建树者运行 `rl tree record --approval "<用户原话>"`，一次记下：假设、存疑标记（`rl hypothesis keep|drop` 由用户决定）、一条路线决定和用户的批准，然后删掉草稿，并通知协调者（待办 `tree-recorded`：去排期，用户谈完后 `rl session close tree-builder`）。它不建任务：假设下面的工作由它的科学家在动手的时候开（旧草稿里的 `prep` 随草稿封存，只作说明）。不带 `--approval` 照样记下，标记 `unapproved`。
+4. 用户批准后，建树者用 `rl tree record --approval "<用户原话>"` 登记假设、存疑标记、路线和批准。原位修订可用 `rl tree complete --request N --route D-x --approval RQ-x --constraints DOC-x@N` 结清已有记录。协调者收到 `tree-approval` 后执行 `rl tree receive D-x` 接手，建树者空闲时关闭对应会话。协调者按 inbox 中具体假设的派发建议安排任务。未获批准的草稿可以登记为 `unapproved`，待用户核对。旧草稿的 `prep` 随草稿封存。
 5. 批准建树就是批准检验这些假设，放行它们的假设任务不再另要批准。以后科学家加的新假设（裁决引出的问题，或带门槛、档位更高的下一阶段），协调者直接排期、放行；只有累计用量加上已分配的档位会超出 `docs/constraints.md` 里的项目总预算时，才先问用户；没有总预算时，新节点的档位按未定处理，开始前由用户给定（`rl request --kind approval --task T-x ..`，答复用 `rl request answer RQ-x --by user --approve|--change --text "<原话>"`）。
 
 ### 会话
@@ -289,6 +289,7 @@ compute:
 
 - 登录节点只做控制工作。编辑、研究记录、有限的检查和小的源码快照可以在登录侧进行；实验程序、测试、构建、分析都通过执行器到计算 allocation。作业 MCP 不可用时报告缺少工具，不在本地回退。插件不是 shell 沙箱，也不自己验证或创建 allocation。
 - 共享目录不走网络。`rl compute steps` 打印从本机项目仓库建 detached worktree 的脚本，源码取自 attempt 登记的那个提交。结果直接从共享目录导入，manifest 里 artifact 的 `path` 用共享目录的绝对路径（相对路径按研究项目根目录解释）。
+- 原始实验产物由实验执行者列在结果 manifest 的 `artifacts` 中，每项写明本地或共享文件的绝对 `path`，或远程资源的 `uri`。交付时用 `rl question --to <scientist> --on RES-x --text ..` 向负责验收的科学家提交处置问题，可用 `--ref` 一起引用其他结果。`rl task check` 和展开交付待办会显示清单。科学家用 `rl reply` 记录删除或保留的决定。实验数据记录后，大型产物（如 checkpoint）原则上删除，每个保留项都注明地址和明确的后续用途。实验执行者在作业结束后落实决定。科学家自己执行的实验由协调者决定。取消任务留下的文件也按此交接。
 - 远程只跑暂存的提交。远程的 run 执行一个完整提交的只读暂存 `<workspace>/src/<commit>`：从 `repo.git`（共享目录上是项目仓库）建的 detached worktree，包含初始化到登记版本的子模块，文件对谁都不可写。暂存脚本在主机上执行，在 `src/.stage.lock` 下判断：已经暂存且检查通过就复用，没有标记的已有目录一律保留待查，中断留下的 `.staging` 标记由下一次暂存或删除接着做；拉取或子模块失败时脚本失败，不改用别的来源。同一个提交的 attempt 共用一份，每个在 `<src>.users/<项目 id>-<ATT>` 记下自己在用（没有 attempt 的手工暂存用 `manual-<时间>-<pid>`，脚本打印它自己的释放命令）；两个项目（各自的仓库）从同一个提交开始时用同一份，暂存按内容判断（提交、干净、只读），不看是哪个仓库登记的；前提是两边的 git 配置会把这个提交检出成同样的文件：配置了不同的 smudge/clean filter 的两个仓库不要共用一个 workspace；最后一个用完删除时，忘掉它自己的仓库里和创建这个暂存的仓库里（记在 `<src>.repo` 里）指向这个路径的那条登记，锁定的登记不动；暂存时不忘掉任何登记（路径暂时看不到时，别的作业还在用它）；作业包装在启动程序前再检查一次，不通过就以非零退出、不运行；作业结束时 `trap` 删掉自己的占用。启动步骤设 `PYTHONDONTWRITEBYTECODE=1`，Python 环境放在暂存之外。
 - 删除暂存。记录里一个暂存的 attempt 都已结束并处置（结果导入、测试记下或 `rl run handled`）之后，`rl run import-result`、对已结束 attempt 的 `rl run handled` 和 `rl task test --record` 打印删除脚本：在执行时、锁下判断，还有占用就保留，否则按 inode 认定是 rl 建的目录，移到旁边、`chmod -R u+w`、清空，只忘掉 git 里指向这个路径的那一条登记（不用普通的 `git worktree prune`：它会删掉暂时不在原位的别的登记；带子模块的 worktree `git worktree remove` 也会拒绝）。取不到 `flock` 时脚本在动手前停下、什么也不删；一个地点的几个暂存放在一个脚本里，各自在自己的子 shell 里按原有的失败行为运行，其中一个失败就说明并接着做下一个，整组以非零退出。打印过的旧脚本过后再执行也安全。`rl compute steps --cleanup [<资源>]`（只读）列出记录里所有暂存，对可删的给出脚本和被硬杀的作业留下的占用的释放命令（确认作业已不在再执行）。显式 archive 的快照和旧 attempt 的快照没有占用记录，只打印路径和 `rm` 命令。`rl status` 列出 “staged sources no attempt uses”。
 - 共享目录上的测试作业（`compute.tests: job`）：被测提交就是任务 worktree 的 HEAD 时，作业直接在任务 worktree 里跑（layout `task-worktree`）。包装在开始和结束各检查一次 HEAD 和未提交的修改，写 `<run_dir>/source_check.start` 和 `.end`；`rl task test --record` 读这两个文件记进测试条目：都 `ok` 为 `ok`，有 `mismatch` 时照常记下但不计入任何提交，读不到为 `unverified`（计入，留标记 `source-unverified`，文件出现后再执行同一命令补上）。只抽查两个时刻；需要隔离、或被测提交不是 HEAD 时，按暂存 worktree 跑。

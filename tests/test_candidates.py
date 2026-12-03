@@ -98,9 +98,9 @@ def test_a_deferred_or_dropped_candidate_is_nobodys(project, rl):
 
 
 @pytest.mark.parametrize("draft, fragment", [
-    (flow.DRAFT, "the coordinator schedules its hypotheses now"),
-    (COMPETING, "no hypothesis is active: the coordinator chooses which candidate to test"),
-    (DOUBTED, "wait for the user's decision on the doubt"),
+    (flow.DRAFT, "tree-recorded"),
+    (COMPETING, "candidate-ready"),
+    (DOUBTED, "candidate-doubt"),
 ])
 def test_the_tree_builder_is_told_what_is_true_of_who_schedules(project, rl, draft, fragment):
     path = tree_draft.draft_path(project.project)
@@ -110,5 +110,6 @@ def test_the_tree_builder_is_told_what_is_true_of_who_schedules(project, rl, dra
     ok(rl("tree", "check", who="tree-builder"))
     code, out, err = rl("--json", "tree", "record", "--approval", "approve", who="tree-builder")
     assert code == 0, err
-    [line] = json.loads(out)["next"][-1:]
-    assert fragment in line and "your work is done" in line
+    assert any("you may end your turn" in line for line in json.loads(out)["next"])
+    who = "user" if fragment == "candidate-doubt" else C
+    assert fragment in flow.types(project, who)

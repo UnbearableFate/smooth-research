@@ -456,7 +456,7 @@ def test_an_interrupted_same_engine_upgrade_already_points_sessions_at_the_new_l
     backups = list(project.state_dir.glob("backups/schema-9-*"))
     assert len(backups) == 1
     assert json.loads((backups[0] / "backup.json").read_text())["pin"] == old
-    assert len([e for e in events(root, "project.upgrade") if "schema 9 -> 10" in e["summary"]]) == 1
+    assert len([e for e in events(root, "project.upgrade") if f"schema 9 -> {schema.SCHEMA_VERSION}" in e["summary"]]) == 1
 
 
 def test_a_write_made_after_the_backup_is_in_the_backup_the_switch_ends_with(tmp_path, old_engine):

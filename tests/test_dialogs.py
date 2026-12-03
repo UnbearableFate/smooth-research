@@ -175,20 +175,17 @@ def test_an_answer_clears_only_its_own_dialog_not_a_newer_one_the_observer_noted
 # -- B6 --------------------------------------------------------------------------------------------------------------------
 
 
-def test_the_entry_of_its_earlier_conversation_is_kept_unless_its_host_is_at_its_limit_and_another_is_not(
-        project, monkeypatch):
+def test_model_selection_keeps_config_order_within_each_quota_group(project, monkeypatch):
     from smooth_research import usage
     monkeypatch.setattr(sessions.adapters, "available", lambda entry: None)
     role = "scientist"
-    first, second = [str(e) for e in sessions.usable_entries(project.project.config, role)][:2]
+    first, second = sessions.usable_entries(project.project.config, role)[:2]
     monkeypatch.setattr(usage, "low_hosts", lambda store: {})
-    assert str(sessions.choose_entry(project, role, prefer=second)) == second  # the earlier conversation's, as before
-    low_host = sessions.usable_entries(project.project.config, role)[1].entry
-    monkeypatch.setattr(usage, "low_hosts", lambda store: {low_host: 5})
-    assert str(sessions.choose_entry(project, role, prefer=second)) == first  # its host is at its limit: the other one
-    monkeypatch.setattr(usage, "low_hosts", lambda store: {e.entry: 5 for e in sessions.usable_entries(
-        project.project.config, role)})
-    assert str(sessions.choose_entry(project, role, prefer=second)) == second  # every host is: the preferred one, still one
+    assert sessions.choose_entry(project, role) == first
+    monkeypatch.setattr(usage, "low_hosts", lambda store: {first.entry: 5})
+    assert sessions.choose_entry(project, role) == second
+    monkeypatch.setattr(usage, "low_hosts", lambda store: {first.entry: 5, second.entry: 5})
+    assert sessions.choose_entry(project, role) == first
 
 
 def test_an_agent_start_that_reports_no_host_session_does_not_clear_the_one_on_the_record(project, rl, fake, monkeypatch):

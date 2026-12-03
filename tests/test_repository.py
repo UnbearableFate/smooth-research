@@ -79,12 +79,12 @@ def test_the_item_after_the_approval_names_the_repository_until_something_says_i
                                                                                             monkeypatch):
     with_gh(tmp_path, monkeypatch)
     flow.tree(project, rl)
-    item = coordinators_item(project)
-    assert item.cmd.startswith("rl compute repo; rl task create") and "GitHub repository" in item.ask
+    [repo] = [i for i in flow.items(project, C) if i.type == "tree-repository"]
+    assert repo.cmd == "rl compute repo" and "GitHub repository" in repo.ask
+    first = coordinators_item(project)
     ok(rl("compute", "repo", who=C))
-    item = coordinators_item(project)
-    assert "repo" not in item.cmd.split(";")[0] and "GitHub" not in item.ask
-    assert item.cmd.startswith("rl task create")  # the item itself stays until a task is made
+    assert "tree-repository" not in flow.types(project, C)
+    assert coordinators_item(project).key() == first.key()
 
 
 def test_with_none_the_item_never_names_the_repository(project, rl):

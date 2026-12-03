@@ -5,6 +5,7 @@ import os
 import pytest
 
 from smooth_research import adapters, sessions
+from smooth_research.util import RLError
 
 
 def ok(result) -> str:
@@ -75,6 +76,39 @@ def test_a_terminal_coordinator_whose_process_is_gone_is_ended(project, rl, exec
     with pytest.raises(Exec):
         sessions.exec_coordinator(project)
     assert "--resume" in execs[1][1]
+
+
+def test_terminal_reopen_does_not_resume_an_older_conversation_when_the_last_started_without_an_id(project, execs):
+    first, second = project.project.config["models"]["coordinator"][:2]
+    for chosen, other in ((first, second), (second, first), (first, second)):
+        project.project.config["models"]["coordinator"] = [chosen, other]
+        with pytest.raises(Exec):
+            sessions.exec_coordinator(project)
+        with project.read() as tx:
+            row = sessions.open_record(tx, "coordinator")
+        assert row["entry"] == chosen
+        if chosen == second:  # Codex's session id normally arrives via a hook, which the fake exec never runs
+            assert not row.get("host_session_id")
+        sessions.close(project, "coordinator", "by hand", force=True)
+    before, after = execs[0][1], execs[-1][1]
+    assert "--resume" not in after
+    assert after[after.index("--session-id") + 1] != before[before.index("--session-id") + 1]
+
+
+def test_a_terminal_preflight_failure_leaves_no_conversation_to_resume(project, execs, monkeypatch):
+    def locked(*args):
+        raise RLError("LOCKED", "the research store stayed busy")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(sessions.inbox, "for_recipient", locked)
+        with pytest.raises(RLError, match="the research store stayed busy"):
+            sessions.exec_coordinator(project)
+    assert not execs
+    with project.read() as tx:
+        assert not tx.all("Session", name="coordinator")
+    with pytest.raises(Exec):
+        sessions.exec_coordinator(project)
+    assert "--session-id" in execs[0][1] and "--resume" not in execs[0][1]
 
 
 # -- the commit rl start makes (design 12-01, H1) ---------------------------------------------------------------

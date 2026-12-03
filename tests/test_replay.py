@@ -42,6 +42,7 @@ def all_flags(store) -> list[str]:
 def released(store, rl) -> None:
     """The tree of one hypothesis recorded and its hypothesis task T-0001 released to scientist-H1."""
     flow.tree(store, rl)
+    ok(rl("tree", "receive", "D-0001", who=C))
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope",
           "about 50 node·h", "--reason", "the main claim", who=C))
     ok(rl("task", "release", "T-0001", who=C))
@@ -136,7 +137,7 @@ def test_better_muon_draft_with_prep_and_a_pilot_records_no_task_and_opens_nothi
     flow.tree_draft.constraints_draft(project.project).write_text(flow.CONSTRAINTS, encoding="utf-8")
     out = ok(rl("tree", "record", "--approval", "go ahead", who=C))
     assert "warning: prep: no tasks are made from it" in out
-    assert "usually release one hypothesis task" in out and "rl task release" not in out.split("usually")[0]
+    assert "rl tree receive D-0001" in out and "rl task release" not in out
     with project.read() as tx:
         assert tx.all("Task") == [] and len(tx.all("Hypothesis")) == 5
     assert opened(project) == {} and fake.prompts == []
@@ -226,7 +227,7 @@ def test_a_researcher_that_finds_a_missing_prerequisite_records_it_and_nobody_is
     [card] = flow.items(project, "researcher-T-0003")
     assert card.type == "task-card" and "T-0002 is accepted and not in the branch: merge the mainline" in card.note
     pane = opened(project)["researcher-T-0003"]["herdr_pane"]
-    assert any(p == pane and "merge the mainline" in text for p, text in fake.prompts[before:])
+    assert any(p == pane and "check rl inbox" in text for p, text in fake.prompts[before:])
     assert all_flags(project) == []
 
 

@@ -46,6 +46,18 @@ def test_the_observer_opens_a_session_whose_work_did_not_reach_it(project, rl, f
     assert _starts(fake) == n + 1  # once
 
 
+def test_the_observer_reopens_with_the_new_config_order(project, rl, fake, monkeypatch, old):
+    _undelivered_question(project, rl, fake, monkeypatch)
+    entries = project.project.config["models"]["scientist"]
+    project.project.config["models"]["scientist"] = entries[::-1]
+    done = watch.beat(project)["actions"]
+    assert any("opened by the observer" in line for line in done)
+    row = opened(project)[S]
+    assert row["entry"] == entries[-1]
+    assert "resume" not in fake.agents[row["herdr_pane"]]["args"]
+    assert "which arm first?" in fake.prompts[-1][1]
+
+
 def test_not_before_two_beats(project, rl, fake, monkeypatch):
     _undelivered_question(project, rl, fake, monkeypatch)
     n = _starts(fake)
@@ -104,7 +116,7 @@ def test_a_failing_opening_waits_ten_minutes_and_stops_no_one_else(project, rl, 
     _undelivered_question(project, rl, fake, monkeypatch)
     monkeypatch.setattr(watch, "_open_failed", {})
     real = sessions.choose_entry
-    monkeypatch.setattr(sessions, "choose_entry", lambda store, role, prefer=None: None)
+    monkeypatch.setattr(sessions, "choose_entry", lambda store, role: None)
     out = watch.beat(project)["actions"]
     assert any("could not open" in o for o in out)
     monkeypatch.setattr(sessions, "choose_entry", real)
@@ -135,13 +147,17 @@ def test_a_confirmed_prompt_whose_record_cannot_be_written_is_not_typed_again(pr
     real = sessions.settle
 
     def busy(store, write, budget=0.2):
-        if getattr(write, "__name__", "") in ("write", "noted"):
-            return False  # the store stays busy for the notice's writes
+        if getattr(write, "__name__", "") == "finish":
+            return False  # the store stays busy after Herdr accepts the prompt
         return real(store, write, budget)
     monkeypatch.setattr(sessions, "settle", busy)
+    fake.without_receipt.add(opened(project)[S]["herdr_pane"])
     n = len(fake.prompts)
     out = ok(rl("question", "--to", S, "--on", "T-0001", "--text", "which arm first?", who="coordinator"))
-    assert "could not be written" in out and len(fake.prompts) == n + 1
+    assert "delivery record is pending" in out and len(fake.prompts) == n + 1
+    watch.beat(project)
+    sessions.wake(project, S)
+    assert len(fake.prompts) == n + 1
 
 
 def test_a_started_pane_whose_binding_cannot_be_written_is_not_started_again(project, rl, fake, monkeypatch):
@@ -169,8 +185,8 @@ def test_a_store_busy_before_the_pane_starts_starts_nothing(project, rl, fake, m
     sessions.live(project, S)
     real = sessions.choose_entry
 
-    def busy(store, role, prefer=None):  # the opening's first write would come next; the store refuses it
-        entry = real(store, role, prefer)
+    def busy(store, role):  # the opening's first write would come next; the store refuses it
+        entry = real(store, role)
         monkeypatch.setattr(type(store), "write", _refusing)
         return entry
     monkeypatch.setattr(sessions, "choose_entry", busy)

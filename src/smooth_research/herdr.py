@@ -53,14 +53,11 @@ def call(*args: str, timeout: int = 90) -> dict:
 
 
 def submit(target: str, text: str, timeout_ms: int = SUBMIT_MS) -> tuple[str, str | None]:
-    """Type a prompt (not a slash command) and wait until the agent shows it took it: ("delivered", None) when herdr
-    saw it working or at a dialog afterwards; ("refused", why) when nothing was typed (a dialog was open, or no
-    agent answers); ("unconfirmed", why) when it was typed but herdr saw no reaction (stalled, timed out, another
-    error). An agent that was already working matches at once: whoever needs more checks its log."""
+    """Submit a prompt and report what Herdr observed. Activity alone cannot identify the prompt it consumed."""
     try:
         call("agent", "prompt", target, text, "--wait", "--until", "working", "--until", "blocked", "--timeout",
              str(timeout_ms), timeout=timeout_ms // 1000 + 30)
-        return "delivered", None
+        return "observed", None
     except RLError as exc:
         code = exc.details.get("herdr_code")
         if code == "agent_blocked":
@@ -72,7 +69,7 @@ def submit(target: str, text: str, timeout_ms: int = SUBMIT_MS) -> tuple[str, st
             return "unconfirmed", "herdr saw no working state after it"
         if code == "timeout":
             return "unconfirmed", f"herdr saw no working state within {timeout_ms // 1000}s"
-        return "unconfirmed", exc.message
+        return "unknown", exc.message
 
 
 def prompt(target: str, text: str, wait_ms: int | None = None) -> str | None:

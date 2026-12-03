@@ -576,10 +576,14 @@ def test_differing_copies_of_an_artifact_are_ambiguous_and_doctor_reads_the_file
             return tx.require(out["result"])
     res = imported(1, {"path": rel})
     assert res["verification"][0]["check"] == "ambiguous_locally" and res["usable"] is False
+    check = ok(rl("task", "check", "T-0002"))
+    assert f"{res['id']} path: {rel} (location unresolved: copies differed at import)" in check
     res = imported(2, {"path": rel, "digest": digest_file(wt / rel)})
     v = res["verification"][0]
     assert v["check"] == "verified_locally" and v["read_at"] in ("task", "checkout") and res["usable"]
     if v["read_at"] == "task":
+        check = ok(rl("task", "check", "T-0002"))
+        assert f"{res['id']} path: {rel} (relative to T-0002's worktree at import)" in check
         (wt / rel).write_text('{"a": 2}')  # the file it read changed; the main checkout's copy did not
         assert f"{res['id']}: {rel} changed since import" in ok(rl("doctor"))
 

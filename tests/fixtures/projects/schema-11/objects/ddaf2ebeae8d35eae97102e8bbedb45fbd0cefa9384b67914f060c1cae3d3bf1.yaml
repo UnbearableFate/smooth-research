@@ -1,0 +1,9 @@
+why: Extend the existing comparison to higher variance.
+hypotheses:
+  - key: variance
+    kind: main
+    title: Averaging under higher variance
+    statement: averaging still lowers error under higher variance
+    purpose: test the next setting
+    source: docs/plan.md § Scope
+    tier: low

@@ -44,6 +44,11 @@ Then you may go on with other work, or you may end your turn: the answer comes b
 - The author may reject a finding with a reason: `{{rl}} review reject RV-x#Fn --reason ..` (a finding that could not
   change the answer nor stop the runs may be rejected for that reason; low notes need no answer). At the recheck the
   reviewer withdraws it (closes it) or keeps it, which marks it disputed.
+- `--doc` is optional and takes an existing regular file. A verdict, a low finding and a verified fix can be
+  recorded without an attachment in one command:
+  `{{rl}} review answer RV-x --at D-x --verdict pass --findings '[{"category":"method","severity":"low","text":"Record the seed","loc":"D-x"}]' --close '[{"n":1,"status":"fixed"}]'`.
+  If the host denies the command, report the outcome via `{{rl}} discuss RV-x --text ..` so the requester knows
+  the review is still waiting. Leave permission decisions to the host and people authorized to make them.
 - The reviewer answers with the target it reviewed: `{{rl}} review answer RV-x --verdict pass|fail --at
   <commit|D-x> ...`, exactly as its card prints it (`<commit>+E-x@n#..` when the design changed at the same commit
   while the review waited). An answer on anything but the round's current target is refused, so no verdict lands

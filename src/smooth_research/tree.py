@@ -55,7 +55,7 @@ from . import documents, labels
 from .flags import Flags
 from .project import PLAN_PATH, Project, constraint_tiers, tier_table
 from .research import tree_lines
-from .roles import TREE_BUILDER, Actor, need
+from .roles import ENV_SESSION_INSTANCE, TREE_BUILDER, Actor, need
 from .store import Store, Tx
 from .util import LABEL_RE, RLError, atomic_write, digest_bytes, now_utc, short
 
@@ -89,10 +89,34 @@ def constraints_draft(project: Project) -> Path:
     return draft_dir(project) / CONSTRAINTS_FILE
 
 
-def has_draft(project: Project) -> bool:
-    """Whether an unrecorded draft is waiting for the user (the tree builder's to-do is then to go through it with
-    them, not to draft it again)."""
-    return draft_path(project).is_file()
+def draft_digest(project: Project) -> str | None:
+    try:
+        return digest_bytes(draft_path(project).read_bytes())
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+
+
+def consumed_draft(tx: Tx, digest: str | None) -> str | None:
+    if digest:
+        return next((r["recorded"] for r in requests(tx) if r.get("completed_draft") == digest), None)
+    return None
+
+
+def recorded_draft(tx: Tx, digest: str | None) -> str | None:
+    if owner := consumed_draft(tx, digest):
+        return owner
+    if digest:
+        path = f"{DRAFT_DIR}/{DRAFT_FILE}@{short(digest, 16)}"
+        return next((d["owner"] for d in tx.all("Document", path=path) if d["latest_digest"] == digest), None)
+    return None
+
+
+def has_draft(project: Project, tx: Tx | None = None) -> bool:
+    """A retained draft belongs to the route that completed it."""
+    if tx is None:
+        return draft_path(project).is_file()
+    digest = draft_digest(project)
+    return digest is not None and recorded_draft(tx, digest) is None
 
 
 # -- the tree request -------------------------------------------------------------------------------------------
@@ -163,18 +187,23 @@ def open_request(store: Store, actor: Actor | None, docs: list[str] = (), note: 
             raise RLError("NOT_FOUND", f"document not found: {given}")
         shown.append(project.rel(path))
     words = (note or "").strip()
+    from .sessions import open_record, tree_is_closing
     with store.write() as tx:
         rs = requests(tx)
         r = _pending_or_new(rs, "open")
+        old = open_record(tx, TREE_BUILDER)
+        if old and tree_is_closing(store.project, old):
+            r["reopen_after_close"] = True
         r["documents"] = list(dict.fromkeys([*r.get("documents", []), *shown]))
         if words:
             r["words"].append({"text": words, "by": actor.name, "at": now_utc()})
         again = r["state"] == "open" and "opened_at" in r
         r.update(state="open", opened_by=actor.name, opened_at=r.get("opened_at") or now_utc())
-        _save(tx, rs)
-        tx.event("tree.opened", TREE_BUILDER, f"request {r['n']}: documents "
+        event = tx.event("tree.opened", TREE_BUILDER, f"request {r['n']}: documents "
                  f"{', '.join(r['documents']) or project.rel(project.plan_path)}"
                  + (f"; note: {words[:300]}" if words else ""))
+        r["opened_seq"] = tx.require(event, "Event")["seq"]
+        _save(tx, rs)
     said = len(r["words"])
     return {"id": f"tree request {r['n']}", "flags": fl.items, "wake": [TREE_BUILDER], "focus": TREE_BUILDER,
             "summary": (f"tree request {r['n']} {'changed' if again else 'opened'}: the tree builder ({TREE_BUILDER}) "
@@ -481,9 +510,12 @@ def check(store: Store) -> dict:
     if not has_draft(store.project):
         raise RLError("NOT_FOUND", f"no draft at {rel}: rl tree prompt says how to write one")
     d = read(store.project)
-    if d.parsed:
-        with store.read() as tx:
+    with store.read() as tx:
+        if owner := consumed_draft(tx, digest_bytes(d.data)):
+            return {"id": owner, "summary": f"retained draft completed by route {owner}"}
+        if d.parsed:
             resolve(tx, d)
+    if d.parsed:
         tier_warnings(store.project, d)
     cons = constraints_draft(store.project)
     if not cons.is_file() and not store.project.constraints_path.is_file():
@@ -560,6 +592,188 @@ def _publish(project: Project, data: bytes) -> None:
                                   "tree record again") from exc
 
 
+def approved_ask(ask: dict) -> bool:
+    return (ask.get("state") == "answered" and ask.get("answered_by") == "user"
+            and ask.get("choice") == "approve")
+
+
+def approval_for(tx: Tx, hyp: dict, asks: list[dict]) -> tuple[str | None, dict | None]:
+    """The origin identifies a tree route. A user's approval follows its own decides edges."""
+    origin = hyp.get("origin")
+    d = tx.get(origin) if origin and origin.startswith("D-") else None
+    if not d or d["kind"] != "route":
+        return None, None
+    approvals = {a["decision_id"]: a for a in asks if approved_ask(a) and a.get("decision_id")}
+    matched = [(approvals[e["id"]], e["id"]) for e in tx.inc(hyp["id"], "decides")
+               if e.get("revision") == hyp["revision"] and e["id"] in approvals
+               and tx.require(e["id"], "Decision")["kind"] == "route"]
+    if not matched:
+        return origin, None
+    ask, route = max(matched, key=lambda match: (match[0].get("answered_at") or "", match[0]["id"]))
+    return route, ask
+
+
+def _builder_instance(tx: Tx, actor: Actor) -> dict | None:
+    from .sessions import open_record, tree_is_closing
+    if actor.name != TREE_BUILDER:
+        return None
+    row = open_record(tx, TREE_BUILDER)
+    if not row or tree_is_closing(tx.project, row):
+        return None
+    sid = os.environ.get(ENV_SESSION_INSTANCE)
+    pane = os.environ.get("HERDR_PANE_ID")
+    if sid:
+        return row if row["id"] == sid else None
+    return row if pane and pane == row.get("herdr_pane") else None
+
+
+def _handoff(tx: Tx, route: str, approval: str | None, req: dict | None, constraints: str | None,
+             builder: dict | None) -> dict:
+    binding = {"approval": approval, "request": (req or {}).get("n"), "constraints": constraints,
+               "session": (builder or {}).get("id")}
+    tx.update(route, {"tree_handoff": binding})
+    tx.event("tree.bound", route, f"approval {approval or '-'}, request {binding['request'] or '-'}, "
+                                     f"session {binding['session'] or '-'}")
+    return binding
+
+
+def _result_for_handoff(dec: str, binding: dict, duplicate: bool = False) -> dict:
+    rq, req, cons = binding.get("approval"), binding.get("request"), binding.get("constraints")
+    text = f"tree route {dec}" + (f", request {req}" if req else "") + (f", approval {rq}" if rq else "")
+    text += f", constraints {cons}" if cons else ""
+    if duplicate:
+        text += "; recorded already"
+    if sid := binding.get("session"):
+        text += f", tree builder session {sid}"
+    if binding.get("received"):
+        text += "; coordinator received it"
+    elif rq:
+        text += f"; coordinator receives it with rl tree receive {dec}"
+    return {"id": dec, "approval": rq, "request": req, "constraints": cons,
+            "session": binding.get("session"), "duplicate": duplicate, "summary": text,
+            "wake": ["coordinator"] if rq and not binding.get("received") else []}
+
+
+def _completion_result(tx: Tx, route: str, binding: dict, duplicate: bool = False) -> dict:
+    out = _result_for_handoff(route, binding, duplicate)
+    revisions = {e["id"]: e["revision"] for e in tx.out(route, "decides")}
+    out["revisions"] = revisions
+    out["summary"] += "\nrevisions: " + ", ".join(f"{hid}@{revision}" for hid, revision in revisions.items())
+    return out
+
+
+def complete(store: Store, actor: Actor | None, request: int, route: str, approval: str, constraints: str) -> dict:
+    """Attach an existing revised route and the user's recorded approval to a specific tree request."""
+    actor = need(actor, "tree", "coordinator", what="completing the hypothesis tree")
+    with store.write() as tx:
+        rs = requests(tx)
+        req = next((r for r in rs if r["n"] == request), None)
+        if req is None:
+            raise RLError("NOT_FOUND", f"tree request {request} does not exist")
+        expected = {"approval": approval, "constraints": constraints, "request": request}
+        if req.get("state") == "recorded":
+            old = tx.require(req["recorded"], "Decision")
+            binding = old.get("tree_handoff") or {}
+            if req.get("completed") and old["id"] == route and all(binding.get(k) == v for k, v in expected.items()):
+                return _completion_result(tx, route, binding, duplicate=True)
+            raise RLError("CONFLICT", f"tree request {request} already recorded as {old['id']} "
+                                      f"(approval {binding.get('approval') or '-'}, "
+                                      f"constraints {binding.get('constraints') or '-'})")
+        if (pending_request(tx) or {}).get("n") != request:
+            raise RLError("CONFLICT", f"tree request {request} is no longer current")
+        decision = tx.require(route, "Decision")
+        if decision["kind"] != "route" or decision["state"] != "final":
+            raise RLError("INVALID", f"{route} must be a final route decision")
+        if decision.get("tree_handoff") or any(r.get("recorded") == route for r in rs):
+            raise RLError("CONFLICT", f"{route} already belongs to a tree registration")
+        targets = tx.out(route, "decides")
+        if not targets or any(e["label"] != "Hypothesis" or e.get("revision") is None for e in targets):
+            raise RLError("INVALID", f"{route} must decide specific hypothesis revisions")
+        ask = tx.require(approval, "Ask")
+        if not approved_ask(ask):
+            raise RLError("INVALID", f"{approval} must record a user answer choosing approve")
+        if ask.get("decision_id") and ask["decision_id"] != route:
+            raise RLError("CONFLICT", f"{approval} approves {ask['decision_id']}, not {route}")
+        for other in tx.all("Decision"):
+            if (other.get("tree_handoff") or {}).get("approval") == approval:
+                raise RLError("CONFLICT", f"{approval} already belongs to {other['id']}")
+        rev = documents.resolve(tx, constraints)
+        doc = tx.require(rev["document_id"], "Document")
+        if rev["id"] != constraints or doc["doc_type"] != "constraints":
+            raise RLError("INVALID", f"{constraints} must name a specific constraints document revision")
+        if doc["owner"] not in (documents.PROJECT, route, ask.get("task_id")):
+            raise RLError("CONFLICT", f"{constraints} belongs to {doc['owner']}, not this route or its approval")
+        digest = draft_digest(store.project)
+        if recorded_draft(tx, digest):
+            digest = None  # the old draft retains its prior owner; this revision has no new draft file
+        builder = _builder_instance(tx, actor)
+        req.update(state="recorded", recorded=route, recorded_at=now_utc(), completed=True, completed_draft=digest)
+        _save(tx, rs)
+        binding = _handoff(tx, route, approval, req, constraints, builder)
+        tx.update(approval, {"decision_id": route})
+        tx.event("tree.completed", route, f"request {request}, approval {approval}, constraints {constraints}; "
+                 + ", ".join(f"{e['id']}@{e['revision']}" for e in targets))
+        return _completion_result(tx, route, binding)
+
+
+def closing_handoff(tx: Tx, session: dict) -> dict | None:
+    """Only the latest bound approval can close its own session, once its request and any successor have settled."""
+    if pending_request(tx):
+        return None
+    bound = [d for d in tx.all("Decision") if (d.get("tree_handoff") or {}).get("session") == session["id"]]
+    if not bound:
+        return None
+    ids = {d["id"]: d for d in bound}
+    event = next((e for e in reversed(tx.events("tree.bound")) if e["entity_id"] in ids), None)
+    if event is None:
+        return None
+    decision = ids[event["entity_id"]]
+    binding = decision["tree_handoff"]
+    req = current_request(tx)
+    if binding.get("request") is not None and ((req or {}).get("n") != binding["request"]
+                                                or req.get("recorded") != decision["id"]):
+        return None
+    if req and req.get("opened_seq", 0) > event["seq"]:
+        return None
+    return decision if binding.get("received") else None
+
+
+def receive(store: Store, actor: Actor | None, route: str) -> dict:
+    from . import sessions
+    actor = need(actor, "coordinator", what="receiving a tree approval")
+    with store.write() as tx:
+        decision = tx.require(route, "Decision")
+        binding = decision.get("tree_handoff")
+        if not binding:  # historical registrations are explicitly receivable, with no instance inferred
+            if not tx.events("tree.recorded", route) and not any(r.get("recorded") == route for r in requests(tx)):
+                raise RLError("INVALID", f"{route} has no recorded tree approval")
+            ask = next((a for a in tx.all("Ask", decision_id=route) if approved_ask(a)), None)
+            if ask is None:
+                raise RLError("INVALID", f"{route} has no recorded tree approval")
+            binding = {"approval": ask["id"]}
+        if not binding.get("approval"):
+            raise RLError("INVALID", f"{route} has no recorded tree approval")
+        if actor.name != "coordinator":
+            if not any(e.get("actor") == actor.name for e in tx.events("tree.approval_seen", route)):
+                tx.event("tree.approval_seen", route, f"saw approval {binding['approval']}")
+            return {"id": route, "approval": binding["approval"],
+                    "summary": f"{actor.name} saw approval {binding['approval']} for {route}. "
+                               f"The coordinator can take over with rl tree receive {route}."}
+        duplicate = bool(binding.get("received"))
+        if not duplicate:
+            binding = {**binding, "received": now_utc()}
+            tx.update(route, {"tree_handoff": binding})
+            tx.event("tree.received", route, f"received approval {binding['approval']}")
+    out = _result_for_handoff(route, binding, duplicate)
+    if sid := binding.get("session"):
+        try:
+            out["summary"] += "\n" + sessions.close(store, TREE_BUILDER, f"{route} received",
+                                                        expect=sid, tree_route=route)
+        except (OSError, RLError) as exc:
+            out["warnings"] = [f"{TREE_BUILDER}: could not close ({exc}); retry rl tree receive {route}"]
+    return out
+
+
 def record(store: Store, actor: Actor | None, approval: str | None = None) -> dict:
     """Record the approved draft in one transaction (7.2 step 4), close the tree request and tell the coordinator,
     then delete the draft. The exact draft, its questions for the user too, is sealed as the route decision's
@@ -569,15 +783,41 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
     need(actor, "tree", "coordinator", what="recording the hypothesis tree", flags=fl)
     project = store.project
     rel = f"{DRAFT_DIR}/{DRAFT_FILE}"
-    if not has_draft(project):
-        raise RLError("NOT_FOUND", f"no draft at {rel}: the tree builder writes it (rl tree prompt)")
+    words = (approval or "").strip()
+    with store.read() as tx:
+        request = current_request(tx)
+        builder = _builder_instance(tx, actor)
     d = read(project)
+    if not d.data and not has_draft(project):
+        if words and (request or {}).get("state") not in ("asked", "open"):
+            with store.read() as tx:
+                for decision in reversed(tx.all("Decision")):
+                    binding = decision.get("tree_handoff") or {}
+                    if decision["author"] != actor.name or not binding.get("approval"):
+                        continue
+                    ask = tx.require(binding["approval"], "Ask")
+                    if ask.get("answer") == words and (not request or request.get("recorded") == decision["id"]):
+                        return _result_for_handoff(decision["id"], binding, duplicate=True)
+                    break
+        raise RLError("NOT_FOUND", f"no draft at {rel}: the tree builder writes it (rl tree prompt)")
+    digest = digest_bytes(d.data)
+    with store.read() as tx:
+        if consumed := consumed_draft(tx, digest):
+            dec = tx.require(consumed, "Decision")
+            return _result_for_handoff(consumed, dec["tree_handoff"], duplicate=True)
     if d.problems:
         raise RLError("INVALID", d.problem_text(rel))
     tier_warnings(project, d)
-    digest = digest_bytes(d.data)
-    sealed = documents.prepare(project, draft_path(project), "rationale")
-    if sealed.digest != digest:
+    try:
+        sealed = documents.prepare(project, draft_path(project), "rationale")
+    except RLError as exc:
+        if exc.code != "NOT_FOUND":
+            raise
+        sealed = None
+    if not sealed or sealed.digest != digest:
+        with store.read() as tx:
+            if consumed := consumed_draft(tx, digest):
+                return _result_for_handoff(consumed, tx.require(consumed)["tree_handoff"], duplicate=True)
         raise RLError("CONFLICT", f"{rel} changed while it was read: nothing was recorded; run rl tree record again")
     sealed = replace(sealed, source_path=f"{rel}@{short(digest, 16)}")  # one document per draft text
     cons_path, cons_sealed, cons_data = constraints_draft(project), None, None
@@ -592,7 +832,6 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
             raise RLError("CONFLICT", f"{DRAFT_DIR}/{CONSTRAINTS_FILE} changed while it was read: nothing was "
                                       "recorded; run rl tree record again")
         cons_sealed = replace(cons_sealed, source_path=f"{DRAFT_DIR}/{CONSTRAINTS_FILE}@{short(cons_sealed.digest, 16)}")
-    words = (approval or "").strip()
     hfl = Flags(actor.name)
     if not words:
         text = "the tree was recorded without the user's approval (rl tree record --approval \"<their words>\")"
@@ -601,22 +840,32 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
     made, doubted, competing, undecided = [], [], [], []
     gone = [h for h in d.hypotheses if dropped(h)]
     with store.write() as tx:
+        if consumed := consumed_draft(tx, digest):
+            dec = tx.require(consumed, "Decision")
+            return _result_for_handoff(consumed, dec["tree_handoff"], duplicate=True)
+        latest = current_request(tx)
+        req = latest if latest and latest["state"] in ("asked", "open") else None
         before = tx.all("Document", path=sealed.source_path)
-        if before:  # recorded already (by another rl tree record, or before a crash): its result stands
-            dec = before[0]["owner"]
-            warnings: list[str] = []
-            current = project.constraints_path.read_bytes() if project.constraints_path.is_file() else None
-            if cons_data is not None and current != cons_data:
-                # docs/constraints.md was written when the tree was recorded: this draft is not what was recorded,
-                # or the file changed since (a later tree, the user). Neither is overwritten or deleted
-                warnings.append(f"{DRAFT_DIR}/{CONSTRAINTS_FILE} is not docs/constraints.md, which was written when "
-                                f"{dec} was recorded: the draft was not recorded. {DRAFT_DIR}/ is kept; delete it "
-                                "once nothing in it is wanted, or ask for a new tree (rl tree open)")
+        if before and not req and (latest is None or latest.get("recorded") == before[0]["owner"]):
+            dec = tx.require(before[0]["owner"], "Decision")
+            warnings = []
+            if cons_data is not None and (not project.constraints_path.is_file()
+                                          or project.constraints_path.read_bytes() != cons_data):
+                warnings.append(f"{DRAFT_DIR}/{CONSTRAINTS_FILE} differs from the recorded constraints; "
+                                "the draft was not recorded and was kept")
             else:
                 _cleanup(project, digest, cons_data, warnings)
-            return {"id": dec, "duplicate": True, "warnings": warnings,
-                    "summary": f"this draft was recorded already: route decision {dec} (rl show {dec}); nothing "
-                               "was recorded again"}
+            return {**_result_for_handoff(dec["id"], dec.get("tree_handoff") or {}, duplicate=True),
+                    "warnings": warnings}
+        identity = ("n", "state", "recorded")
+        if any((latest or {}).get(k) != (request or {}).get(k) for k in identity) or draft_digest(project) != digest:
+            raise RLError("CONFLICT", f"tree request or {rel} changed while recording; reread the current draft")
+        if before:
+            raise RLError("CONFLICT", f"this draft already belongs to route {before[0]['owner']}")
+        if builder and (_builder_instance(tx, actor) or {}).get("id") != builder["id"]:
+            raise RLError("CONFLICT", "the tree builder session changed while recording")
+        if cons_data is not None and (not cons_path.is_file() or cons_path.read_bytes() != cons_data):
+            raise RLError("CONFLICT", f"{cons_path} changed while recording")
         parents = resolve(tx, d)
         if d.problems:
             raise RLError("INVALID", d.problem_text(rel))
@@ -671,9 +920,10 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
             tx.event("ask.answered", rq, f"by user: {words[:200]}")
         fl.write(tx, dec)
         rs = requests(tx)
-        if rs and rs[-1].get("state") in ("asked", "open"):  # the request is answered by this tree
+        if req:
             rs[-1].update(state="recorded", recorded=dec, recorded_at=now)
             _save(tx, rs)
+        binding = _handoff(tx, dec, rq, req, cons_ref, builder)
         tx.event("decision", dec, f"route {', '.join(ids.values())}: {d.why}")
         # counts and references first: the event's summary is cut at 500 characters; the sealed draft has it all
         tx.event("tree.recorded", dec, f"{len(made)} hypotheses"
@@ -685,11 +935,17 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         if cons_data is not None:
             _publish(project, cons_data)
     warnings = list(d.warnings)
+    try:
+        with store.write(timeout=1) as tx:
+            latest = current_request(tx)
+            if latest is None or latest.get("recorded") == dec:
+                _cleanup(project, digest, cons_data, warnings)
+    except RLError as exc:
+        warnings.append(f"the tree is recorded; draft cleanup could not finish ({exc.message})")
     if cons_data is None and not project.constraints_path.is_file():
         warnings.append("no constraints draft was recorded and the project has no docs/constraints.md: draft one "
                         "as rl tree prompt says, show it to the user and write it to docs/constraints.md once they "
                         "approve")
-    _cleanup(project, digest, cons_data, warnings)
     lines = [f"recorded the tree: route decision {dec}" + (f", the user's approval {rq}" if rq else "")]
     for label, hid, h in made:
         state = "active" if starts_active(h) else "candidate"
@@ -709,12 +965,9 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         lines.append(f"  questions for the user, kept in the draft sealed with {dec}: " + " | ".join(d.questions))
     lines.append(f"the recorded draft files in {DRAFT_DIR}/ are deleted unless a warning says otherwise (other files "
                  f"there stay): what they held is in the records, the draft itself is {dec}'s document")
-    nxt = ["make a hypothesis task for each hypothesis to test now: rl task create --kind hypothesis --targets H-x "
-           "--priority N --reason \"<why now>\" (its envelope is its tier's ceiling in docs/constraints.md unless you "
-           "give --envelope; approving the tree approved testing them: releasing their tasks needs no further "
-           "approval). A child in a line of stages starts when its parent is supported"]
-    nxt.append("usually release one hypothesis task (rl task release T-x): its scientist opens the work under it "
-               "as it goes, cheapest test first, and dispatches it to researchers")
+    nxt = ["the coordinator checks rl inbox for individual hypotheses eligible to schedule"]
+    if rq:
+        nxt.insert(0, f"the coordinator takes over the approval with rl tree receive {dec}")
     if doubted:
         nxt.append(f"{', '.join(f'{h} ({lack})' for h, lack in doubted)} stay candidates until the user decides on "
                    "the doubt: rl hypothesis keep|drop H-x --answer \"<their words>\"")
@@ -726,23 +979,10 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
                    "the main hypothesis calls for them")
     if not words:
         nxt.append("the user has not approved it (flagged unapproved): show them the tree (rl view) before releasing")
-    if actor.role == "tree":  # the coordinator schedules what is active (its item tree-recorded) or has candidates to choose
-        active = any(starts_active(h) for _, _, h in made)
-        if active:
-            what = "the coordinator schedules its hypotheses now"
-        elif doubted:
-            what = (f"no hypothesis is active: {', '.join(f'{h} ({lack})' for h, lack in doubted)} wait for the user's "
-                    "decision on the doubt (the user is asked; the coordinator records what they say); nothing is "
-                    "scheduled before that")
-        else:
-            what = ("no hypothesis is active: the coordinator chooses which candidate to test (it has an item for each) "
-                    "and makes its task")
-        nxt = [f"tell the user the tree is recorded and {what}; your work is done, so you may end your turn (the coordinator "
-               "closes this session once the user is done with it)"]
-        if not words:
-            nxt.insert(0, "the user has not approved it (flagged unapproved): show them the tree (rl view)")
-    return {"id": dec, "approval": rq, "hypotheses": [hid for _, hid, _ in made], "wake": ["coordinator"],
-            "summary": "\n".join(lines), "warnings": warnings, "next": nxt, "flags": fl.items}
+    if actor.role == "tree":
+        nxt.insert(0, "tell the user that the tree is recorded; you may end your turn")
+    return {**_result_for_handoff(dec, binding), "approval": rq, "hypotheses": [hid for _, hid, _ in made],
+            "wake": ["coordinator"], "summary": "\n".join(lines), "warnings": warnings, "next": nxt, "flags": fl.items}
 
 
 # -- the prompt -----------------------------------------------------------------------------------------------
@@ -970,6 +1210,7 @@ def prompt(store: Store, docs: list[str] = ()) -> dict:
     with store.read() as tx:
         recorded = _recorded(tx)
         pending = pending_request(tx)
+        exists = has_draft(project, tx)
         words = request_lines(tx, limit=None)[1:] if pending else []
     named = list(docs) or list((pending or {}).get("documents") or [])
     shown = []
@@ -980,7 +1221,6 @@ def prompt(store: Store, docs: list[str] = ()) -> dict:
                                                          ": name the documents with rl tree prompt --from <doc> .."))
         shown.append(project.rel(path))
     draft = f"{DRAFT_DIR}/{DRAFT_FILE}"
-    exists = has_draft(project)
     task = (f"A draft already exists: {draft}. Change it as the user says in your pane, and leave everything they "
             "did not mention exactly as it is; check it again and go through the change with them." if exists else
             f"Read the documents below, write the draft {draft} and the constraints draft, check them with "

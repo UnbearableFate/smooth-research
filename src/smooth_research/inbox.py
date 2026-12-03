@@ -23,10 +23,10 @@ from datetime import datetime, timezone
 
 from . import gitops
 from .project import limit, reviews_per_round
-from .research import parent_of
+from .research import task_design, parent_of
 from .reviews import ended, open_issues, open_notes, pass_key, round_author, round_ended, target_text
 from .roles import scientist_of, session_name, task_of
-from .runs import executing, hears, settled
+from .runs import attempt_status, executing, hears, settled
 from .schema import TASK_DONE
 from .store import Tx
 from .tasks import dispatch_wait
@@ -61,6 +61,8 @@ class Item:
         came = self.extra.get("prerequisites")  # the prerequisites that came in while it was held: news once
         base += "" if not came else "+prerequisites" if came == "in" else f"+prerequisites:{came}"
         base += f"+gone:{self.extra['gone']}" if self.extra.get("gone") else ""  # one cancelled: news too
+        base += f"+retry:{self.extra['retry']}" if self.extra.get("retry") else ""
+        base += f"+queued:{self.extra['queued']}" if self.extra.get("queued") else ""
         return base + resumed + (f"!{self.extra['msg']}" if self.extra.get("msg") else "")  # each message its own item
 
     def told_in(self, told: dict) -> bool:
@@ -161,8 +163,9 @@ class Rules:
 
     def task_jobs(self, tid: str) -> list[dict]:
         """The jobs of a task's runs with an executor (runs.executing: queued, running, unknown) before their expected end."""
-        return [a for a in self.attempts if executing(a) and a.get("expected_end")
-                and _ts(a["expected_end"]) > self.now and (self.runs.get(a.get("run_id")) or {}).get("task_id") == tid]
+        return [a for a in self.attempts if executing(a) and (a["execution_state"] == "queued"
+                                     or (a.get("expected_end") and _ts(a["expected_end"]) > self.now))
+                and (self.runs.get(a.get("run_id")) or {}).get("task_id") == tid]
 
     def elsewhere(self, who: str, task: dict, note: str | None) -> str | None:
         """A session kept open across tasks started in another checkout: the handoff names the one to work in."""
@@ -182,7 +185,7 @@ class Rules:
         for a in self.attempts:
             if a.get("submitted_by") != submitter or not executing(a):
                 continue
-            if a.get("expected_end") and _ts(a["expected_end"]) > self.now:
+            if a["execution_state"] == "queued" or (a.get("expected_end") and _ts(a["expected_end"]) > self.now):
                 out.append(a)
         return out
 
@@ -237,7 +240,7 @@ class Rules:
             return f"advice {consult[0]['id']}"
         jobs = self.running_jobs(holder) if holder else []
         if jobs:
-            return f"job {jobs[0]['id']} until {jobs[0]['expected_end'][11:16]}"
+            return f"job {jobs[0]['id']} {attempt_status(jobs[0])}"
         return None
 
     def unfinished_deps(self, task: dict) -> list[dict]:
@@ -265,10 +268,26 @@ class Rules:
         rounds = self.waiting_rounds([task["id"]])
         if rounds:
             return f"review {rounds[0]['id']}"
-        jobs = self.running_jobs(task.get("holder") or "")
-        if jobs:
-            return f"job {jobs[0]['id']} until {jobs[0]['expected_end'][11:16]}"
+        jobs = self.task_jobs(task["id"])
+        if jobs and all(a["execution_state"] != "queued" for a in jobs):
+            return f"job {jobs[0]['id']} {attempt_status(jobs[0])}"
         return None
+
+    def queued_work(self, task: dict) -> tuple[str, list[str]]:
+        queued = [a for a in self.task_jobs(task["id"]) if a["execution_state"] == "queued"]
+        if not queued:
+            return "", []
+        relevant = [self.runs[a["run_id"]] for a in self.attempts if a["run_id"] in self.runs
+                    and self.runs[a["run_id"]].get("task_id") == task["id"]
+                    and (executing(a) or a["outcome"] == "success")]
+        occupied = {(r.get("arm"), r.get("seed")) for r in relevant}
+        exp = task_design(self.tx, task["id"]) if task["kind"] == "execute" else None
+        arms = ((exp or {}).get("manifest") or {}).get("arms") or []
+        free = [f"{arm.get('name')} seed {seed}" for arm in arms for seed in (arm.get("seeds") or [None])
+                if (str(arm["name"]), str(seed)) not in occupied and (str(arm["name"]), None) not in occupied]
+        note = ", ".join(f"{a['id']} (run {a['run_id']}, arm {self.runs[a['run_id']].get('arm')}, "
+                         f"seed {self.runs[a['run_id']].get('seed')})" for a in queued)
+        return f"observe the queued attempts: {note}", free
 
     def since(self, ids: list[str], fallback: str | None = None) -> str:
         return _last_event(self.tx, ids) or fallback or now_utc()
@@ -537,10 +556,17 @@ class Rules:
                     note = (f"{', '.join(gone)}, which it depended on, was cancelled: go on without it, or block"
                             + (f" · {note}" if note else ""))
                     extra = {**extra, "gone": ",".join(gone)}
+                queued, free = self.queued_work(t)
+                if queued:
+                    extra["queued"] = ",".join(a["id"] for a in self.task_jobs(t["id"]) if a["execution_state"] == "queued")
+                    note = " · ".join(filter(None, [queued, note]))
+                    ask = queued + (f"; continue independent work on {', '.join(free)}" if free else "")
+                else:
+                    ask = ("fix engineering findings, run, deliver" if t["kind"] == "execute"
+                           else "write the code, pass the done check, deliver")
                 self.task_action(t, type=kind, to=who, subject=t["id"], extra=extra,
-                         ask="fix engineering findings, run, deliver"
-                         if t["kind"] == "execute" else "write the code, pass the done check, deliver",
-                         cmd=f"rl task deliver {t['id']}", since=self.since([t["id"]]), frm=t["creator"],
+                         ask=ask,
+                         cmd=f"rl pack --for {who}" if queued else f"rl task deliver {t['id']}", since=self.since([t["id"]]), frm=t["creator"],
                          note=self.with_flags(t, note))
 
     def task_results(self) -> None:
@@ -564,12 +590,14 @@ class Rules:
                 # a public preparation task waits on the coordinator whatever its flags say (its automatic
                 # acceptance may have stopped before it began)
                 to = decider(t) if public else sci
+                ask = f"accept {t['id']} (it merges) or return it"
+                if conflict:
+                    ask = ("its researcher merges the mainline into the branch and delivers again, or open a small "
+                           "task to resolve it" if not public else f"{t['id']} did not merge: accept it again or return it")
+                elif t["kind"] == "execute":
+                    ask += "; check its run artifacts and decide what to delete or keep"
                 self.add(type="merge-conflict" if conflict else "task-conclusion", to=to, subject=t["id"],
-                         extra={"rev": t["revision"]},
-                         ask=f"accept {t['id']} (it merges) or return it" if not conflict else
-                         "its researcher merges the mainline into the branch and delivers again, or open a small "
-                         "task to resolve it" if not public else
-                         f"{t['id']} did not merge: accept it again or return it",
+                         extra={"rev": t["revision"]}, ask=ask,
                          cmd=f"rl task accept {t['id']} | rl task return {t['id']} --reason ..",
                          since=t.get("delivered_at") or now_utc(), frm=t.get("holder"),
                          note=self.with_flags(t, t.get("merge_note") if conflict else t.get("state_note")
@@ -780,7 +808,12 @@ class Rules:
                 later = [d for d in self.decisions if d.get("author") == t["requested_by"]
                          and d["created_at"] > (t.get("answered_at") or "")]
                 task = self.by_id.get(t.get("task_id") or "")
-                if not later and task and task["state"] not in TASK_DONE + ("delivered",):
+                if task is None and not t.get("task_id"):
+                    pending = not any(self.tx.require(e["id"], "Decision").get("author") == t["requested_by"]
+                                      for e in self.tx.inc(t["id"], "based_on"))
+                else:
+                    pending = not later and task and task["state"] not in TASK_DONE + ("delivered",)
+                if pending:
                     self.add(type="advice", to=t["requested_by"], subject=t["id"], ask="read the advice and decide "
                              "(a short route decision)", cmd=f"rl show {t['answer_ref']}",
                              since=t.get("answered_at") or now_utc(), frm=session_name("advisor", t["id"]))
@@ -795,8 +828,13 @@ class Rules:
                 if not settled(a, self.test_attempts, run):
                     # each end is its own item: one after a correction is news again, told or handled before
                     again = {"rev": a["last_record_id"]} if a.get("last_record_id") else {}
+                    ask = "analyse (import results) or retry within the mandate"
+                    if not run.get("purpose") and not run.get("ticket_id") and a["outcome"] != "success":
+                        submitter = a.get("submitted_by")
+                        record = f"have {submitter} record" if submitter and submitter != who else "record"
+                        ask = f"{record} any leftover raw files in a partial result before retrying or marking it handled"
                     self.add(type="test-job-ended" if run.get("ticket_id") else "job-ended", to=who,
-                             subject=a["id"], extra=again, ask="analyse (import results) or retry within the mandate",
+                             subject=a["id"], extra=again, ask=ask,
                              cmd=f"rl run import-result --attempt {a['id']} .. | rl run handled {a['id']} ..",
                              since=a.get("closed_at") or now_utc(), frm="executor",
                              note=a.get("ended_note") or a["outcome"])
@@ -848,19 +886,6 @@ class Rules:
                              cmd=f"rl decide --kind phase --targets {ph['id']} --rationale ..", since=self.since(
                                  [t["id"] for t in self.tasks if self.tx.out(t["id"], "in_phase")
                                   and self.tx.out(t["id"], "in_phase")[0]["id"] == ph["id"]]), frm="cli")
-        for h in self.tx.all("Hypothesis"):  # a hypothesis whose test could start, its tier undecided (tree stages 2.4)
-            if h["disposition"] != "active" or h["evidence_status"] != "untested" or h.get("defer_reason") \
-                    or (h.get("tier") or "undecided") != "undecided" \
-                    or any(t["state"] != "cancelled" for t in self.hyp_tasks(h["id"])):
-                continue
-            parent = parent_of(self.tx, h["id"])
-            if parent and self.tx.require(parent)["evidence_status"] != "supported":
-                continue  # a later stage: it starts once the one before it is supported
-            self.add(type="tier-undecided", to="coordinator", subject=h["id"],
-                     ask="its tier is undecided: ask the user for one before its test starts",
-                     cmd=f"rl hypothesis revise {h['id']} --tier low|mid|high --reason \"<the user's words>\"",
-                     since=self.since([h["id"]] + ([parent] if parent else [])), frm="cli",
-                     note=f"{h.get('label')} {h['title']}; the ceilings are in docs/constraints.md (Resource ceiling)")
         for h in self.tx.all("Hypothesis"):  # composite hypotheses of older records
             if not h.get("composite") or h["evidence_status"] != "untested" or h["disposition"] in ("paused",
                                                                                                     "retired"):
@@ -1060,15 +1085,12 @@ class Rules:
         return [d for d in (self.by_id.get(e["id"]) for e in self.tx.out(task["id"], "depends_on")) if d]
 
     def tree_item(self) -> None:
-        """The tree (7.2; design 2026-11-29): with no hypotheses yet, or a request the user asked (rl start --prompt),
-        the coordinator opens the tree builder (rl tree open); while a request is open, the tree builder drafts it,
-        then goes through the draft with the user and records it; once a tree is recorded and no hypothesis task
-        exists yet, the coordinator schedules."""
+        """Show current drafting work, durable approval handoffs and each eligible hypothesis."""
         from . import tree
         from .roles import TREE_BUILDER
         req = tree.current_request(self.tx)
         state = (req or {}).get("state")
-        draft = tree.has_draft(self.project) if self.project else False
+        draft = tree.has_draft(self.project, self.tx) if self.project else False
         words = (req or {}).get("words") or []
         said = f"{words[-1]['by']}: {' '.join(words[-1]['text'].split())[:200]}" if words else None
         if state == "open":
@@ -1084,48 +1106,85 @@ class Rules:
                 self.add(type="tree-build", to=TREE_BUILDER, subject="tree", extra=rev, since=since, frm="cli",
                          ask="draft the hypothesis tree and the constraints: run rl tree prompt and do what it says",
                          cmd="rl tree prompt", note=f"the user's request, {said}" if said else None)
-            return
         hypotheses = self.tx.all("Hypothesis")
-        recorded = state == "recorded" or bool(self.tx.all("Event", type="tree.recorded"))
-        if state == "asked" or (not hypotheses and not recorded):  # a tree whose every entry the user dropped is
-            # recorded all the same (its route decision): no build-tree then
+        registered = self.tx.events("tree.recorded")
+        if state == "asked" or (not hypotheses and not registered and state not in ("open", "recorded")):
             note = (f"the user asked (rl start --prompt): {said}" if state == "asked" and said else
-                    "a draft is waiting in research/tree-draft/: the tree builder goes through it with the user"
+                    "a draft is waiting in research/tree-draft/: the tree builder goes through the draft with the user"
                     if draft else "it drafts the tree from docs/plan.md; the user talks to it in its tab")
             self.add(type="build-tree", to="coordinator", subject="tree", since=(req or {}).get("at") or now_utc(),
-                     frm="cli", ask="open the tree builder in its own tab: it drafts the tree with the user and "
-                                    "records it once they approve",
-                     cmd="rl tree open [--from <document>...] [--note \"<the user's words>\"]", note=note)
-            return
+                     frm="cli", ask="open the tree builder in its own tab",
+                     cmd="rl tree open [--from <document>...] [--note \"<the user's words>\"]", note=note,
+                     extra={"rev": req["n"]} if req else {})
+
+        for d in self.decisions:
+            handoff = d.get("tree_handoff") or {}
+            if handoff.get("approval") and not handoff.get("received"):
+                ask = self.tx.get(handoff["approval"], "Ask")
+                if not ask or not tree.approved_ask(ask):
+                    continue
+                revisions = ", ".join(f"{e['id']}@{e['revision']}" for e in self.tx.out(d["id"], "decides")
+                                      if e["label"] == "Hypothesis" and e.get("revision") is not None)
+                self.add(type="tree-approval", to="coordinator", subject=d["id"],
+                         ask=f"take over user approval {ask['id']} this turn with rl tree receive {d['id']}",
+                         cmd=f"rl tree receive {d['id']}", since=ask["answered_at"] or d["created_at"],
+                         frm=TREE_BUILDER, note=f"{ask.get('answer') or ''} · {revisions or 'no hypotheses retained'}")
+
+        if self.repository_due() and not any(t["kind"] == "hypothesis" for t in self.tasks) and any(
+                tree.approved_ask(a) and a.get("decision_id") in
+                                         {e["entity_id"] for e in registered} for a in self.asks):
+            self.add(type="tree-repository", to="coordinator", subject="tree",
+                     ask="prepare the project's GitHub repository before dispatch", cmd="rl compute repo",
+                     frm="cli", since=registered[0]["created_at"])
+        for h in hypotheses:
+            if h["disposition"] == "active":
+                self.tree_dispatch(h)
         if not any(t["kind"] == "hypothesis" and t["state"] not in TASK_DONE for t in self.tasks) and not any(
-                h["disposition"] == "active" and h["evidence_status"] == "untested" for h in hypotheses):
-            self.candidates(hypotheses)  # nothing is active nor under test now: who has to decide what would start (C3)
-        untasked = [h for h in hypotheses if h["disposition"] == "active" and h["evidence_status"] == "untested"]
-        if untasked and not any(t["kind"] == "hypothesis" for t in self.tasks):
-            due = self.repository_due()
-            self.add(type="tree-recorded", to="coordinator", subject=(req or {}).get("recorded") or "tree",
-                     since=(req or {}).get("recorded_at") or now_utc(), frm=TREE_BUILDER if req else "cli",
-                     ask="the tree is recorded (rl tree): "
-                         + ("first the project's GitHub repository (it uses gh; a warning from it is the user's to "
-                            "handle, tell them), then " if due else "")
-                         + "make and release a hypothesis task, usually one",
-                     cmd=("rl compute repo; " if due else "")
-                         + "rl task create --kind hypothesis --targets H-x --priority 1 --reason .. (the envelope is "
-                           "its tier's ceiling unless --envelope is given); rl task release T-x",
-                     note="close the tree builder once the user is done with it: rl session close tree-builder"
-                     if req else None)
-        elif untasked and not any(t["kind"] == "hypothesis" and t["state"] not in TASK_DONE for t in self.tasks):
-            # tasks there were, and none is open (a cancelled one; a candidate kept after its doubt, C3): a hypothesis that
-            # is active and untested with nothing testing it is the coordinator's, or the research waits for nobody
-            for h in untasked:
-                ended = [t["id"] for t in self.hyp_tasks(h["id"]) if t["state"] in TASK_DONE]
-                gone = max(ended, default=None)  # what made a task necessary again: the newest one of it that ended; a
-                self.add(type="tree-recorded", to="coordinator", subject=h["id"], frm="cli",  # second time is news
-                         ask=f"{h['id']} ({h.get('title')}) is active and untested and no hypothesis task is open: make "
-                             "and release a hypothesis task for it",
-                         since=self.since([h["id"], *ended], h.get("updated_at") or h.get("created_at")),
-                         cmd=f"rl task create --kind hypothesis --targets {h['id']} --priority 1 --reason .. ; "
-                             "rl task release T-x", extra={"rev": gone} if gone else {})
+                h["disposition"] == "active" and h["evidence_status"] == "untested" and not h.get("defer_reason")
+                for h in hypotheses):
+            self.candidates(hypotheses)
+
+    def tree_dispatch(self, h: dict, candidate: bool = False) -> None:
+        from .tree import approval_for
+        hid = h["id"]
+        if h["evidence_status"] != "untested" or h.get("defer_reason"):
+            return
+        tasks = self.hyp_tasks(hid)
+        if any(t["state"] not in TASK_DONE for t in tasks):
+            return  # coordinator's schedule already lists queued tasks, including their current command
+        parent = parent_of(self.tx, hid)
+        if parent and self.tx.require(parent)["evidence_status"] != "supported":
+            return
+        route, approval = approval_for(self.tx, h, self.asks)
+        if route and not approval:
+            self.add(type="tree-revision-pending" if h["revision"] > 1 else "tree-unapproved",
+                     to="coordinator", subject=hid, frm="cli", extra={"rev": h["revision"]},
+                     ask=f"check approval for {hid} revision {h['revision']} from {route}",
+                     cmd=f"rl show {route}", since=h.get("updated_at") or h["created_at"])
+            return
+        events = [e for t in tasks for e in self.tx.events(f"task.{t['state']}", t["id"])]
+        events += self.tx.events("hypothesis.undeferred", hid) + self.tx.events("hypothesis.flag_settled", hid)
+        if parent:
+            events += self.tx.events("hypothesis.gate_opened", parent)
+        source = max(events, key=lambda e: e["seq"], default=None)
+        rev = ".".join(map(str, (h["revision"], (approval or {}).get("id") or "-", (source or {}).get("seq") or 0)))
+        extra = {"rev": rev}
+        since = max(filter(None, [h.get("created_at"), (source or {}).get("created_at"),
+                                  (approval or {}).get("answered_at")]))
+        note = f"{h.get('label')} {h['title']}; tier {h.get('tier') or 'undecided'}"
+        if route:
+            note += f" · {route}, {approval['id']} covers {hid}@{h['revision']}"
+        if (h.get("tier") or "undecided") == "undecided":
+            self.add(type="tier-undecided", to="coordinator", subject=hid, extra=extra, since=since, frm="cli",
+                     ask="its tier is undecided: ask the user for one before its test starts",
+                     cmd=f"rl hypothesis revise {hid} --tier low|mid|high --reason \"<the user's words>\"",
+                     note=note)
+            return
+        self.add(type="candidate-ready" if candidate else "tree-recorded", to="coordinator", subject=hid,
+                 frm="cli", extra=extra, since=since, note=note,
+                 ask=f"{hid} is eligible and no hypothesis task is open: choose whether to create and release one",
+                 cmd=f"rl task create --kind hypothesis --targets {hid} --priority 1 --reason .. ; rl task release T-x"
+                     + (f" | rl hypothesis defer {hid} --reason .." if candidate else ""))
 
     def repository_due(self) -> bool:
         """The coordinator still makes the project's GitHub repository once the user has approved the tree (rl compute
@@ -1154,13 +1213,7 @@ class Rules:
                          cmd=f"tell the coordinator (it records your words: rl hypothesis keep|drop {h['id']} "
                              "--answer \"<your words>\")", note=f"{doubt.get('basis')} · options: {doubt.get('options')}")
             else:
-                self.add(type="candidate-ready", to="coordinator", subject=h["id"], frm="cli",
-                         ask=f"{h['id']} ({h.get('title')}) is a candidate and no hypothesis is being tested: make and "
-                             f"release a task for the one to test, or defer the ones not now",
-                         since=self.since([h["id"]], h.get("created_at")),
-                         cmd=f"rl task create --kind hypothesis --targets {h['id']} --priority 1 --reason .. ; "
-                             f"rl task release T-x | rl hypothesis defer {h['id']} --reason ..",
-                         note=f"tier {h.get('tier') or 'undecided'}" + (f" · {h['cost']}" if h.get("cost") else ""))
+                self.tree_dispatch(h, candidate=True)
 
     def stopped(self) -> None:
         """A session still open on a task cancelled, or taken from it (3.2): told once to stop working on it; the
@@ -1205,9 +1258,21 @@ class Rules:
         """An ended delegation's original author can close its session once the session's work is done."""
         opened = {s["name"]: s for s in self.sessions if s["status"] == "open"
                   and s["role"] in ("researcher", "reviewer")}
+        busy = {i.to for i in has_work(self.items)}
+        from .roles import TREE_BUILDER
+        from .tree import closing_handoff, has_draft
+        builder = next((s for s in reversed(self.sessions)
+                        if s["name"] == TREE_BUILDER and s["status"] == "open"), None)
+        if builder and TREE_BUILDER not in busy and (route := closing_handoff(self.tx, builder)) \
+                and not (self.project and has_draft(self.project, self.tx)):
+            did = route["id"]
+            retry = builder.get("tree_close_retry") or 0
+            self.add(type="close-session", to="coordinator", subject=did, frm=TREE_BUILDER,
+                     ask=f"retry rl tree receive {did} to close its tree builder when ready",
+                     cmd=f"rl tree receive {did}", since=route["tree_handoff"]["received"],
+                     extra={"rev": builder["id"], "retry": retry})
         if not opened:
             return
-        busy = {i.to for i in has_work(self.items)}
         busy.update(t["holder"] for t in self.tasks if t.get("holder") and t["state"] not in TASK_DONE)
         for att in self.attempts:
             if att["execution_state"] == "ended":

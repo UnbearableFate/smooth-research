@@ -5,6 +5,8 @@ receiving it. Nothing here is stored.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from . import gitops
 from .project import Project
 from .research import task_design, task_experiment
@@ -75,6 +77,19 @@ def design_count(project: Project, task: dict) -> int | None:
     return gitops.commits_after_known(project, base, task.get("delivered_commit"), task.get("branch")) if base else None
 
 
+def _artifact_path(address: str, tid: str, verification: dict) -> str:
+    if Path(address).is_absolute():
+        return address
+    location = verification.get("read_at")
+    if location == "project":
+        return f"{address} (relative to the project root at import)"
+    if location == "task":
+        return f"{address} (relative to {tid}'s worktree at import)"
+    if verification.get("check") == "ambiguous_locally":
+        return f"{address} (location unresolved: copies differed at import)"
+    return f"{address} (location unresolved: no absolute address recorded)"
+
+
 def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
     """9.2: for an execute or prep task. Every line that needs git says it does not know when git cannot say (a
     snapshot of records only), and the others are written all the same."""
@@ -94,21 +109,37 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
     wait = dispatch_wait(tx, task)
     if wait:
         lines.append(f"dispatch wait: {wait.text}")
-    attempts = [a for r in tx.all("Run", task_id=tid) for a in tx.all("Attempt", run_id=r["id"])]
+    runs = tx.all("Run", task_id=tid)
+    attempts = [a for r in runs for a in tx.all("Attempt", run_id=r["id"])]
     ended = [a for a in attempts if a["execution_state"] == "ended"]
     ok = [a for a in ended if a["outcome"] == "success"]
     lines.append(f"attempts   {len(ended)} ended: {len(ok)} success, {len(ended) - len(ok)} other"
                  + (f"; {len(attempts) - len(ended)} not ended" if len(attempts) > len(ended) else ""))
-    runs = tx.all("Run", task_id=tid)
+    results = [x for a in attempts for x in tx.all("Result", attempt_id=a["id"])]
     evidence_runs = [r for r in runs if r["category"] == "evidence"]
     if task["kind"] == "execute":
         dev = [r for r in evidence_runs if r.get("deviates")]
         lines.append(f"arms       {len(evidence_runs) - len(dev)}/{len(evidence_runs)} evidence runs match the "
                      f"design, {len(dev)} deviation(s)" + (f" ({', '.join(r['id'] for r in dev)})" if dev else ""))
-        results = [x for a in attempts for x in tx.all("Result", attempt_id=a["id"])]
         evs = [e["id"] for e in tx.all("Evidence", task_id=tid)]
         lines.append(f"results    {len([r for r in results if r['status'] == 'complete'])} complete; evidence "
                      f"{', '.join(evs) or 'none'}")
+    artifacts = []
+    for result in results:
+        checks = result.get("verification") or []
+        for index, artifact in enumerate(result["manifest"].get("artifacts") or []):
+            if not isinstance(artifact, dict):
+                continue
+            role = f" ({artifact['role']})" if artifact.get("role") else ""
+            for key in ("path", "uri"):
+                address = artifact.get(key)
+                if isinstance(address, str) and address:
+                    if key == "path":
+                        check = checks[index] if index < len(checks) else {}
+                        address = _artifact_path(address, tid, check if check.get("path") == address else {})
+                    artifacts.append(f"  {result['attempt_id']} {result['id']}{role} {key}: {address}")
+    if artifacts:
+        lines += ["run artifacts (recorded addresses):", *dict.fromkeys(artifacts)]
     rounds = [r for r in task_rounds(tx, tid) if r.get("review_kind") == "design"]
     if rounds:
         r = rounds[-1]

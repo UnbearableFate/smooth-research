@@ -350,17 +350,22 @@ def status_lines(store: Store) -> list[str]:
         unsure = sorted(n for n, st in states.items() if st == "unknown" and n in opened)
         if unsure and not herdr.problem():
             lines.append(f"agent not checked ({len(unsure)}): " + ", ".join(unsure) + " (herdr did not answer)")
-        over = sorted(n for n in opened if n not in {i.to for i in inbox.has_work(items)} and sessions.finished(tx, n))
+        over = sorted(n for n in opened if n not in {i.to for i in inbox.has_work(items)} and n != "tree-builder" and sessions.finished(tx, n))
         lines.append(f"work ended, session still open ({len(over)}):")
         lines += [f"  {n}: rl session close {n}" for n in over]
-        missed = {n: c for n, c in sessions.not_taken_up_all(tx).items() if n in opened}
+        approvals = [i.cmd for i in items if i.type == "tree-approval" or
+                     (i.type == "close-session" and i.frm == "tree-builder")]
+        lines += list(dict.fromkeys(approvals))
         deaf: dict[str, list[str]] = {}
-        for i in items:
-            if i.to in missed and missed[i.to].get(i.key(), 0) >= sessions.TYPE_TRIES:
-                deaf.setdefault(i.to, []).append(i.key())
+        for row in sessions_open:
+            n = row["name"]
+            pending = row.get("prompt_deliveries") or {}
+            for i in items:
+                if i.to == n and (pending.get(i.key()) or {}).get("tries", 0) >= sessions.TYPE_TRIES:
+                    deaf.setdefault(n, []).append(i.key())
         if deaf:
-            lines.append("not typed any more (typed and not taken up):")
-            lines += [f"  {n} did not take up notices ({', '.join(keys[:3])}): look at its pane" for n, keys in
+            lines.append("prompt delivery still unconfirmed after retries:")
+            lines += [f"  {n} has unconfirmed prompts ({', '.join(keys[:3])}): look at its pane" for n, keys in
                       deaf.items()]
         dialogs = [x for x in opened.values() if x.get("needs_decision")]
         if dialogs:
@@ -463,11 +468,17 @@ def cmd_tree(args):
         return tree.check(store)
     if a == "record":
         return tree.record(store, _actor(args), args.approval)
+    if a == "complete":
+        return tree.complete(store, _actor(args), args.request, args.route, args.approval, args.constraints)
+    if a == "receive":
+        return tree.receive(store, _actor(args), args.id)
     with store.read() as tx:
         lines = research.tree_lines(tx)
-    if tree.has_draft(store.project):
-        lines.append(f"an unrecorded draft is in {tree.DRAFT_DIR}/{tree.DRAFT_FILE} (rl tree check; rl view draws "
-                     "it on the research page)")
+        if tree.has_draft(store.project, tx):
+            lines.append(f"an unrecorded draft is in {tree.DRAFT_DIR}/{tree.DRAFT_FILE} (rl tree check; rl view draws "
+                         "it on the research page)")
+        elif owner := tree.consumed_draft(tx, tree.draft_digest(store.project)):
+            lines.append(f"the retained draft belongs to completed route {owner}")
     return {"summary": "\n".join(lines) or "no hypotheses yet"}
 
 
@@ -620,8 +631,8 @@ def cmd_decide(args):
     store, actor = _store(args), _actor(args)
     if args.final:
         return research.finalize(store, actor, args.final)
-    if not args.kind or not args.rationale:
-        raise RLError("INVALID", "rl decide --kind verdict|stop|route|phase --targets .. --rationale .. (or rl decide "
+    if not args.kind:
+        raise RLError("INVALID", "rl decide --kind verdict|stop|route|phase --targets .. (--rationale .. or --rationale-file ..) (or rl decide "
                                  "--final D-x)")
     highlights = load_json_arg(args.highlights) or []
     return research.decide(store, actor, args.kind, L(args.targets), args.rationale, L(args.based_on), args.status,
@@ -963,7 +974,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("tree", cmd_tree, "the hypothesis tree, one line each; open: the tree builder, in its own tab; "
                                "prompt, check, record: its draft, which it goes through with the user and records "
                                "once they approve")
-    ss = sp.add_subparsers(dest="action", metavar="{open,prompt,check,record}", parser_class=_StrictParser)
+    ss = sp.add_subparsers(dest="action", metavar="{open,prompt,check,record,complete,receive}", parser_class=_StrictParser)
     s = ss.add_parser("open", help="open the tree builder (tree-builder) on a tree request: the documents to read "
                                    "and the user's words; it is told, and opened in its own tab when not open")
     s.add_argument("--from", dest="from_", nargs="+", action="extend", metavar="DOC",
@@ -977,6 +988,13 @@ def build_parser() -> argparse.ArgumentParser:
                                      "the user's approval; tell the coordinator; then delete the draft")
     s.add_argument("--approval", help="the user's words approving it (without: recorded all the same, flagged "
                                       "unapproved)")
+    s = ss.add_parser("complete", help="complete a tree request with an existing revised route and approval")
+    s.add_argument("--request", type=int, required=True)
+    s.add_argument("--route", required=True)
+    s.add_argument("--approval", required=True, help="the user's answered approval RQ-x")
+    s.add_argument("--constraints", required=True, help="the sealed constraints revision DOC-x@N")
+    s = ss.add_parser("receive", help="receive the recorded approval and close its idle tree builder when safe")
+    s.add_argument("id", help="the recorded route decision D-x")
     sp = add("refs", cmd_refs, "check locators and print their expansion")
     sp.add_argument("refs", nargs="+")
     sp = add("link", cmd_link, "relate two records: " + ", ".join(LINKABLE))
@@ -1102,7 +1120,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--kind", choices=["verdict", "stop", "route", "phase"])
     sp.add_argument("--targets")
     sp.add_argument("--rationale")
-    sp.add_argument("--rationale-file")
+    sp.add_argument("--rationale-file", help="Markdown rationale in a regular file; supplies the summary if --rationale is omitted")
     sp.add_argument("--based-on")
     sp.add_argument("--status", help="verdict: supported|challenged|inconclusive; stop: paused|retired")
     sp.add_argument("--supports")
@@ -1227,7 +1245,7 @@ def build_parser() -> argparse.ArgumentParser:
                                    "accepts the author's reason for a rejected finding, leaving it open disputes it; "
                                    "{\"ref\": \"RV-x#Fn\", \"status\": ..} closes a finding an ended design round "
                                    "of the same task left open (rl pack lists them)")
-    s.add_argument("--doc", help="the answer document file")
+    s.add_argument("--doc", help="optional attachment, supplied as a regular file")
     s = ss.add_parser("reject", help="the author declines a finding with its reason (no consent needed)")
     s.add_argument("id", help="RV-x#Fn")
     s.add_argument("--reason", required=True)

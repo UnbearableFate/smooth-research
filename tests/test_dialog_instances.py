@@ -153,6 +153,7 @@ def test_a_session_with_no_host_session_id_is_asked_for_it_once_when_it_is_first
     with project.read() as tx:
         assert len(tx.events("session.id", S)) == 1
     ok(rl("session", "close", S, "--force"))
+    project.project.config["models"]["scientist"] = [codex]
     sessions.open_session(project, S, [])
     assert fake.agents[opened(project)[S]["herdr_pane"]]["args"][:2] == ["resume", "cdx-0001"]  # the same conversation
 

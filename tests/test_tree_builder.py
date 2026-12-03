@@ -90,19 +90,26 @@ def test_the_draft_goes_through_the_user_and_new_words_are_news_to_the_tree_buil
     assert "A draft already exists" in ok(rl("tree", "prompt", who=B))
 
 
-def test_the_tree_builder_records_the_tree_and_the_coordinator_is_told(project, rl, fake):
+def test_the_tree_builder_records_the_tree_and_the_coordinator_is_told(project, rl, fake, monkeypatch):
     ok(rl("tree", "open", who=C))
     write_draft(project)
     ok(rl("session", "open", C))
+    builder = opened(project)[B]
+    monkeypatch.setenv("SMOOTH_RESEARCH_SESSION_INSTANCE", builder["id"])
     out = ok(rl("tree", "record", "--approval", "yes, go ahead", who=B))
-    assert "notice: coordinator: told tree-recorded" in out
-    assert "next: tell the user the tree is recorded" in out and "flag:" not in out
+    assert "notice: coordinator: told tree-approval D-0001" in out
+    assert "yes, go ahead" in fake.prompts[-1][1] and "RQ-0001" in fake.prompts[-1][1]
+    assert "next: tell the user that the tree is recorded" in out and "flag:" not in out
     r = request(project)
     assert r["state"] == "recorded" and r["recorded"] == "D-0001"
-    assert types(project, C) == ["tree-recorded"] and types(project, B) == []
+    assert "tree-recorded" in types(project, C) and not types(project, B)
+    assert "rl tree receive D-0001" in ok(rl("session", "list"))
+    assert "tree-builder: closed" in ok(rl("tree", "receive", "D-0001", who=C))
+    ok(rl("tree", "receive", "D-0001", who=C))
+    assert fake.calls.count(("tab", "close", builder["herdr_tab"])) == 1
+    assert B not in opened(project)
     with project.read() as tx:
         assert sessions.finished(tx, B)
-    assert any(line.startswith(B) and "its work ended" in line for line in sessions.rows(project))
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope",
           "about 0.1 cpu·h", "--reason", "the main claim", who=C))
     assert "tree-recorded" not in types(project, C)

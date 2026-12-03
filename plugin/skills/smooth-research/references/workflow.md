@@ -72,6 +72,21 @@ reject-result RES-x --reason ..` when the result itself is wrong: what rests on 
 by `{{rl}} show` as "rests on what no longer holds" (read from the records, so it goes away when the basis is
 corrected), put before the conclusion reviewer, and flagged (`basis-broken`) when such a decision is finalized.
 
+### Raw artifact handoff
+
+The experimenter records the experiment data and lists the raw files in `artifacts`, with each file's absolute
+local or shared `path` or its resource `uri`. Keep raw files out of Git. When an unsuccessful attempt leaves
+files, import a partial result before retrying or marking its end handled. The delivery's check lines show the
+result IDs and recorded addresses. Resolve any ambiguous older relative paths before deciding what to delete.
+
+With the delivery, use `{{rl}} question --to <scientist> --on RES-x [--ref RES-y,RES-z] --text ..` to ask for a
+decision on those files and mention planned reuse. The supervising scientist replies on that question and names
+the files to delete or retain. Once the experiment data is recorded, delete large files such as checkpoints
+whenever possible. For each retained large file, record its address and the concrete follow-up that needs it.
+The experimenter carries out the decision after the job ends and closes the question. If the scientist ran the
+experiment on their own task, they hand the decision to the coordinator. The same handoff applies when a task is
+cancelled and leaves files. Resolve the disposition of raw files in the worktree before removing it.
+
 ## Compute resources and remote runs
 
 `compute` in `smooth-research.yaml` names where experiments run; `{{rl}} compute` lists the resources and
@@ -111,7 +126,7 @@ may share a workspace: what an attempt has there (its run directory, its use of 
 project's id, and a source stage is shared by commit.
 
 The project's GitHub repository: once the user has approved the tree, the coordinator runs `{{rl}} compute repo` (it
-is in the item `tree-recorded`). With `compute.repository: github-private` (what `{{rl}} init` writes) and no git
+is in the item `tree-repository`). With `compute.repository: github-private` (what `{{rl}} init` writes) and no git
 remote yet, it uses `gh repo create --private` to make a private repository named after the project directory, adds
 it as the git remote (`origin`, or the one the `code: git` resources name) and pushes the current branch. A remote
 that is there stays; `none` makes nothing. What it cannot do (no `gh` on PATH, gh not logged in, the name taken, no

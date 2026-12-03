@@ -89,9 +89,9 @@ dialog than the one you were told of. The coordinator's own is the user's, liste
 types into open idle sessions the items they were not told of (a notice that did not get through, items the
 coordinator's pane held back, a job past its expected end), reminds once of an item waiting longer than
 `agents.deadlines`, and records sessions at a dialog. It opens a session only when work did not reach it (no
-session open, the oldest untold work item two beats old; never the coordinator or the tree builder, never one closed
-with `{{rl}} session close`: close it that way to keep it closed). It claims and closes nothing and changes no
-research record. When it is not running, nothing stops: `{{rl}} view` draws the page, `{{rl}} inbox` shows what waits.
+session open and the oldest untold work item two beats old). It also restores a missing coordinator when a recorded
+tree approval awaits receipt and can reopen a tree request that arrived during its previous session's close. Sessions
+closed by hand stay closed. The observer leaves closing to the session that receives the instruction. When it is not running, nothing stops: `{{rl}} view` draws the page, `{{rl}} inbox` shows what waits.
 
 ## Subagents
 
@@ -101,4 +101,6 @@ Subagents do not claim tasks, write records or talk to other sessions. The coord
 questions about code, logs and outputs through a read-only subagent, so the material stays out of its context.
 The hypothesis tree is drafted by a session, not a subagent: the tree builder (`tree-builder`, role `tree`, on
 `models.tree`: claude opus at effort high by default, then codex at xhigh), which the coordinator opens with `{{rl}} tree open`
-and the user talks to in its tab until they approve the draft (`{{rl}} tree prompt` tells it how).
+and the user talks to in its tab until they approve the draft (`{{rl}} tree prompt` tells it how). The coordinator
+runs `{{rl}} tree receive D-x` to acknowledge the approval and close its bound builder when it is idle. Retry the
+same command when the inbox reports a pending close.

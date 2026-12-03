@@ -9,8 +9,12 @@ import re
 
 import flow
 import pytest
+import yaml
 
 from smooth_research import adapters, herdr, launch, page, sessions, usage, watch
+from smooth_research.project import find_project
+from smooth_research.roles import ENV_SESSION, ENV_SESSION_INSTANCE
+from smooth_research.store import Store
 from smooth_research.util import RLError
 
 
@@ -22,20 +26,26 @@ class FakeHerdr:
         self.tabs: dict[str, str] = {}  # tab id -> label
         self.agents: dict[str, dict] = {}  # pane id -> {name, status, seq}
         self.prompts: list[tuple[str, str]] = []
+        self.next_tab = 0
+        self.env: dict[str, dict[str, str]] = {}
+        self.without_receipt: set[str] = set()
         self.deaf: set[str] = set()  # panes whose agent takes up nothing typed
 
     def call(self, *args, timeout=90):
         self.calls.append(args)
         group, command, rest = args[0], args[1], list(args[2:])
         if (group, command) == ("tab", "create"):
-            n = len(self.tabs) + 1
+            self.next_tab += 1
+            n = self.next_tab
             tab, pane = f"w1:t{n}", f"w1:p{n}"
             self.tabs[tab] = rest[rest.index("--label") + 1]
+            self.env[pane] = dict(rest[n + 1].split("=", 1) for n, arg in enumerate(rest) if arg == "--env")
             return {"tab": {"tab_id": tab}, "root_pane": {"pane_id": pane}}
         if (group, command) == ("tab", "close"):
             tab = rest[0]
             self.tabs.pop(tab, None)
             self.agents.pop(tab.replace(":t", ":p"), None)
+            self.env.pop(tab.replace(":t", ":p"), None)
             return {}
         if (group, command) == ("tab", "focus"):
             self.focused = rest[0]
@@ -69,6 +79,11 @@ class FakeHerdr:
             self.prompts.append((rest[0], rest[1]))
             if rest[0] in self.deaf and "--wait" in rest:  # typed; the agent shows no reaction
                 raise RLError("HERDR", "stalled", herdr_code="agent_prompt_stalled")
+            env = self.env.get(rest[0], {})
+            _, marker, token = rest[1].rpartition(" [delivery ")
+            if marker and rest[0] not in self.without_receipt and ENV_SESSION_INSTANCE in env:
+                store = Store(find_project(env["SMOOTH_RESEARCH_PROJECT"]), env[ENV_SESSION])
+                sessions.confirm_prompt(store, env[ENV_SESSION_INSTANCE], token.rstrip("]"), 1)
             return {}
         raise AssertionError(f"unexpected herdr call {args}")
 
@@ -124,6 +139,36 @@ def test_a_gone_agent_ends_its_record_and_the_next_command_for_it_opens_it_again
     assert "which arm first?" in fake.prompts[-1][1]
     with project.read() as tx:
         assert tx.require("T-0001")["holder"] == S  # still its task
+
+
+@pytest.mark.parametrize("change", ["none", "model", "effort", "directory"])
+def test_manual_reopen_uses_the_configured_entry_and_resumes_only_a_matching_conversation(project, rl, fake, change):
+    flow.approved(project, rl)
+    first = opened(project)[S]
+    chosen = first["entry"]
+    if change == "model":
+        chosen = f"claude:another-model@{first['effort']}"
+    elif change == "effort":
+        chosen = f"claude:{first['model']}@low"
+    if chosen != first["entry"]:
+        (project.project.root / "smooth-research.yaml").write_text(
+            yaml.safe_dump({"models": {"scientist": [chosen, first["entry"]]}}), encoding="utf-8")
+        flow.ok(rl("session", "open", S))
+        assert opened(project)[S]["id"] == first["id"]
+    flow.ok(rl("session", "close", S))
+    if change == "directory":
+        with project.write() as tx:
+            tx.update(first["id"], {"cwd": str(project.project.root.parent / "old checkout")})
+    flow.ok(rl("session", "open", S))
+    now = opened(project)[S]
+    assert now["id"] != first["id"] and now["entry"] == chosen
+    args = fake.agents[now["herdr_pane"]]["args"]
+    if change == "none":
+        assert args[args.index("--resume") + 1] == first["host_session_id"]
+    else:
+        assert "--session-id" in args and "--resume" not in args
+        assert now["host_session_id"] != first["host_session_id"]
+    assert "pack" in fake.prompts[-1][1] and "inbox" in fake.prompts[-1][1]
 
 
 def test_a_session_being_started_is_left_to_its_opener(project, rl, fake):
@@ -311,48 +356,46 @@ def test_nothing_is_typed_into_a_dialog_herdr_reports_as_idle(project, rl, fake,
     assert len(mine()) == 2 and "which arm first?" in mine()[-1]
 
 
-def test_a_notice_typed_and_not_taken_up_is_not_told_and_is_typed_again_three_times(project, rl, fake):
-    """llm-opt bugfix design 2 (002): herdr accepted the text, the agent never saw it, and it counted as told."""
+def test_unconfirmed_prompt_retries_after_grace_and_keeps_its_item(project, rl, fake, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
     flow.approved(project, rl)
-    s = opened(project)[S]
-    pane = s["herdr_pane"]
+    pane = opened(project)[S]["herdr_pane"]
     fake.deaf.add(pane)
+    clock = [time.time()]
+    monkeypatch.setattr(sessions, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
     mine = lambda: [t for p, t in fake.prompts if p == pane]  # noqa: E731
     before = len(mine())
     out = flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "which arm first?", who="coordinator"))
-    assert "typed but not taken up" in out and len(mine()) == before + 1
-    assert not [k for k in opened(project)[S].get("told") or {} if k.startswith("question:")]
-    with project.read() as tx:
-        [key] = [k for k in sessions.not_taken_up(tx, S) if k.startswith("question:")]
-    watch.beat(project)  # typed again by the observer
-    watch.beat(project)  # and a third time
-    assert len(mine()) == before + 3
-    with project.read() as tx:
-        assert sessions.not_taken_up(tx, S)[key] == 3
-    watch.beat(project)  # not typed any more
-    assert len(mine()) == before + 3
-    assert "did not take up notices" in sessions.wake(project, S)
-    assert len(mine()) == before + 3
-    status = flow.ok(rl("status"))
-    assert f"{S} did not take up notices" in status and "look at its pane" in status
-    # the hooks still hand it over: it is not told
+    assert "prompt delivery unconfirmed" in out and len(mine()) == before + 1
+    for tries in range(1, sessions.TYPE_TRIES + 1):
+        assert len(mine()) == before + tries
+        pending = opened(project)[S]["prompt_deliveries"]
+        [key] = [k for k in pending if k.startswith("question:")]
+        assert pending[key]["tries"] == tries
+        watch.beat(project)
+        flow.ok(rl("session", "open", S))
+        assert len(mine()) == before + tries
+        clock[0] += sessions.DELIVERY_GRACE_S + 1
+        watch.beat(project)
+    assert len(mine()) == before + sessions.TYPE_TRIES
+    assert f"{S} has unconfirmed prompts" in flow.ok(rl("status"))
     with project.read() as tx:
         assert key in {i.key() for i in sessions.untold(tx, project.project.config, S, opened(project)[S])}
 
 
-def test_misses_on_one_question_do_not_stop_notices_of_the_next(project, rl, fake):
-    """Code review of 186314d, finding 8: each question is its own item; a submission counts a miss once."""
+def test_pending_question_does_not_appear_in_another_questions_prompt(project, rl, fake):
     flow.approved(project, rl)
     pane = opened(project)[S]["herdr_pane"]
     fake.deaf.add(pane)
     flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "first?", who="coordinator"))
-    flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "second?", who="coordinator"))
-    with project.read() as tx:
-        counts = sessions.not_taken_up(tx, S)
-    assert counts and max(counts.values()) <= 2 and len([k for k in counts if k.startswith("question:")]) == 2
     fake.deaf.discard(pane)
-    flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "third?", who="coordinator"))
-    assert "third?" in fake.prompts[-1][1]
+    flow.ok(rl("question", "--to", S, "--on", "T-0001", "--text", "second?", who="coordinator"))
+    assert "second?" in fake.prompts[-1][1] and "first?" not in fake.prompts[-1][1]
+    row = opened(project)[S]
+    assert any(key.startswith("question:") and key.endswith("!MSG-0001") for key in row["prompt_deliveries"])
+    assert any(key.startswith("question:") and key.endswith("!MSG-0002") for key in row["told"])
 
 
 def test_an_observer_started_here_for_another_project_is_not_this_ones(project, tmp_path):

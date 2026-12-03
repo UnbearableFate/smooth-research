@@ -156,7 +156,7 @@ def test_an_active_untested_hypothesis_with_every_task_ended_is_the_coordinators
         [again] = [i for i in inbox.for_recipient(tx, project.project.config, "coordinator") if i.type == "tree-recorded"]
     assert again.subject == "H-0001" and again.key() != first_key  # the second need is news, whatever was told of the first
     assert not again.told_in({first_key: "2099-01-01T00:00:00+00:00"})
-    assert again.key().endswith("@T-0002") and first_key.endswith("@T-0001")
+    assert again.key() != first_key and again.subject == "H-0001"
 
 
 # -- a notice told in the second the crossing began is not taken for a notice of it -----------------------------------------

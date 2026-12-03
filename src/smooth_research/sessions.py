@@ -27,17 +27,19 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import fcntl
 import json
 import os
 import shlex
 import socket
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import adapters, gitops, herdr, inbox, launch, usage
-from .project import agents_value, usable_entries
+from .project import Project, agents_value, usable_entries
 from .roles import TALKS_WITH_USER, TREE_BUILDER, parse, task_of
 from .schema import TASK_DONE
 from .store import Store, Tx
@@ -86,9 +88,15 @@ def finished(tx: Tx, name: str) -> bool:
 
 
 def notice_line(item: inbox.Item) -> str:
+    if item.to.startswith("researcher-") and item.type in ("task-card", "returned", "merge-conflict"):
+        queued = item.extra.get("queued")
+        attempts = f" Check whether {queued} still appears there as queued." if queued else ""
+        return (f"{NOTICE} {item.type} {item.subject} (revision {item.extra.get('rev')}): "
+                "check rl inbox for the current task card and follow it if it still waits on you."
+                f"{attempts} If the card is gone, end this turn.")
     note = f" — {' '.join(str(item.note).split())[:200]}" if item.note else ""
     # a dialog is answered for the instance the one told of saw: the command that names it goes with the notice
-    cmd = f" — {item.cmd}" if item.type in ("session-needs-decision", "close-session") and item.cmd else ""
+    cmd = f" — {item.cmd}" if item.type in ("session-needs-decision", "close-session", "tree-approval") and item.cmd else ""
     return f"{NOTICE} {item.type} {item.subject}: {item.ask}{note}{cmd}"
 
 
@@ -152,24 +160,37 @@ def settle(store: Store, write, budget: float = NOTICE_BUDGET_S) -> bool:
 def mark_told(store: Store, sid: str, items: list[inbox.Item], how: str, budget: float = NOTICE_BUDGET_S) -> bool:
     """Note the items as told the session; False when the store stayed busy for the whole budget."""
     stamp = now_utc()
+    recorded = False
 
     def write(tx: Tx) -> None:
+        nonlocal recorded
         s = tx.require(sid, "Session")
+        if s["status"] != "open" or tree_is_closing(store.project, s):
+            return
         told = dict(s.get("told") or {})
         told.update({i.key(): stamp for i in items})
-        tx.update(sid, {"told": told})
+        pending = dict(s.get("prompt_deliveries") or {})
+        stamps = {token for i in items for prefix in PROMPT_PREFIXES
+                  if (entry := pending.pop(prefix + i.key(), None)) for token in _prompt_tokens(entry)}
+        entry = pending.get(FIRST_PROMPT)
+        first = entry is not None and bool(stamps.intersection(_prompt_tokens(entry)))
+        if first:
+            pending.pop(FIRST_PROMPT, None)
+        tx.update(sid, {"told": told, "prompt_deliveries": pending,
+                        **({"last_prompt_at": stamp} if first else {})})
         for i in items:
             tx.event("notice", i.subject, f"{i.type} to {s['name']}: {how}")
-    return settle(store, write, budget)
+        recorded = True
+
+    return settle(store, write, budget) and recorded
 
 
 # -- choosing a model and a folder ------------------------------------------------------------------------------
 
 
-def choose_entry(store: Store, role: str, prefer: str | None = None) -> adapters.Entry | None:
+def choose_entry(store: Store, role: str) -> adapters.Entry | None:
     """The first configured entry of the role whose executable is here, the hosts whose subscription runs low
-    (usage.switch_left_percent) put last; prefer (the entry of the session's earlier conversation) when it is still
-    in the list and usable. Read when a session opens; an open session keeps its model (3.3)."""
+    (usage.switch_left_percent) put last. Read when a session opens; an open session keeps its model."""
     entries = [e for e in usable_entries(store.project.config, role)
                if e.entry != "manual" and adapters.available(e) is None]
     try:
@@ -177,12 +198,16 @@ def choose_entry(store: Store, role: str, prefer: str | None = None) -> adapters
     except Exception:  # a reading that cannot be parsed changes no choice
         low = {}
     entries.sort(key=lambda e: e.entry in low)  # hosts at their limit last, none left out: one entry is always kept
-    if prefer:
-        same = [e for e in entries if str(e) == prefer]
-        # the entry of its earlier conversation, unless its host is at its limit and another host is not (design 2026-12-01, B6)
-        if same and (same[0].entry not in low or entries[0].entry in low):
-            return same[0]
     return entries[0] if entries else None
+
+
+def _resume_id(rows: list[dict], entry: adapters.Entry, cwd: str) -> str | None:
+    """An opening that never started has no conversation. A started one can still lack a recorded host id."""
+    earlier = next((s for s in reversed(rows) if s.get("host_session_id") or s.get("herdr_pane") or s.get("terminal")),
+                   None)
+    if earlier and earlier.get("entry") == str(entry) and earlier.get("cwd") == cwd:
+        return earlier.get("host_session_id")
+    return None
 
 
 def folder(store: Store, tx: Tx, name: str) -> str:
@@ -291,14 +316,19 @@ def exec_coordinator(store: Store) -> None:
         print("the coordinator runs already in a terminal; rl session close coordinator ends its record",
               flush=True)
         return
-    with store.read() as tx:
-        rows = tx.all("Session", name="coordinator")
-    earlier = next((o for o in reversed(rows) if o.get("host_session_id") and o.get("entry") == str(entry)), None)
-    resume = earlier["host_session_id"] if earlier else None
-    host_session = resume or (str(uuid.uuid4()) if entry.entry in ("claude", "pi") else None)
     root = str(store.project.root)
+    rl = launch.rl_command(store.project)
+    with store.read() as tx:
+        items = inbox.for_recipient(tx, store.project.config, "coordinator")
+    first = (f"{NOTICE} You are coordinator. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
+             "waits on you. ") + " | ".join(notice_line(i) for i in items[:FIRST_ITEMS])
+    env = {**os.environ, "SMOOTH_RESEARCH_PROJECT": root, "SMOOTH_RESEARCH_SESSION": "coordinator",
+           "SMOOTH_RESEARCH_RL": rl}
     with store.write() as tx:
-        for o in tx.all("Session", name="coordinator"):
+        rows = tx.all("Session", name="coordinator")
+        resume = _resume_id(rows, entry, root)
+        host_session = resume or (str(uuid.uuid4()) if entry.entry in ("claude", "pi") else None)
+        for o in rows:
             if o["status"] == "open":  # a stale record (its pane is gone): this terminal replaces it
                 tx.update(o["id"], {"status": "ended", "ended_at": now_utc()})
         sid = tx.next_id("Session")
@@ -309,24 +339,19 @@ def exec_coordinator(store: Store) -> None:
                               "conversations": 1 + sum(o.get("conversations") or 0 for o in rows)})
         tx.event("session.opened", "coordinator", f"{entry} in a terminal in {root}"
                  + (f", going on with {resume}" if resume else ""))
-    rl = launch.rl_command(store.project)
-    with store.read() as tx:
-        items = inbox.for_recipient(tx, store.project.config, "coordinator")
-    first = (f"{NOTICE} You are coordinator. Run `{rl} pack` and work from what it prints; `{rl} inbox` lists what "
-             "waits on you. ") + " | ".join(notice_line(i) for i in items[:FIRST_ITEMS])
-    args = launch.launch_args(store, entry, "coordinator", "coordinator", host_session, resume=bool(resume))
-    argv = [adapters.EXECUTABLES[entry.entry], *[a for a in args if a], first]
-    env = {**os.environ, "SMOOTH_RESEARCH_PROJECT": root, "SMOOTH_RESEARCH_SESSION": "coordinator",
-           "SMOOTH_RESEARCH_RL": rl}
-    if items:
-        mark_told(store, sid, items[:FIRST_ITEMS], "in the first prompt")
-    os.chdir(root)
     try:
+        args = launch.launch_args(store, entry, "coordinator", "coordinator", host_session, resume=bool(resume))
+        argv = [adapters.EXECUTABLES[entry.entry], *[a for a in args if a], first]
+        if items:
+            mark_told(store, sid, items[:FIRST_ITEMS], "in the first prompt")
+        os.chdir(root)
         os.execvpe(argv[0], argv, env)
-    except OSError as exc:
+    except (OSError, RLError) as exc:
         with store.write() as tx:
-            tx.update(sid, {"status": "ended", "ended_at": now_utc()})
+            tx.update(sid, {"status": "ended", "ended_at": now_utc(), "terminal": None, "host_session_id": None})
             tx.event("session.failed", "coordinator", str(exc)[:300])
+        if isinstance(exc, RLError):
+            raise
         print(f"could not start the coordinator: {exc}", flush=True)
 
 
@@ -335,7 +360,7 @@ def focus(store: Store, name: str) -> str | None:
     with store.read() as tx:
         s = open_record(tx, name)
     tab = (s or {}).get("herdr_tab")
-    if not tab:
+    if not tab or tree_is_closing(store.project, s):
         return None
     try:
         herdr.call("tab", "focus", tab, timeout=15)
@@ -597,79 +622,193 @@ def note_host_session(store: Store, s: dict, pane: str, status: str) -> str | No
     return found
 
 
-NOT_TAKEN = "typed, not taken up"
-TYPE_TRIES = 3  # notices of one item typed and not taken up before the commands and the observer stop typing it
+TYPE_TRIES = 3
 SUBMIT_MS = 8_000
+DELIVERY_GRACE_S = 90
+FIRST_PROMPT = ":first"
+PROMPT_PREFIXES = ("", "reminder:", "usage:")
 
 
-UNRECORDED = "told (typed at {stamp}, confirmed) but the record of it could not be written; it may be told once more"
+def _prompt_item(key: str) -> str:
+    return key.removeprefix("reminder:").removeprefix("usage:")
 
 
-def type_items(store: Store, s: dict, pane: str, items: list[inbox.Item], text: str | None = None,
-               tell: bool = True, count: bool = True) -> str | None:
-    """Type the items (or text) into the pane and wait until herdr sees the agent take it up; None then (the items
-    noted as told, unless tell is False: a reminder of items told already), else why not. Typed and not taken up
-    (llm-opt bugfix design 2): nothing is noted as told, a notice event names each item, and the next command or
-    observer beat types it again, up to TYPE_TRIES times; the hooks hand it over all the same. count False: a
-    reminder outside that count (it writes no 'typed, not taken up' event). The writes after typing wait within
-    the notice budget and are never a reason to type again (design 2026-11-30 bugfix 010-012, 2.3)."""
-    status, why = herdr.submit(pane, text or notice_text(items), timeout_ms=SUBMIT_MS)
+def _prompt_tokens(entry: dict) -> list[str]:
+    return entry.get("tokens") or [entry["token"]]
+
+
+@dataclass
+class Delivery:
+    shown: list[inbox.Item]
+    issue: str | None = None
+    first: bool = False
+
+
+def type_items(store: Store, s: dict, pane: str, items: list[inbox.Item], *, first: bool = False,
+               moved: str | None = None, tail: str | None = None, reminder: str | None = None,
+               text: str | None = None) -> Delivery:
+    """Reserve the exact text's items before crossing into Herdr. An interrupted send keeps its lease."""
+    token = uuid.uuid4().hex
+    shown: list[inbox.Item] = []
+    reserved: dict[str, dict] = {}
+    previous: dict[str, dict] = {}
+    introduction = False
+    config = store.project.config
+
+    def reserve(tx: Tx) -> None:
+        nonlocal introduction
+        shown.clear()
+        reserved.clear()
+        previous.clear()
+        introduction = False
+        now = time.time()
+        current = open_record(tx, s["name"])
+        if not current or current["id"] != s["id"] or tree_is_closing(store.project, current):
+            return
+        binding = {}
+        if current.get("herdr_pane") != pane:
+            if not first or not starting(current) or s.get("herdr_pane") != pane:
+                return
+            binding = {k: s[k] for k in ("herdr_pane", "herdr_tab", "last_active_at", "host_session_id") if k in s}
+        live = {i.key(): i for i in inbox.for_recipient(tx, config, s["name"])}
+        prior = current.get("prompt_deliveries") or {}
+        todo = {k: v for k, v in prior.items() if _prompt_item(k) in live or k == FIRST_PROMPT}
+        told, reminded = current.get("told") or {}, current.get("reminded") or {}
+
+        def available(key: str) -> bool:
+            last = todo.get(key) or {}
+            return last.get("until", 0) <= now and last.get("tries", 0) < TYPE_TRIES
+
+        def add(key: str) -> None:
+            if key in todo:
+                previous[key] = todo[key]
+            old = todo.get(key)
+            reserved[key] = {"token": token, "tokens": [*(_prompt_tokens(old) if old else []), token],
+                             "at": now, "until": now + DELIVERY_GRACE_S,
+                             "tries": (old or {}).get("tries", 0) + 1}
+
+        introduction = first and not current.get("last_prompt_at") and available(FIRST_PROMPT)
+        if introduction:
+            add(FIRST_PROMPT)
+        for requested in sorted(items, key=lambda i: i.type != "session-needs-decision"):
+            item = live.get(requested.key())
+            if item is None or (item.told_in(told) and not reminder) \
+                    or (reminder == "reminder" and item.key() in reminded):
+                continue
+            key = f"{reminder}:{item.key()}" if reminder else item.key()
+            in_flight = any((todo.get(prefix + item.key()) or {}).get("until", 0) > now
+                            for prefix in PROMPT_PREFIXES)
+            if available(key) and not in_flight:
+                add(key)
+                shown.append(item)
+                if len(shown) == (FIRST_ITEMS if introduction else SHOWN):
+                    break
+        if reserved or todo != prior:
+            tx.update(s["id"], {**binding, "prompt_deliveries": {**todo, **reserved}})
+
+    with handoff():
+        if not settle(store, reserve):
+            return Delivery([], "prompt reservation could not be recorded")
+        if not reserved and (items or first or text is None):
+            return Delivery([], "no current items ready for a new prompt (delivery may be pending)")
+        if text is None:
+            text = (first_prompt(store, s["name"], shown, moved) if introduction else
+                    notice_text(shown, tail) if tail else notice_text(shown))
+        if reserved:
+            text = f"{text} [delivery {token}]"
+        try:
+            _, info = launch.bound(store, s)
+        except RLError:
+            info = None
+        if not info or info.get("agent_status") not in ("idle", "done"):
+            status, why = "refused", "the recorded pane is no longer confirmed idle"
+        else:
+            try:
+                valid = not reserved or _delivery_current(store, s, pane, reserved)
+            except RLError:
+                valid = False
+            if valid:
+                status, why = herdr.submit(pane, text, timeout_ms=SUBMIT_MS)
+            else:
+                status, why = "refused", "the session or prompt reservation changed"
+        confirmed = False
+
+        def finish(tx: Tx) -> None:
+            nonlocal confirmed
+            row = tx.require(s["id"], "Session")
+            pending = dict(row.get("prompt_deliveries") or {})
+            if status == "refused":
+                for key in reserved:
+                    if (pending.get(key) or {}).get("token") == token:
+                        pending.pop(key)
+                        if key in previous:
+                            pending[key] = previous[key]
+                if reserved:
+                    tx.update(s["id"], {"prompt_deliveries": pending})
+            else:
+                confirmed = not any((pending.get(key) or {}).get("token") == token for key in reserved)
+                if not confirmed:
+                    outcome = "activity observed; receipt pending" if status == "observed" else f"unconfirmed ({why})"
+                    for item in shown:
+                        tx.event("notice", item.subject, f"{item.key()} to {s['name']} ({s['id']}): {outcome}")
+
+        saved = settle(store, finish) if reserved else True
     if status == "refused":
-        return why
-    with handoff():  # the writes after typing share one deadline (the caller's, when it has one)
-        return _typed(store, s, items, status, why, tell, count)
+        return Delivery(shown, why, introduction)
+    if confirmed or (status == "observed" and not reserved):
+        return Delivery(shown, first=introduction)
+    if status == "observed":
+        issue = "prompt activity observed; receipt awaits confirmation"
+    else:
+        issue = f"prompt delivery unconfirmed ({why}); the current items remain in rl inbox"
+    if not saved:
+        issue += "; the delivery record is pending"
+    return Delivery(shown, issue, introduction)
 
 
-def _typed(store: Store, s: dict, items: list[inbox.Item], status: str, why: str | None, tell: bool,
-           count: bool) -> str | None:
-    stamp = now_utc()
-
-    def noted(tx: Tx) -> None:
-        tx.update(s["id"], {"last_prompt_at": stamp})
-        if status == "unconfirmed" and count:
-            for key, i in {i.key(): i for i in items}.items():  # once per item per submission
-                tx.event("notice", i.subject, f"{key} to {s['name']}: {NOT_TAKEN} ({why})")
-        elif status == "unconfirmed":  # a reminder outside the count (a usage limit's end, the disk)
-            for key, i in {i.key(): i for i in items}.items():
-                tx.event("notice", i.subject, f"{key} to {s['name']}: reminder not confirmed ({why})")
-    if not settle(store, noted):
-        if status == "unconfirmed":
-            return f"typed at {stamp[11:19]}, not confirmed ({why}), and the record of it could not be written"
-        return UNRECORDED.format(stamp=stamp[11:19])
-    if status == "unconfirmed":
-        return f"typed but not taken up ({why}); the observer or the next command types it again"
-    if items and tell and not mark_told(store, s["id"], items, "typed"):
-        return UNRECORDED.format(stamp=stamp[11:19])
-    return None
+def _delivery_current(store: Store, row: dict, pane: str, reserved: dict[str, dict]) -> bool:
+    with store.read(timeout=1) as tx:
+        current = open_record(tx, row["name"])
+    if not current or current["id"] != row["id"] or current.get("herdr_pane") != pane or tree_is_closing(store.project, current):
+        return False
+    if current["name"] in TALKS_WITH_USER and user_talking(store, current):
+        return False
+    now = time.time()
+    pending = current.get("prompt_deliveries") or {}
+    return all(pending.get(key) == delivery and delivery["until"] > now for key, delivery in reserved.items())
 
 
-def not_taken_up(tx: Tx, name: str) -> dict[str, int]:
-    """Item key -> how often a notice of it was typed into the session and not taken up."""
-    return not_taken_up_all(tx).get(name, {})
+def _confirm_prompt(tx: Tx, row: dict, token: str, stamp: str) -> None:
+    pending = dict(row.get("prompt_deliveries") or {})
+    keys = [k for k, delivery in pending.items() if token in _prompt_tokens(delivery)]
+    if not keys:
+        return
+    told, reminded = dict(row.get("told") or {}), dict(row.get("reminded") or {})
+    for key in keys:
+        if key == FIRST_PROMPT:
+            pending.pop(key, None)
+            continue
+        item = _prompt_item(key)
+        for prefix in PROMPT_PREFIXES:
+            paired = prefix + item
+            if prefix != "reminder:" or paired == key:
+                pending.pop(paired, None)
+        told.setdefault(item, stamp)
+        if key.startswith("reminder:"):
+            reminded[item] = stamp
+        tx.event("notice", item.split(":")[1], f"{key} to {row['name']}: typed")
+    tx.update(row["id"], {"prompt_deliveries": pending, "told": told, "reminded": reminded,
+                          **({"last_prompt_at": stamp} if FIRST_PROMPT in keys else {})})
 
 
-def not_taken_up_all(tx: Tx) -> dict[str, dict[str, int]]:
-    """Session name -> item key -> notices of it typed and not taken up, from one reading of the notice events."""
-    counts: dict[str, dict[str, int]] = {}
-    marker = f": {NOT_TAKEN}"
-    for e in tx.all("Event", type="notice"):
-        head, sep, _ = (e.get("summary") or "").partition(marker)
-        key, to, name = head.rpartition(" to ") if sep else ("", "", "")
-        if to and key and " " not in name:
-            mine = counts.setdefault(name, {})
-            mine[key] = mine.get(key, 0) + 1
-    return counts
-
-
-def still_typed(tx: Tx, name: str, items: list[inbox.Item]) -> list[inbox.Item]:
-    """The items whose notices are still typed: not those typed TYPE_TRIES times without being taken up."""
-    counts = not_taken_up(tx, name)
-    return [i for i in items if counts.get(i.key(), 0) < TYPE_TRIES]
+def confirm_prompt(store: Store, sid: str, token: str, budget: float) -> None:
+    """A host's input hook observed this particular prompt in this session."""
+    settle(store, lambda tx: _confirm_prompt(tx, tx.require(sid, "Session"), token, now_utc()), budget)
 
 
 def delivered(why: str) -> bool:
     """A type_items outcome that says the text reached the pane (only its record or its confirmation is missing)."""
-    return why.startswith(("told (", "typed"))
+    return why.startswith(("prompt activity observed", "prompt delivery unconfirmed"))
 
 
 def wake(store: Store, name: str, open_it: bool = True, closures: frozenset[str] = frozenset()) -> str:
@@ -688,7 +827,9 @@ def _wake(store: Store, name: str, open_it: bool, closures: frozenset[str]) -> s
             if t:
                 with store.read() as tx:
                     items = untold(tx, store.project.config, name, t, closures=closures)
-                return terminal_line(t) if items else f"{name}: told already"
+                    waiting = inbox.work(inbox.for_recipient(tx, store.project.config, name))
+                return terminal_line(t) if items else (f"{name}: told already" if waiting
+                                                       else f"{name}: no current items to deliver")
         problem = herdr.problem()
         if problem:
             with store.read() as tx:
@@ -698,11 +839,17 @@ def _wake(store: Store, name: str, open_it: bool, closures: frozenset[str]) -> s
             return (f"could not notify {name}: {problem}; remedy: rl session open {name} (in a herdr pane) or "
                     "rl resume")
         s, pane, info = live(store, name)
+        if s is not None and tree_is_closing(store.project, s):
+            return f"{name}: its previous session is closing; the new request remains open"
         if s is not None and pane is None:
             return f"{name}: being started by another command; it reads its pack when it is up"
         if s is None:
             with store.read() as tx:
                 items = inbox.has_work(inbox.for_recipient(tx, store.project.config, name))
+                manual = name == "coordinator" and hand_closed(tx, name) and any(
+                    i.type == "tree-approval" for i in items)
+            if manual:
+                return f"{name}: manually closed; the tree approval remains in rl inbox"
             if not items:
                 return f"{name}: no work waits on it"  # (a notice to stop is for a session that lives: C4)
             if not open_it:
@@ -711,7 +858,7 @@ def _wake(store: Store, name: str, open_it: bool, closures: frozenset[str]) -> s
         status, s = _status(store, s, pane, info)
         with store.read() as tx:
             items = untold(tx, store.project.config, name, s, closures=closures)
-            typed = still_typed(tx, name, items)
+            waiting = inbox.for_recipient(tx, store.project.config, name)
         if status == "blocked":
             if name == "coordinator":
                 return f"{name} waits at a dialog ({(s.get('needs_decision') or '')[:200]}): the user answers it"
@@ -719,7 +866,7 @@ def _wake(store: Store, name: str, open_it: bool, closures: frozenset[str]) -> s
             return (f"{name} waits at a dialog ({(s.get('needs_decision') or '')[:200]}); the coordinator decides it "
                     f"(rl agent dialog {name}): {told}")
         if not items:
-            return f"{name}: told already"
+            return f"{name}: told already" if inbox.work(waiting) or closures else f"{name}: no current items to deliver"
         if status in ("working", "unknown"):
             n = len(inbox.work(items))
             return (f"{name} is working: its Stop hook hands it {n} new item(s) when it ends its turn" if n else
@@ -727,18 +874,10 @@ def _wake(store: Store, name: str, open_it: bool, closures: frozenset[str]) -> s
         if name in TALKS_WITH_USER and user_talking(store, s):
             who = "the coordinator" if name == "coordinator" else "the tree builder"
             return f"the user is talking to {who}: it gets the news when the user speaks next or when it ends its turn"
-        if not typed:
-            return (f"{name}: did not take up notices typed {TYPE_TRIES} times; not typed again (its hooks hand them "
-                    f"over; look at its pane)")
-        sent = typed[:SHOWN]
-        if not s.get("last_prompt_at") and not s.get("terminal"):  # nothing was ever typed to it (it was opened at a dialog
-            sent = typed[:FIRST_ITEMS]  # that is answered now): what this wake brings comes with who it is and its pack,
-            why = type_items(store, s, pane, sent, first_prompt(store, name, typed))  # once (design 12-01, B4)
-        else:
-            shown = [i for n, i in enumerate(typed) if n < SHOWN or i.type != "close-session"]
-            why = type_items(store, s, pane, shown, notice_text(typed))
+        delivery = type_items(store, s, pane, items, first=not s.get("terminal"))
+        why = delivery.issue
         if why is None:
-            return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in sent)
+            return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in delivery.shown)
         return f"{name}: {why}" if delivered(why) else f"could not notify {name}: {why}; it sees the items in rl inbox"
     except RLError as exc:
         return f"could not notify {name}: {exc.message[:300]}; remedy: rl session open {name} or rl resume"
@@ -785,7 +924,7 @@ def delivery_lost(tx: Tx, name: str) -> bool:
 def undelivered(tx: Tx, config: dict, name: str) -> list[inbox.Item]:
     """Work that should reach the next session, including work received during the last pane's retirement."""
     told = {} if delivery_lost(tx, name) else (latest_row(tx, name) or {}).get("told") or {}
-    return [i for i in inbox.has_work(inbox.for_recipient(tx, config, name)) if not i.told_in(told)]
+    return [i for i in inbox.has_work(inbox.for_recipient(tx, config, name)) if i.type == "tree-approval" or not i.told_in(told)]
 
 
 def open_session(store: Store, name: str, items: list[inbox.Item] | None = None,
@@ -797,23 +936,21 @@ def open_session(store: Store, name: str, items: list[inbox.Item] | None = None,
 
 def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None,
                   expect: str | None = None) -> str:
-    """Open a session in its own herdr tab: the first usable entry of its role (or the one of its earlier
-    conversation, which it goes on with), in its folder; its first prompt says who it is and to read its pack.
+    """Open a session in its own herdr tab with its role's first usable entry, in its folder. It resumes the
+    last host conversation when the entry and directory match. Its first prompt points it to its pack.
     expect (the observer's opening, design 2026-11-30 bugfix 010-012, 2.4): the id of the session record the
     observer saw last ('' for none); the opening is made only when, in its own write, that is still the latest,
     the session was not closed by hand and work not told to it still waits."""
     actor = parse(name)
+    approvals = {i.key() for i in items or [] if i.type == "tree-approval"}
     with store.read() as tx:
-        rows = tx.all("Session", name=name)
-        live_rows = [o for o in rows if o["status"] == "open"]
-        if live_rows:
-            return f"{name}: runs already ({live_rows[-1].get('herdr_pane') or 'being started'})"
-        earlier = next((o for o in reversed(rows) if o.get("host_session_id")), None)
+        current = open_record(tx, name)
+        if current:
+            return f"{name}: runs already ({current.get('herdr_pane') or 'being started'})"
         items = items if items is not None else inbox.work(inbox.for_recipient(tx, store.project.config, name))
-    entry = choose_entry(store, actor.role, prefer=(earlier or {}).get("entry"))
+    entry = choose_entry(store, actor.role)
     if entry is None:
         return f"could not open {name}: no usable model entry for the {actor.role} (models.{actor.role})"
-    resume = earlier["host_session_id"] if earlier and earlier.get("entry") == str(entry) else None
     with store.write() as tx:
         if open_record(tx, name):  # opened meanwhile by another command: that one runs
             return f"{name}: being started by another command"
@@ -822,18 +959,20 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
             if (last or {}).get("id", "") != expect or hand_closed(tx, name):
                 return f"{name}: changed meanwhile; not opened"
             items = undelivered(tx, store.project.config, name)
+            if name == "coordinator" and not any(i.key() in approvals for i in items):
+                return f"{name}: no tree approval awaits receipt; not opened"
             if not items:
                 return f"{name}: nothing undelivered any more; not opened"
         cwd, moved = place(store, tx, name)
-        if moved:  # its conversation is bound to a folder that is gone; a new one reads its pack (009 design 2.3)
-            resume = None
+        rows = tx.all("Session", name=name)
+        resume = _resume_id(rows, entry, cwd)
         sid = tx.next_id("Session")
         s = tx.create("Session", {"id": sid, "name": name, "role": actor.role, "subject": actor.subject or "project",
                                   "host": entry.entry, "entry": str(entry), "model": entry.model,
                                   "effort": entry.effort, "status": "open", "cwd": cwd,
                                   "conversations": 1 + sum(o.get("conversations") or 0 for o in rows)})
         tx.event("session.opened", name, f"{entry} in {cwd}" + (f", going on with {resume}" if resume else "")
-                 + (f" ({moved}; a new conversation)" if moved else "")
+                 + (f" ({moved})" if moved else "")
                  + (f" by the observer (undelivered {items[0].key()})" if expect is not None and items else ""))
     try:
         started = launch.start_agent(store, s, resume=resume)
@@ -883,8 +1022,7 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
             return (f"{name}: its pane was started ({started['pane']}) but the record of it could not be written; "
                     "its first prompt was not typed (the pane no longer shows its agent ready); rl session open "
                     f"{name} finds it again")
-    first = first_prompt(store, name, items, moved)
-    why = type_items(store, s, started["pane"], items[:FIRST_ITEMS], first)  # told: what the prompt shows, no more
+    why = type_items(store, s, started["pane"], items, first=True, moved=moved).issue
     if unbound:
         return (f"{name}: its pane was started ({started['pane']}) but the record of it could not be written; its "
                 "first prompt " + ("was typed" if why is None else why if delivered(why) else f"was not typed: {why}"))
@@ -916,10 +1054,143 @@ def deliver_first(store: Store, name: str) -> str | None:
     if info is None or info.get("agent_status") not in ("idle", "done"):
         return None  # not at rest: the observer types what waits for it when it is
     note_host_session(store, s, pane, info["agent_status"])  # at rest at last: its conversation's id, once
-    return type_items(store, s, pane, items[:FIRST_ITEMS], first_prompt(store, name, items))
+    return type_items(store, s, pane, items, first=True).issue
 
 
-def close(store: Store, name: str, why: str, force: bool = False, expect: str | None = None) -> str:
+@contextlib.contextmanager
+def _tree_close_lock(project: Project):
+    """Use a nonblocking lock so an interrupted close cannot race another close after a lease expires."""
+    with (project.state_dir / "tree-builder-close.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def tree_is_closing(project: Project, row: dict) -> bool:
+    until = row.get("tree_closing_until")
+    if not until:
+        return False
+    if until > time.time():
+        return True
+    with _tree_close_lock(project) as acquired:
+        return not acquired
+
+
+def tree_close_status(store: Store, row: dict) -> str:
+    """Readiness shared by the observer and the command that closes the bound instance."""
+    if row.get("terminal") or starting(row):
+        return "unavailable"
+    if problem := herdr.problem():
+        return problem
+    pane, info = launch.bound(store, row)
+    if info is None and herdr.agent(launch.herdr_name(store, row["name"])) is not None:
+        return "its current agent could not be identified"
+    identity = (info or {}).get("agent_session") or {}
+    if row.get("host_session_id") and identity.get("value") and str(identity["value"]) != row["host_session_id"]:
+        return "its host conversation changed"
+    status = closing_status(row, pane, info)
+    if status != "gone" and user_talking(store, row):
+        return "the user is talking to it"
+    return status
+
+
+def _close_tree(store: Store, row: dict, route: str) -> str:
+    with _tree_close_lock(store.project) as acquired:
+        if not acquired:
+            return f"{row['name']}: a close is already in progress; retry rl tree receive {route}"
+        return _close_tree_locked(store, row, route)
+
+
+def _close_tree_locked(store: Store, row: dict, route: str) -> str:
+    """Claim the current request and close only the bound tab outside the database lock."""
+    name, sid = row["name"], row["id"]
+
+    def eligible(tx: Tx, current: dict | None) -> bool:
+        return bool(current and current["id"] == sid and any(
+            i.type == "close-session" and i.subject == route and i.extra.get("rev") == sid
+            for i in inbox.for_recipient(tx, store.project.config, "coordinator")))
+
+    def retry(reason: str) -> str:
+        with store.write() as tx:
+            current = open_record(tx, name)
+            if eligible(tx, current) and (current.get("tree_closing_until") or 0) <= time.time():
+                tx.update(sid, {"tree_close_retry": (current.get("tree_close_retry") or 0) + 1})
+        return f"{name}: left open ({reason}); retry rl tree receive {route}"
+
+    with store.read() as tx:
+        if not eligible(tx, open_record(tx, name)):
+            return f"{name}: the approval has no current session to close"
+    try:
+        status = tree_close_status(store, row)
+        if status == "gone":
+            _, ended = end_gone(store, row)
+            return f"{name}: its agent is gone; " + ("its record ended" if ended else "its record changed")
+        if status not in ("idle", "done"):
+            return retry(status)
+        tab = launch.own_tab(store, row)
+        if not tab or tree_close_status(store, row) not in ("idle", "done"):
+            return retry("the tab could not be verified idle")
+    except RLError as exc:
+        return retry(exc.message[:200])
+
+    # This transaction orders opening a new request and claiming this close. A new request which
+    # wins keeps the pane; a request opened after the claim will get an instance once this one ends.
+    with store.write() as tx:
+        current = open_record(tx, name)
+        if not eligible(tx, current) or (current.get("tree_closing_until") or 0) > time.time() or current.get("herdr_tab") != tab \
+                or current.get("herdr_pane") != row.get("herdr_pane") or user_talking(store, current):
+            return f"{name}: left open (its session or work changed); retry rl tree receive {route}"
+        until = time.time() + 90
+        tx.update(sid, {"tree_closing_until": until})
+    failed = None
+    try:
+        pane, info = launch.bound(store, row)
+        if closing_status(row, pane, info) not in ("idle", "done") or info.get("tab_id") != tab:
+            failed = "the tab is no longer idle"
+        else:
+            # Hookless hosts have a quiet-period heuristic in addition to the durable hook timestamp.
+            with store.read(timeout=1) as tx:
+                checked = open_record(tx, name)
+            quiet = bool(checked and user_talking(store, checked))
+            with store.read(timeout=1) as tx:
+                current = open_record(tx, name)
+            if (quiet or not current or current["id"] != sid or current.get("tree_closing_until") != until
+                    or _minutes(current.get("last_user_at")) < agents_value(store.project.config, "user_quiet_minutes")):
+                failed = "the session or its close changed"
+            else:
+                # Recheck the live occupant at the host boundary after checking the recorded user activity.
+                # Herdr's tab.close takes a tab ID only, so the host checks and close are distinct requests.
+                pane, info = launch.bound(store, current)
+                if closing_status(current, pane, info) not in ("idle", "done") or info.get("tab_id") != tab:
+                    failed = "the tab is no longer idle"
+                else:
+                    herdr.call("tab", "close", tab, timeout=30)
+    except RLError as exc:
+        failed = exc.message[:200]
+    with store.write() as tx:
+        current = open_record(tx, name)
+        if current and current["id"] == sid and current.get("tree_closing_until") == until:
+            if failed:
+                tx.update(sid, {"tree_closing_until": None, "tree_close_retry": (current.get("tree_close_retry") or 0) + 1})
+            else:
+                tx.update(sid, {"status": "ended", "ended_at": now_utc(), "tree_closing_until": None})
+                tx.event("session.closed", name, DELEGATED_CLOSE)
+        from .tree import pending_request
+        pending = pending_request(tx)
+    if failed:
+        return f"{name}: left open ({failed}); retry rl tree receive {route}"
+    if pending and pending["state"] == "open":
+        next_session = wake(store, name)
+        focus(store, name)
+        return f"{name}: closed ({route} received); {next_session}"
+    return f"{name}: closed ({route} received)"
+
+
+def close(store: Store, name: str, why: str, force: bool = False, expect: str | None = None,
+          tree_route: str | None = None) -> str:
     """Close a session with its tab, only while its agent is seen idle or done, or is gone (force: whatever it does;
     rl session close --force). Its live agent is looked up by name first, so a stale pane id does not make a working
     agent look gone. When herdr cannot answer, the record stays open."""
@@ -927,6 +1198,10 @@ def close(store: Store, name: str, why: str, force: bool = False, expect: str | 
         s = open_record(tx, name)
     if s is None:
         return f"{name}: not open"
+    if name == TREE_BUILDER and expect is not None:
+        if not tree_route or s["id"] != expect:
+            return f"{name}: use rl tree receive for the bound approval"
+        return _close_tree(store, s, tree_route)
     recorded_why = DELEGATED_CLOSE if expect is not None else why
     if expect is not None:
         if s["id"] != expect:
@@ -1046,7 +1321,13 @@ def rows(store: Store) -> list[str]:
         items = inbox.all_items(tx, store.project.config)
         lines = []
         for s in opened:
-            done = " · its work ended (rl session close " + s["name"] + ")" if finished(tx, s["name"]) else ""
+            done = " · its work ended (rl session close " + s["name"] + ")" if s["name"] != TREE_BUILDER and finished(tx, s["name"]) else ""
+            if s["name"] == TREE_BUILDER:
+                commands = [i.cmd for i in items if i.frm == TREE_BUILDER and
+                            (i.type == "tree-approval" or
+                             (i.type == "close-session" and i.extra["rev"] == s["id"]))]
+                if commands:
+                    done = " · " + ", ".join(dict.fromkeys(commands))
             rec = subject_of(tx, s["name"]) if s["name"] not in TALKS_WITH_USER else None
             mine = [i for i in items if i.to == s["name"]]
             on = f" · on {rec['id']} ({rec.get('state') or rec.get('status')})" if rec else ""

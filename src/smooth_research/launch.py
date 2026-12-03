@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import adapters, herdr, switch, usage
 from .project import ENV_CHECKOUT, ENV_PROJECT, agent_args
-from .roles import ENV_SESSION
+from .roles import ENV_SESSION_INSTANCE, ENV_SESSION
 from .store import Store
 from .util import RLError, digest_bytes, short
 
@@ -391,7 +391,7 @@ def own_tab(store: Store, s: dict) -> str | None:
 
 def new_tab(store: Store, s: dict) -> dict:
     """A herdr tab for a session, in its folder, with the environment that names its project, session and checkout."""
-    env = {ENV_PROJECT: str(store.project.root), ENV_RL: rl_command(store.project), ENV_SESSION: s["name"],
+    env = {ENV_PROJECT: str(store.project.root), ENV_RL: rl_command(store.project), ENV_SESSION: s["name"], ENV_SESSION_INSTANCE: s["id"],
            **({ENV_CHECKOUT: s["cwd"]} if s.get("cwd") and Path(s["cwd"]) != store.project.root else {})}
     return herdr.new_tab("--cwd", s["cwd"], "--label", herdr_name(store, s["name"]), "--no-focus",
                          *[a for k, v in env.items() for a in ("--env", f"{k}={v}")])

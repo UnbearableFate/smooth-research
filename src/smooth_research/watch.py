@@ -47,7 +47,7 @@ from typing import Iterator
 
 from . import gitops, herdr, inbox, launch, observe, sessions, upgrade
 from .project import ENV_PROJECT, agents_value, deadline_minutes
-from .roles import TALKS_WITH_USER
+from .roles import TALKS_WITH_USER, TREE_BUILDER
 from .store import Store
 from .util import RLError, atomic_write, now_utc, parse_time
 
@@ -269,7 +269,7 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
     longer ago than its deadline and not reminded (typed once)."""
     config = store.project.config
     name = s["name"]
-    if sessions.starting(s) or s.get("terminal"):  # a terminal session gets its items from its hooks
+    if sessions.starting(s) or s.get("terminal") or sessions.tree_is_closing(store.project, s):  # a terminal session gets its items from its hooks
         return None
     found = agent_of(store, s)
     if not isinstance(found, tuple):
@@ -283,17 +283,7 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
         return None
     if any(i.type == "close-session" for i in items) and sessions.closing_status(s, pane, info) not in ("idle", "done"):
         items = inbox.work(items)
-    if not s.get("last_prompt_at"):
-        # nothing was ever typed to it: it was opened at a dialog, and that is answered now (rl agent answer found it still
-        # working, or someone answered it in its pane): its first prompt, once, even when nothing waits on it yet (B4)
-        why = sessions.deliver_first(store, name)  # (it reads the record again: None when typed, or when none is due)
-        with store.read() as tx:
-            typed = (sessions.open_record(tx, name) or {}).get("last_prompt_at")
-        if why or typed:
-            return f"{name}: its first prompt " + (f"not typed ({why})" if why else "typed")
     told, reminded = s.get("told") or {}, s.get("reminded") or {}
-    with store.read() as tx:  # what was typed TYPE_TRIES times and not taken up is typed no more (bugfix design 2)
-        items = sessions.still_typed(tx, name, items)
     new = [i for i in items if not i.told_in(told)]
     # a reminder is for what waits on the session to be handled: not for what was told it to stop (a notice to stop is
     # told once and is no work, C4), nor for what waits on the user (C7)
@@ -302,31 +292,33 @@ def look(store: Store, s: dict, items: list[inbox.Item]) -> str | None:
             and sessions._minutes(told[i.key()] if i.type == "close-session" else i.since)
             >= deadline_minutes(config, i.type)]
     with sessions.handoff():  # one deadline for the writes of this session's delivery, not one per write
+        if not s.get("last_prompt_at") and not new:
+            why = sessions.deliver_first(store, name)
+            if why:
+                return None if why.startswith("no current items") else f"{name}: its first prompt: {why}"
+            with store.read() as tx:
+                typed = (sessions.open_record(tx, name) or {}).get("last_prompt_at")
+            return f"{name}: its first prompt typed" if typed else None
         return _deliver(store, s, pane, name, new, late)
 
 
 def _deliver(store: Store, s: dict, pane: str, name: str, new: list[inbox.Item], late: list[inbox.Item]) -> str | None:
     if new:
-        shown = [i for n, i in enumerate(new) if n < sessions.SHOWN or i.type != "close-session"]
-        why = sessions.type_items(store, s, pane, shown, sessions.notice_text(new))
+        delivery = sessions.type_items(store, s, pane, new, first=True)
+        why = delivery.issue
         if why is None:
-            return f"{name}: told " + ", ".join(i.key() for i in shown)
-        return f"{name}: {why}" if sessions.delivered(why) else f"{name}: not told ({why})"
+            return (f"{name}: its first prompt typed" if delivery.first else
+                    f"{name}: told " + ", ".join(i.key() for i in delivery.shown))
+        if sessions.delivered(why):
+            return f"{name}: {why}"
+        if not why.startswith("no current items"):
+            return f"{name}: not told ({why})"
     if late:
-        text = sessions.notice_text(late, " — waiting a while: handle them, or say in rl inbox why not; you may "
-                                          "end your turn when nothing waits on you.")
-        shown = [i for n, i in enumerate(late) if n < sessions.SHOWN or i.type != "close-session"]
-        why = sessions.type_items(store, s, pane, shown, text, tell=False)
+        delivery = sessions.type_items(store, s, pane, late, reminder="reminder",
+                                       tail=" — waiting a while: handle these, or say in rl inbox why not.")
+        why = delivery.issue
         if why is None:
-            stamp = now_utc()
-
-            def noted(tx) -> None:
-                rec = tx.require(s["id"], "Session")
-                tx.update(s["id"], {"reminded": {**(rec.get("reminded") or {}), **{i.key(): stamp for i in shown}}})
-            if not sessions.settle(store, noted):
-                return f"{name}: reminded of {', '.join(i.key() for i in shown)}, but the record of it could not be " \
-                       "written; it may be reminded once more"
-            return f"{name}: reminded of " + ", ".join(i.key() for i in shown)
+            return f"{name}: reminded of " + ", ".join(i.key() for i in delivery.shown)
         return f"{name}: reminder {why}" if sessions.delivered(why) else f"{name}: not reminded ({why})"
     return None
 
@@ -343,7 +335,14 @@ def reopen(store: Store, by_to: dict[str, list[inbox.Item]]) -> list[str]:
     wait_s = 2 * agents_value(config, "beat_seconds")
     out = []
     for name, its in sorted(by_to.items()):
-        if name in ("user", "coordinator") or name in TALKS_WITH_USER:
+        approvals = any(i.type == "tree-approval" for i in its)
+        if name == TREE_BUILDER:
+            from .tree import pending_request
+            with store.read() as tx:
+                req = pending_request(tx)
+            if not req or req["state"] != "open" or not req.get("reopen_after_close"):
+                continue
+        elif name == "user" or (name == "coordinator" and not approvals):
             continue
         if time.monotonic() - _open_failed.get(name, -OPEN_RETRY_S) < OPEN_RETRY_S:
             continue
@@ -366,7 +365,8 @@ def _reopen_one(store: Store, name: str, its: list[inbox.Item], wait_s: float) -
         if sessions.hand_closed(tx, name):
             return None
         late = [i for i in sessions.undelivered(tx, store.project.config, name)
-                if inbox.minutes_since(i.since) * 60 >= wait_s]
+                if (i.type == "tree-approval" if name == "coordinator"
+                    else inbox.minutes_since(i.since) * 60 >= wait_s)]
     if not late:
         return None
     s, _, _ = sessions.live(store, name)
@@ -374,7 +374,8 @@ def _reopen_one(store: Store, name: str, its: list[inbox.Item], wait_s: float) -
         return None
     with store.read() as tx:
         last = sessions.latest_row(tx, name)
-    return sessions.open_session(store, name, expect=(last or {}).get("id", ""))
+    triggers = late if name == "coordinator" else None
+    return sessions.open_session(store, name, triggers, expect=(last or {}).get("id", ""))
 
 
 def closing_notices(store: Store, items: list[inbox.Item], opened: list[dict]) -> list[inbox.Item]:
@@ -389,11 +390,16 @@ def closing_notices(store: Store, items: list[inbox.Item], opened: list[dict]) -
         if not target or target.get("terminal") or sessions.starting(target):
             continue
         try:
-            pane, info = launch.bound(store, target)
-            status = sessions.closing_status(target, pane, info)
+            if target["name"] == TREE_BUILDER:
+                if sessions.tree_is_closing(store.project, target):
+                    continue
+                status = sessions.tree_close_status(store, target)
+            else:
+                pane, info = launch.bound(store, target)
+                status = sessions.closing_status(target, pane, info)
         except RLError:
             continue
-        if status in ("idle", "done"):
+        if status in ("idle", "done") or (target["name"] == TREE_BUILDER and status == "gone"):
             ready.append(item)
     return ready
 

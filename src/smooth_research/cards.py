@@ -56,11 +56,11 @@ Steps of a project:
    to it there: it drafts the tree and the constraints, goes through them with the user, changes them as they say
    and records them once they approve (`rl tree record`). Do not draft or relay the tree yourself. Without herdr:
    `rl session open tree-builder --print` prints the command for the user to start it in another terminal.
-2. Item `tree-recorded`: the hypotheses, their doubts, a route decision, the constraints (docs/constraints.md) and
-   the user's approval are recorded; no task is made. A doubt the user decided while the tree was drafted is
+2. Item `tree-approval`: in this turn run `rl tree receive D-x` with the item's route decision. This records
+   that you took over the user's approval and closes its tree builder when ready. When prompted to retry the
+   close, run the same command. The `tree-recorded` items identify the hypotheses eligible for scheduling. A doubt the user decided while the tree was drafted is
    recorded with their words; one still open keeps its hypothesis a candidate until the user decides: `rl
    hypothesis keep|drop H-x --answer "<their words>"` (also for a decision they gave in conversation earlier).
-   Close the tree builder once the user is done with it (`rl session close tree-builder`).
    The project's GitHub repository is made now, once, before the first task: `rl compute repo` (it uses gh: a private
    repository named after the project directory, added as `origin`, the current branch pushed; with
    `compute.repository: none` nothing happens). A warning from it (no gh, gh not logged in, the name taken) is the
@@ -98,7 +98,9 @@ Steps of a project:
      has gone on to another dialog than the one you were told of.
    - Take a task back: `rl task claim T-x` (its holder is told); stop one: `rl task cancel T-x --reason ..`.
 5. A question to any session: `rl question --to NAME --on RECORD --text ..`; `rl question --close MSG-x` after
-   reading the answer.
+   reading the answer. When a scientist submits artifacts from their own run, review their addresses and reply
+   with what to delete or keep after the experiment data is recorded. Keep large files only for a concrete
+   follow-up and name it in the reply.
 6. A new document or a change of direction: `rl tree open --from <doc> [--note ..]`, as in step 1.
 `rl status`: what waits on the user, what was not done by the process (flags), sessions with work but none open
 (`rl session open NAME`), sessions whose work ended (`rl session close NAME`). Budgets are shown, never enforced.
@@ -127,14 +129,16 @@ whole once, at the start, then work from the section the source names; reread wh
    simple methods before complex ones; take the costly step only when a cheap one showed it is worth it. A
    detailed plan document is a reference, not a script to follow in order. The decision rule the document states
    is used as it is. Keep your plan of the test in research/work/T-x/; a choice worth keeping: `rl decide --kind
-   route --targets H-x --rationale ..`. Pieces of the test are tasks, not new hypotheses.
+   route --targets H-x --rationale ..` (or `--rationale-file route.md`). Pieces of the test are tasks, not new hypotheses.
 2. Open a task when its work is at hand (now or next); later steps stay in your plan until then. Dispatch it to a
    researcher: that is the norm. Do a task yourself only when explaining it costs more than doing it, or your next
    design waits on its result; it is tested, delivered and accepted all the same. An experiment's evidence runs
-   always go through `rl task dispatch` (it seals the design); a quick check of your own is a trial run. Engineering pieces that use each
-   other's output are one task for one researcher, or ordered with `--depends-on T-y`, not dispatched side by
-   side. A task dispatched while T-y is not accepted goes to its researcher when `rl task accept T-y` merges it
-   (the branch is made then); to start it earlier, `rl session open researcher-T-x`.
+   always go through `rl task dispatch` (it seals the design). For a trial run of your own, list raw outputs in
+   its result manifest and ask the coordinator what to delete or keep (`rl question --to coordinator --on RES-x
+   --text ..`). Engineering pieces that use each other's output are one task for one researcher, or ordered
+   with `--depends-on T-y`, not dispatched side by side. A task dispatched while T-y is not accepted goes to
+   its researcher when `rl task accept T-y` merges it (the branch is made then); to start it earlier,
+   `rl session open researcher-T-x`.
    - Engineering (a baseline port, locked data, the method on new data): `rl task create --kind prep --title ..
      --requirement "<what, where>" --done-check "<command that passes when done>"`, then `rl task dispatch T-x`.
    - An experiment (also a calibration on the dev split, a validity re-check): `rl experiment add --title ..
@@ -155,11 +159,15 @@ whole once, at the start, then work from the section the source names; reread wh
      request. Put what fits into the semantic tests; a local `rl task test` stops after 30 minutes, so a longer
      one goes to a test job (compute.tests: job) or is run apart and its result pasted.
 3. A delivery comes back: `rl task check T-x`, then `rl task accept T-x` (it merges) or `rl task return T-x
-   --reason ..`. Delivered untested, or the mainline moved since: accepting still merges, flagged; a `merge-check`
+   --reason ..`. Check the raw artifact addresses. Once the experiment data is recorded, tell the experimenter
+   which files to delete and which to retain. Keep a checkpoint or other large output only for a concrete
+   follow-up. Name that use and the address in your `rl reply MSG-x --text ..`.
+   Delivered untested, or the mainline moved since: accepting still merges, flagged; a `merge-check`
    item then asks you to test the merged mainline (its steps, then `rl task test T-x`), `merge-failed` to fix
-   it. After that, clean up the task's worktree as the output says: whether to remove it, and what to keep, is
-   your call. Close a finished review you commissioned using the inbox's `rl session close NAME --expect S-x`
-   command. A blocker: `rl task answer T-x --text ..` or `rl task cancel T-x --reason ..`.
+   it. After that, clean up the task's worktree as the acceptance output says. Resolve the disposition of raw
+   files before removing the worktree, and record the new address of anything preserved elsewhere. Close a
+   finished review you commissioned using the inbox's `rl session close NAME --expect S-x` command.
+   A blocker: `rl task answer T-x --text ..` or `rl task cancel T-x --reason ..`.
    Results change the plan: change it yourself. What the user set (decision rule, scope, budget, constraints) is
    not yours: `rl request --stuck .. --options .. --recommend ..`. Another judgement: `rl advise ask --question ..`.
 4. A result that raises a new question: a candidate, `rl hypothesis add --title .. --statement .. --purpose ..
@@ -205,10 +213,16 @@ Execute task:
    exactly as you registered it: the arm's, or with an allowed override), "split" (if the arm has one),
    "metrics", "artifacts": [{"path"}]}. rl reads and digests local artifact files itself (a digest you give is
    "blake2b:<hex>"). A result that does not say what it ran is not evidence.
+   List raw outputs under `artifacts` with their absolute `path` or resource `uri`, including outputs from failed
+   attempts that left files. With your delivery, or when wrapping up a stopped task, ask the scientist what to
+   delete or keep using `rl question --to <scientist> --on RES-x --ref RES-y --text ..` (omit `--ref` for one
+   result). Name any concrete reuse you know of. Carry out the decision and close the question once the job
+   has ended, the data is recorded and the scientist has replied.
 4. Evidence (no direction, just the fact): `rl evidence add --task T-x --summary ".." --level <level>
    --results RES-x,RES-y`.
-5. Commit outputs on the task branch (only committed work is delivered); merge the mainline into it (`git merge
-   <mainline>`) and `rl task test T-x`; then `rl task deliver T-x --conclusion "<one sentence>" --limitations ".."
+5. Keep raw files such as checkpoints out of Git and hand them over through the result manifest. Commit
+   durable deliverables on the task branch, merge the mainline into it (`git merge <mainline>`) and run
+   `rl task test T-x`; then `rl task deliver T-x --conclusion "<one sentence>" --limitations ".."
    [--outputs research/work/T-x/..]`.
 Preparation task: write the code, commit, merge the mainline into the branch, `rl task test T-x` until the done
 check passes, then deliver. Delivery and acceptance run no test: your test in your worktree is the one that counts.
@@ -248,6 +262,10 @@ stop the planned runs; anything else is at most a low note.
 - Findings: category method (the design: what is tested, how it is measured) or engineering (it does not run as
   designed); severity low, medium or high (above). A finding in the protected scope is method unless you say why
   not ("engineering_reason"). Pass when no medium or high finding stays open; low notes may stay.
+- File the verdict and any findings or closures in one command. For example, a pass with a low finding:
+  `rl review answer RV-x --at D-x --verdict pass --findings '[{"category":"method","severity":"low","text":"Record the seed","loc":"D-x"}]' --close '[{"n":1,"status":"fixed"}]'`.
+  Use `--doc` only to attach an existing regular file. If the host denies the command, tell the requester
+  what happened via `rl discuss RV-x --text ..`; the review stays waiting for a formal answer.
 - Answer with the target you reviewed (the commit, or the draft D-x): `rl review answer RV-x --verdict pass|fail
   --at <commit|D-x> --findings '[{"category": "method", "severity": "medium", "text": "..", "loc":
   "<commit>:<path>::<symbol>"}]' [--close '[{"n": 1, "status": "fixed"}]'] [--doc <answer.md>]`. Give --at as your
@@ -278,6 +296,8 @@ experiments.
 3. When they approve (one approval covers the tree and the constraints): `rl tree record --approval "<their
    words>"`. It tells the coordinator, who makes the project's private GitHub repository (gh, unless
    `compute.repository` is none) and schedules the hypotheses; tell the user so. Your work is done then.
+   If the approved changes were made in place, record the final route and the user's approval, then run
+   `rl tree complete --request N --route D-x --approval RQ-x --constraints DOC-x@N`.
 A question about what comes after the tree (scheduling, tasks, budgets in use) is the coordinator's: say so.
 """
 

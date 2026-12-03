@@ -121,8 +121,9 @@ def _iso_ms(at: str | None) -> str:
 def draft_panel(store: Store) -> str:
     """The unrecorded tree draft (research/tree-draft/tree.yaml), in full and marked as a draft: the user reads it
     here before approving it (design 2026-11-27, 7.2). Empty when there is none."""
-    if not tree.has_draft(store.project):
-        return ""
+    with store.read() as tx:
+        if not tree.has_draft(store.project, tx):
+            return ""
     d = tree.read(store.project)
     rel = f"{tree.DRAFT_DIR}/{tree.DRAFT_FILE}"
     head = (f"<section class=\"panel draft\" aria-label=\"建树草稿\"><h2>建树草稿 <span class=\"badge\">草稿，还没有记录"

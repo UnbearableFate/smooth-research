@@ -22,7 +22,7 @@ from pathlib import Path
 from . import gitops, launch
 from .launch import rl_command
 from .project import find_project
-from .roles import ENV_SESSION, TALKS_WITH_USER
+from .roles import ENV_SESSION, ENV_SESSION_INSTANCE, TALKS_WITH_USER
 from .util import RLError, now_utc
 
 NOTICE = "[smooth-research]"
@@ -151,7 +151,9 @@ def _untold(event: dict, work_only: bool = True, deadline: float | None = None):
     gitops.warm(store, deadline=deadline)
     with store.read(timeout=_left(deadline)) as tx:
         s = sessions.open_record(tx, name)
-        if s is None:  # opened by hand (rl session open --print): no record of what it was told
+        if s is None or os.environ.get(ENV_SESSION_INSTANCE) not in (None, s["id"]):
+            return None
+        if sessions.tree_is_closing(project, s):
             return None
         items = sessions.untold(tx, project.config, name, s, work_only)
     return store, s, items
@@ -178,7 +180,7 @@ def stop(host: str, raw: str) -> dict:
         if not items:
             return {}
         from .sessions import mark_told
-        if not mark_told(store, s["id"], items, "handed over by the Stop hook", budget=_left(deadline)):
+        if not mark_told(store, s["id"], items[:SHOWN], "handed over by the Stop hook", budget=_left(deadline)):
             return {}  # not noted as handed over: blocking would hand the same over again at every stop
         return {"decision": "block",
                 "reason": f"{NOTICE} New since you last looked (rl inbox lists all):\n{_lines(items)}\n"
@@ -195,16 +197,21 @@ def user_prompt(host: str, raw: str) -> dict:
     not leave the user's word unrecorded (design 2026-12-01, B3). A prompt that is one of rl's own notices (the
     observer's, a command's) is not the user's: it notes nothing."""
     event = _event(raw)
-    if os.environ.get(ENV_SESSION) not in TALKS_WITH_USER:
-        return {}
     try:
         prompt = str(event.get("prompt") or "")
         deadline = time.monotonic() + HOOK_BUDGET_S
+        notice = prompt.lstrip().startswith(NOTICE)
+        if not notice and os.environ.get(ENV_SESSION) not in TALKS_WITH_USER:
+            return {}
         found = _session_of(event)
         if not found:
             return {}
         store, s = found
-        if prompt.lstrip().startswith(NOTICE):  # rl's own notice, typed by a command: not the user, told already
+        if notice:
+            _, marker, token = prompt.rstrip().rpartition(" [delivery ")
+            if marker and token.endswith("]"):
+                from .sessions import confirm_prompt
+                confirm_prompt(store, s["id"], token[:-1], _left(deadline))
             return {}
         with store.write(timeout=_left(deadline)) as tx:
             tx.update(s["id"], {"last_user_at": now_utc()})
@@ -216,7 +223,8 @@ def user_prompt(host: str, raw: str) -> dict:
         if not items:
             return {}
         from .sessions import mark_told
-        mark_told(store, s["id"], items, "added to the user's prompt", budget=_left(deadline))
+        if not mark_told(store, s["id"], items[:SHOWN], "added to the user's prompt", budget=_left(deadline)):
+            return {}
         return _out("UserPromptSubmit", f"{NOTICE} Also new for you since you last looked (rl inbox lists all):\n"
                                         f"{_lines(items)}")
     except RLError as exc:
@@ -236,6 +244,8 @@ def _session_of(event: dict):
     store = Store(project, name)
     with store.read(timeout=HOOK_BUDGET_S) as tx:
         s = sessions.open_record(tx, name)
+    if s is not None and (instance := os.environ.get(ENV_SESSION_INSTANCE)) and s["id"] != instance:
+        return None
     return (store, s) if s is not None else None  # opened by hand (rl session open --print): no record to note it on
 
 

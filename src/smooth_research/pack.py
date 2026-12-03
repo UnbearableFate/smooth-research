@@ -15,10 +15,10 @@ from . import documents, gitops, inbox, refs
 from .cards import bug_reports_line, card
 from .flags import line as flagline, open_flags
 from .project import constraint_tiers
-from .research import brief, task_design, task_experiment, tree_lines
+from .research import brief, parent_of, task_design, task_experiment, tree_lines
 from .reviews import blocking, open_issues, open_notes, per_round, round_ended, target_text, task_rounds
 from .roles import Actor, parse, task_of
-from .runs import executing
+from .runs import attempt_status, executing
 from .schema import TASK_DONE
 from .store import Store, Tx
 from .tasks import dispatch_wait, phase_tasks, schedule_lines, waits_on, work_dir
@@ -144,13 +144,25 @@ def _coordinator(store: Store, tx: Tx) -> list[tuple[str, list[str], bool]]:
         done = len([t for t in ts if t["state"] in TASK_DONE])
         phases.append(f"{ph['id']} {ph['title']} · {done}/{len(ts)} done"
                       + (f" · budget (shown only) {ph['budget']}" if ph.get("budget") else ""))
-    from .tree import current_request, has_draft
+    from .tree import approval_for, current_request, draft_digest, recorded_draft
     req = current_request(tx)
     other = [f"tree request {req['n']}: {req['state']}" + (f" ({req['recorded']})" if req.get("recorded") else
                                                            " (the tree builder works on it with the user)"
                                                            if req["state"] == "open" else "")] if req else []
-    other += ["tree draft: research/tree-draft/tree.yaml (not recorded yet; rl view draws it)"] \
-        if has_draft(store.project) else []
+    if digest := draft_digest(store.project):
+        if owner := recorded_draft(tx, digest):
+            other.append(f"retained tree draft: recorded by {owner}")
+        else:
+            other.append("tree draft: research/tree-draft/tree.yaml (awaiting approval; rl view draws it)")
+    asks = tx.all("Ask")
+    for hyp in tx.all("Hypothesis"):
+        route, approval = approval_for(tx, hyp, asks)
+        if not route:
+            continue
+        parent = parent_of(tx, hyp["id"])
+        if parent and tx.require(parent)["evidence_status"] != "supported":
+            approval_text = approval["id"] if approval else "this revision awaits approval"
+            other.append(f"{route}, {approval_text}: {hyp['id']}@{hyp['revision']} waits on {parent}")
     other += [f"{t['id']} tree/{t['state']} (an older tree task)" for t in tx.all("Task", kind="tree")
               if t["state"] not in TASK_DONE]
     other += [f"{t['id']} {t['kind']}/{t['state']} {t['title']}" for t in tx.all("Task")
@@ -178,9 +190,12 @@ def _coordinator(store: Store, tx: Tx) -> list[tuple[str, list[str], bool]]:
 
 def _tree(store: Store, tx: Tx) -> list[tuple[str, list[str], bool]]:
     """The tree builder (design 2026-11-29): its request, where the drafts are, the tree as recorded."""
-    from .tree import CONSTRAINTS_FILE, DRAFT_DIR, DRAFT_FILE, constraints_draft, has_draft, request_lines
-    drafts = [f"{DRAFT_DIR}/{DRAFT_FILE}: " + ("written, not recorded (rl view draws it)" if has_draft(store.project)
-                                              else "not written yet"),
+    from .tree import CONSTRAINTS_FILE, DRAFT_DIR, DRAFT_FILE, constraints_draft, draft_digest, recorded_draft, request_lines
+    digest = draft_digest(store.project)
+    owner = recorded_draft(tx, digest)
+    draft = (f"retained draft completed by {owner}" if owner else
+             "written, awaiting approval (rl view draws it)" if digest else "not written yet")
+    drafts = [f"{DRAFT_DIR}/{DRAFT_FILE}: {draft}",
               f"{DRAFT_DIR}/{CONSTRAINTS_FILE}: " + ("written" if constraints_draft(store.project).is_file()
                                                     else "not written yet"),
               f"docs/constraints.md: {'exists' if store.project.constraints_path.is_file() else 'not yet'}"]
@@ -378,7 +393,7 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str]
                   f"semantic tests: {exp.get('semantic_tests') or '-'}"]
         cardl += _doc_text(store, tx, exp.get("brief_ref"), 2500)
     cardl += _doc_text(store, tx, t.get("mandate_ref"), 2500)
-    running = [f"{a['id']} {a['execution_state']} until {(a.get('expected_end') or '?')[11:16]} (run {r['id']} "
+    running = [f"{a['id']} {attempt_status(a)} (run {r['id']} "
                f"{r['category']} arm {r.get('arm')} seed {r.get('seed')})"
                if executing(a) else f"{a['id']} prepared: rl has seen no submission of it (run {r['id']} {r['category']} arm "
                                     f"{r.get('arm')} seed {r.get('seed')}): look at your execution tool first: if it was "
@@ -513,7 +528,9 @@ def _advisor(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], b
         from .messages import thread_lines
         material += ["discussion:"] + thread_lines(tx, rv["id"])
     else:
-        task = tx.get(a.get("task_id") or "")
+        task = tx.get(a["task_id"]) if a.get("task_id") else None
+        if not a.get("task_id"):
+            cardl.append("project-level consultation")
         if task:
             for e in tx.out(task["id"], "targets"):
                 material.append(brief(tx.require(e["id"])))
@@ -558,6 +575,12 @@ def item(store: Store, who: str, n: int) -> dict:
                 lines += ["", "check lines:"] + hypothesis_lines(tx, rec)
             if rec["kind"] == "tree" and it.to == "coordinator":
                 lines += ["", "the tree:"] + tree_lines(tx)
+        if rec and it.type == "tree-approval":
+            approval = tx.require(rec["tree_handoff"]["approval"], "Ask")
+            targets = [f"{e['id']}@{e['revision']}" for e in tx.out(rec["id"], "decides")
+                       if e["label"] == "Hypothesis" and e.get("revision") is not None]
+            lines += ["", f"User approval {approval['id']}", approval.get("answer") or "",
+                      "Approved revisions: " + (", ".join(targets) or "none retained")]
         if rec and rec["_label"] == "Ask":
             lines += ["", f"stuck: {rec['stuck']}", f"options: {rec.get('options')}",
                       f"recommend: {rec.get('recommend')}", f"cost: {rec.get('cost') or '-'}"]

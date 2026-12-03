@@ -181,8 +181,8 @@ def test_record_writes_the_tree_its_decision_and_the_approval_in_one_go_and_no_t
     assert ask["answer"] == "Looks good, go ahead" and ask["decision_id"] == dec["id"] and not ask.get("task_id")
     assert not tree.draft_dir(project.project).exists()
     assert "flag:" not in out
-    assert "next: make a hypothesis task" in out and "preparation" not in out
-    assert "usually release one hypothesis task" in out and "rl hypothesis keep|drop" in out
+    assert "rl tree receive D-0001" in out and "preparation" not in out
+    assert "eligible to schedule" in out and "rl hypothesis keep|drop" in out
 
 
 def test_record_without_the_approval_records_all_the_same_flagged_unapproved(project, rl):

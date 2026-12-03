@@ -324,6 +324,8 @@ def cancel(store: Store, actor: Actor, tid: str, reason: str) -> dict:
         freed = [d for d in dependents
                  if d["state"] in ("open", "active", "blocked") and not waits_on(tx, d["id"])]
         resumed = dispatch_wait_holders(tx, tid, dependents)
+    if task["kind"] == "hypothesis":
+        resumed.append("coordinator")
     holder = task.get("holder")
     told, warnings = ([holder] if holder else []) + resumed, []
     if freed:  # whoever has the item that says so now: the holder, the scientist of a released hypothesis task or
@@ -839,6 +841,7 @@ def _after_accept(store: Store, tid: str) -> dict:
                        f"{gitops.branch_name(store.project, d['id'])}")
             wake.append(d["holder"])
     if task["kind"] == "hypothesis":
+        wake.append("coordinator")
         with store.read() as tx:
             for ph in [e["id"] for e in tx.out(tid, "in_phase")]:
                 if phase_ended(tx, ph):

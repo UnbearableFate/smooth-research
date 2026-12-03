@@ -1,4 +1,4 @@
-"""Record types, enumerations and relations of the research graph (schema 10).
+"""Record types, enumerations and relations of the research graph (schema 11).
 
 Hypotheses, experiments, evidence, decisions, tasks, papers and phases are graph nodes; documents, runs, attempts,
 execution references, observations, results, usage, sessions, dialogue entries, asks, tickets and events are
@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 # upgrade.MIGRATIONS; tests open the frozen project of every supported earlier version (tests/fixtures/projects/).
 # Schema 9 (design 2026-12-01) also moves the records to LatticeDB 0.18 (RECORDS_FORMAT 2), whose files 0.15 cannot
 # open: that step is a switch (switch.py), not only a migration. Schema 9 is settled all at once: a later change of
-# the format is schema 10, never a rewrite of 9.
-SCHEMA_VERSION = 10
+# Changes to the record layout advance this version.
+SCHEMA_VERSION = 11
 # The storage format of the records library this build writes: 1 is LatticeDB 0.15 (builds up to 0.7.0; no marker
 # file), 2 is LatticeDB 0.18 (schema 9 on). research/state/rl-format holds the project's; bin/rl declares the same
 # number as records_format= (tests check the two agree). ENGINE_VERSION is the exact LatticeDB this build locks
@@ -125,7 +125,7 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        state=F(required=True, enum="decision_state"), rationale=F(required=True), rationale_ref=F(),
        evidence_status_set=F(enum="evidence_status"), disposition_set=F(enum="disposition"), did=F(), means=F(),
        highlights=F("json"), supports=F("json"), challenges=F("json"), task_id=F(), author=F(), final_at=F(),
-       needs_recheck=F("bool"), recheck_reason=F(), flags=F("json")),
+       needs_recheck=F("bool"), recheck_reason=F(), flags=F("json"), tree_handoff=F("json")),
     _e("Paper", "P", graph=True, title=F(required=True), authors=F("json"), year=F("int"), doi=F(), arxiv_id=F(),
        arxiv_version=F(), url=F(), metadata_status=F(required=True, enum="metadata_status"),
        fulltext_access=F(required=True, enum="fulltext_access"), metadata_source=F(), fetched_at=F(),
@@ -161,7 +161,7 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        context_tokens=F("int"), told=F("json"), reminded=F("json"), terminal=F("json"),
        # schema 9: the event that recorded the dialog the session stands at (a new dialog is a new instance), and the
        # signature of the screen it is on (launch.dialog_signature: the identity, whatever text is kept to show it)
-       needs_decision_id=F(), needs_decision_sig=F()),
+       needs_decision_id=F(), needs_decision_sig=F(), prompt_deliveries=F("json"), tree_close_retry=F("int"), tree_closing_until=F("float")),
     _e("Message", "MSG", kind=F(required=True, enum="message_kind"), subject=F(required=True),
        from_role=F(required=True), to_role=F(required=True), text=F(required=True), refs=F("json"),
        in_reply_to=F(), finding=F(), closed_at=F()),

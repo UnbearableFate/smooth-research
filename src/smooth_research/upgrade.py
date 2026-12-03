@@ -180,6 +180,7 @@ MIGRATIONS: list[Migration] = [
     Migration(9, "records on LatticeDB 0.18; the project has an identity (project_id); new fields for dialogs, "
                  "attempt names and deliveries", _v9),
     Migration(10, "tasks can record an explicit dispatch wait; existing tasks have none", lambda tx: []),
+    Migration(11, "tree approval handoffs and prompt deliveries are recorded from this version on", lambda tx: []),
 ]
 
 

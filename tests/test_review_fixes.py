@@ -144,10 +144,11 @@ def test_two_blockers_and_their_answers_each_reach_the_session_they_go_to(projec
         ok(rl("task", "block", "T-0002", "--reason", "question", "--note", question, who=R))
         assert question in to_pane(fake, sp)[-1], f"blocker {n} did not reach the scientist"
         ok(rl("task", "answer", "T-0002", "--text", reply, who=S))
-        assert reply in to_pane(fake, rp)[-1], f"answer {n} did not reach the researcher"
+        assert "check rl inbox" in to_pane(fake, rp)[-1], f"answer {n} did not wake the researcher"
+        assert any(reply in (item.note or "") for item in flow.items(project, R))
     before = len(fake.prompts)
     assert sessions.wake(project, R) == f"{R}: told already"  # the same answer read again is not news
-    assert sessions.wake(project, S) == f"{S}: told already" and len(fake.prompts) == before
+    assert sessions.wake(project, S) == f"{S}: no current items to deliver" and len(fake.prompts) == before
 
 
 # -- 4. a review moved to another design at the same commit ------------------------------------------------------

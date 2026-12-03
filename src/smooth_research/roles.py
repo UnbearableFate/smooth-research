@@ -22,6 +22,7 @@ from .schema import ROLES, TASK_DONE
 from .util import RLError
 
 ENV_SESSION = "SMOOTH_RESEARCH_SESSION"  # the session name
+ENV_SESSION_INSTANCE = "SMOOTH_RESEARCH_SESSION_INSTANCE"
 ENV_PROJECT_HINT = "SMOOTH_RESEARCH_PROJECT"
 TREE_BUILDER = "tree-builder"  # the session that drafts the tree with the user (role tree)
 TALKS_WITH_USER = ("coordinator", TREE_BUILDER)  # the sessions the user talks to in their pane

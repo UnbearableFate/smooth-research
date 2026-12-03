@@ -104,6 +104,7 @@ def approved(store, rl) -> None:
     """The coordinator queues the hypothesis task T-0001 in a phase and releases it: scientist-H1 holds it."""
     tree(store, rl)
     c = "coordinator"
+    ok(rl("tree", "receive", "D-0001", who=c))
     ok(rl("phase", "create", "--title", "Phase 1", who=c))
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope",
           "about 1 cpu·h", "--reason", "the only one", "--phase", "PH-0001", who=c))

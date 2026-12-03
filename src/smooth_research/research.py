@@ -14,6 +14,8 @@ record (flags.py).
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import replace
 from pathlib import Path
 
@@ -300,7 +302,7 @@ def revise_hypothesis(store: Store, actor: Actor, hid: str, reason: str, stateme
         tx.update(hid, changes)
         fl.write(tx, hid)
         tx.event("hypothesis.revised", hid, reason)
-    return _result(hid, f"{hid} revised: {reason}", fl)
+    return _result(hid, f"{hid} revised: {reason}", fl, wake=["coordinator"] if tier or scientific else None)
 
 
 def flag_hypothesis(store: Store, actor: Actor, hid: str, lack: str, basis: str, options: str) -> dict:
@@ -352,8 +354,10 @@ def defer_hypothesis(store: Store, actor: Actor, hid: str, reason: str | None) -
             raise RLError("INVALID", f"{hid} is already {h['evidence_status']}: nothing is left to defer")
         tx.update(hid, {"defer_reason": reason})
         fl.write(tx, hid)
-        tx.event("hypothesis.deferred" if reason else "hypothesis.undeferred", hid, reason or "")
-    return _result(hid, f"{hid} {'not now: ' + reason if reason else 'back among the candidates'}", fl)
+        if reason or h.get("defer_reason"):
+            tx.event("hypothesis.deferred" if reason else "hypothesis.undeferred", hid, reason or "")
+    return _result(hid, f"{hid} {'not now: ' + reason if reason else 'back among the candidates'}", fl,
+                   wake=["coordinator"] if not reason and h.get("defer_reason") else None)
 
 
 # -- experiments ----------------------------------------------------------------------------------------------
@@ -626,7 +630,7 @@ def sealed_copy(exp: dict) -> dict:
 # -- decisions ------------------------------------------------------------------------------------------------
 
 
-def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale: str, based_on: list[str] = (),
+def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale: str | None, based_on: list[str] = (),
            status: str | None = None, supports: list[str] = (), challenges: list[str] = (), did: str | None = None,
            means: str | None = None, highlights: list[dict] = (), rationale_file: str | None = None) -> dict:
     """A decision: verdicts and stops usually by a scientist, route decisions by a scientist or the coordinator, the
@@ -652,7 +656,25 @@ def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale:
     if supports or challenges:
         if kind != "verdict":
             raise RLError("INVALID", "--supports/--challenges are written with a verdict")
-    prep = documents.prepare(store.project, rationale_file, "rationale") if rationale_file else None
+    rationale = rationale if rationale and rationale.strip() else None
+    prep = None
+    if rationale_file:
+        try:
+            prep = documents.prepare(store.project, rationale_file, "rationale")
+            body = documents.read(store.project, {"id": rationale_file, "object_path": prep.object_path,
+                                                  "digest": prep.digest})
+        except OSError as exc:
+            raise RLError("INVALID", f"cannot read rationale file {rationale_file}: {exc}") from exc
+        heading = r"(?m)^ {0,3}(?:#{1,6}[ \t]+[^\n]+|[^\n]+\n {0,3}(?:=+|-+)[ \t]*)$"
+        paragraphs = [" ".join(p.split()) for p in re.split(r"\n\s*\n", re.sub(heading, "\n", body))
+                      if p.strip()]
+        title = next((line.strip().strip("#").strip() for line in body.splitlines() if line.strip()), "")
+        if not paragraphs and not title:
+            raise RLError("INVALID", f"rationale file {rationale_file} is empty")
+        if not rationale:
+            rationale = (paragraphs[0] if paragraphs else title)[:300]
+    if not rationale:
+        raise RLError("INVALID", "give --rationale or --rationale-file")
     with store.write() as tx:
         recs = [tx.require(t, "Hypothesis", "Experiment", "Phase") for t in targets]
         if kind in ("verdict", "stop") and any(r["_label"] != "Hypothesis" for r in recs):
@@ -742,6 +764,8 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
             if d["kind"] == "verdict" and h["disposition"] == "candidate":
                 changes["disposition"] = "active"
             tx.update(h["id"], changes)
+            if changes.get("evidence_status") == "supported" and h["evidence_status"] != "supported":
+                tx.event("hypothesis.gate_opened", h["id"], dec)
             for ev in supports:
                 tx.link("supports", ev, h["id"], revision=h["revision"])
             for ev in challenges:
@@ -757,7 +781,8 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
         tell = recipients(tx, store.project.config, ("upstream-changed",))
         # a next stage this verdict lets start, its tier undecided: the coordinator asks the user (tree stages 2.4)
         kids = {k["id"] for h in hyps for k in children(tx, h["id"])}
-        if any(i.type == "tier-undecided" and i.subject in kids for i in all_items(tx, store.project.config)):
+        if any(i.type in ("tree-recorded", "tier-undecided", "candidate-ready") and i.subject in kids
+               for i in all_items(tx, store.project.config)):
             tell = list(dict.fromkeys([*tell, "coordinator"]))
     return _result(dec, f"{dec} final; {', '.join(h['id'] for h in hyps)} -> "
                         f"{d.get('evidence_status_set') or d.get('disposition_set')}", fl, wake=tell)
