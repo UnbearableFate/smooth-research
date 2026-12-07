@@ -1,6 +1,6 @@
 # 顾问的证据综合，以及用户和科学家直接对话时的假说树修改
 
-2026-12-07 · 设计提案。第二版加入了第 5 节（科学家自主扩展路线）和第 6 节（角色卡的结构）。第三版：用户定了第 9 节的三件事，并说明第 6 节的“skill”指卡上的条件指引，不是宿主的 skill。
+2026-12-07 · 设计提案。第二版加入了第 5 节（科学家自主扩展路线）和第 6 节（角色卡的结构）。第三版：用户定了第 9 节的三件事，并说明第 6 节的“skill”指卡上的条件指引，不是宿主的 skill。第四版：6.1 估计各角色的卡还能缩短多少；按用户的提议，指引改用命令 `rl guide` 查询，不再读说明文件。
 
 **结论。** 两种工作流都不给顾问写树的权限。它们只把“谁提出”和“谁记录”之间的交接写明确。
 
@@ -9,7 +9,7 @@
   - 新的主假说，连同尚未开测路线的 stage，交给建树者。用户在建树者那里批准后记录，协调者照常排程。
 - **科学家。** 用户在科学家窗格里谈出来的东西，科学家可以直接记：自己路线的 stage（现在就可以），以及凭用户原话修改自己路线尚未判定的陈述和档位。新的主假说不由科学家记成已批准：用户要测就交给建树者，只是想法就记成候选。
 - **科学家自主扩展路线。** 路线下的 stage 都做完、证据又判定不了路线时，科学家自己复盘：读本路线的证据，查文献，解释哪里成功、为什么失败，再提出新的 stage。这些 stage 先经评审确认必要才加上。评审认为没有显著必要时，科学家停下来，经协调者把选择交给用户。
-- **角色卡的结构。** 上面这些做法先不加进角色卡。角色卡改成一个简短的主卡，最后加一段条件指引：“遇到某种情况，运行 `rl …`；遇到某种情况，去读某份说明”。细则放在插件的说明文件里，用到时才读；能从记录看出的情况，由命令输出或 pack 直接指出该读哪份。
+- **角色卡的结构。** 上面这些做法先不加进角色卡。角色卡改成一个简短的主卡，最后加一段条件指引：“遇到某种情况，运行 `rl …`；遇到某种情况，去读某份说明”。细则用 `rl guide <主题>` 查，用到时才打印；能从记录看出的情况，由命令输出或 pack 直接给出该查哪份。按这个做法，所有角色的卡还能缩短约两成到四成（6.1）。
 
 ## 1. 现在的做法
 
@@ -78,7 +78,7 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 - Write your answer to a file (research/work/advice-AD-x.md), then `rl advise answer AD-x --doc <file>`.
 ```
 
-卡的上限从 2,000 字提到 3,000 字。答复记下后用户还有新问题，就开一次新咨询。
+上面第一条（带范围的咨询）只在咨询带 `routes` 时由 pack 放进顾问卡（6.1 的第三类），其余顾问看不到它，所以卡的上限 2,000 字不变。答复记下后用户还有新问题，就开一次新咨询。
 
 ### 3.4 谁接手
 
@@ -104,18 +104,18 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
   .."). Questions you have for them go into records (the coordinator asks them); do not wait in your pane.
 ```
 
-这一行是替换，公共段不变长。下面 4.2 的细则不写进科学家卡，写进说明文件 `tree-edits.md`（第 6 节）；主卡的条件指引只加一行：“the user changes the tree in your pane: read <notes>/tree-edits.md”。
+这一行是替换，公共段不变长。下面 4.2 的细则不写进科学家卡，写成指引 `tree-edits`（第 6 节）；主卡的条件指引只多一行：“the user changes the tree in your pane: rl guide tree-edits”。
 
 ### 4.2 科学家可以直接记的
 
 | 用户在对话中定下的 | 科学家怎么记 | 现有还是新增 |
 | --- | --- | --- |
-| 自己路线的 stage：新增、修改未判定的、退役 | `rl hypothesis add --kind stage ..`、`rl hypothesis revise ..`、`rl decide --kind stop ..`，原话写进 `--reason` 或理由 | 现有权限；说明文件里写明原话怎么记 |
+| 自己路线的 stage：新增、修改未判定的、退役 | `rl hypothesis add --kind stage ..`、`rl hypothesis revise ..`、`rl decide --kind stop ..`，原话写进 `--reason` 或理由 | 现有权限；指引里写明原话怎么记 |
 | 自己路线尚未判定的陈述或范围 | `rl hypothesis revise H-x --statement .. --reason "the user: .."`，协调者会被告知 | 现有行为 |
 | 自己路线的档位 | `rl hypothesis revise H-x --tier .. --reason "the user: .."` | 现有做法 |
-| 新的主假说，用户要测 | 写一页说明（陈述、目的、挂在哪个已记录节点下、成本、依据），运行 `rl tree open --from <说明> --note "<用户原话>"`，请用户到建树者的标签页批准 | 写进说明文件 |
+| 新的主假说，用户要测 | 写一页说明（陈述、目的、挂在哪个已记录节点下、成本、依据），运行 `rl tree open --from <说明> --note "<用户原话>"`，请用户到建树者的标签页批准 | 写进指引 |
 | 新的主假说，只是想法 | `rl hypothesis add --parent H-x ..`，记成候选，进协调者的排程表 | 现有 |
-| 其他路线的 stage | 转给那条路线的科学家：`rl question --to scientist-Hy --on H-y --text "the user: .."` | 写进说明文件 |
+| 其他路线的 stage | 转给那条路线的科学家：`rl question --to scientist-Hy --on H-y --text "the user: .."` | 写进指引 |
 
 已判定的假说不改陈述（现有规则）；要换说法，就提一个新的假说。
 
@@ -130,7 +130,7 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 
 路线下没有未判定的 stage，也没有进行中的任务，路线本身还没有最终判定。不能开始的 stage（比如前一个 stage 失败了）照现有规则退役，所以“没有未判定的 stage”就是“没有可做的节点”。
 
-这个时刻从记录就能看出来：科学家记下最后一个 stage 的判定或停止时，命令输出的下一步写明“没有可做的 stage”，并指向说明文件 `extend-route.md`（第 6 节）。科学家的 pack 也写出这一句。
+这个时刻从记录就能看出来：科学家记下最后一个 stage 的判定或停止时，命令输出的下一步写明“没有可做的 stage”，并给出 `rl guide extend-route`（第 6 节）。科学家的 pack 也写出这一句。
 
 ### 5.2 怎么做
 
@@ -144,7 +144,7 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
    - 起草一个路线决定：`rl decide --kind route --draft --targets H-x --rationale-file <分析文档> --based-on EV-..,P-..`，再 `rl review request D-x`。
    - **评审通过：** `rl decide --final D-x`，再用 `rl hypothesis add --kind stage .. --motivated-by D-x` 加上这些 stage，接着测。
    - **评审认为没有显著必要：** 不加这些 stage。这时路线下仍然没有可做的节点，科学家就停下来汇报：`rl request --stuck .. --options .. --recommend ..`。协调者照现有做法用 `rl request forward` 转给用户，用户的答复回到科学家。选项通常有三种：按现有证据下判定（多半是 inconclusive）；仍按某个 stage 做下去，写明成本；改走别的路线。
-4. **评审看什么**（新的 `plan` 评审；评审员的卡上加一行条件指引，细则写进说明文件 `plan-review.md`）：
+4. **评审看什么**（新的 `plan` 评审；这一段只在评审种类为 plan 时由 pack 放进评审员卡，见 6.1 的第三类）：
    - 分析里的每条论断都能在记录里找到；
    - 每个新 stage 的结果能改变路线的判定或下一步决定；
    - 它仍属于这条路线的主张，否则应当是新的主假说（第 4 节）；
@@ -165,7 +165,7 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 
 ## 6. 角色卡的结构：主卡 + 条件指引
 
-用户 12-07 说明：这里说的 skill 不是宿主的 skill，而是卡上的条件指引，形如“如果遇到某情况，执行 `rl …`；如果遇到某情况，去读 …”。
+用户 12-07 说明：这里说的 skill 不是宿主的 skill，而是卡上的条件指引，形如“如果遇到某情况，执行 `rl …`；如果遇到某情况，去读 …”。用户随后提议给所有角色一个查询指引的命令（“类似 rl --character "..." --help”），让角色自己查要做什么、去哪里找指引。
 
 **现状。**
 - pack 开头是整张角色卡：每次启动和压缩之后都要读，每次回复都在上下文里。
@@ -174,25 +174,62 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 
 **建议。**
 - **主卡**只留：身份；负责什么、什么交给别人；每种交接怎么接；少数防过实际损失的规则；最后一段条件指引。
-- **条件指引**每行一种情况，指向一条命令或一份说明文件。科学家卡的例子：
+- **指引**每份只讲一种情况，用 `rl guide` 查：
+  - `rl guide`：列出调用者这个角色的指引，每行一条，“情况：rl guide <主题>”。角色从会话（SMOOTH_RESEARCH_SESSION）得知，不用自己写。`--role R` 列出别的角色的，给用户和协调者看；没有会话时列出全部。
+  - `rl guide <主题>`：打印这份指引。和宿主有关的几行按调用者会话的宿主（Claude 或 Codex）选，只打印用得上的。主题不存在时打印列表，不报错。
+  - 只读，不写记录。
+  - 做成子命令，不放进 `--help`：`rl <命令> --help` 仍然只讲命令的语法。`rl guide` 和 `rl pack`、`rl inbox` 并列：pack 给卡和材料，inbox 给现在等着做的事，guide 讲某种情况怎么做。
+- **指引的文字**放在 Python 包里，和 `cards.py` 一样随代码版本走。每份写明适用的角色、什么情况下查、正文。不用找路径，构建产物和源码检出里都一样，pack 头部也不用写目录。
+- **条件指引由同一份清单生成。** 卡的最后一段就是 `rl guide` 的列表，两处不会对不上。科学家卡的例子：
 
   ```
   When:
-  - the user changes the tree in your pane: read <notes>/tree-edits.md
-  - no stage of your route is undecided and it has no verdict: read <notes>/extend-route.md
-  - an advisor's proposals for your route arrive: rl inbox --item N (it says what to do)
+  - the user changes the tree in your pane: rl guide tree-edits
+  - no stage of your route is undecided and it has no verdict: rl guide extend-route
   ```
-- **说明文件**放在现有的参考目录，每份只讲一种情况。第一批三份：
-  - `tree-edits.md`：第 4 节；
-  - `extend-route.md`：第 5 节；
-  - `plan-review.md`：评审员做 plan 评审时读，即 5.2 第 4 条。
-
-  之后可以把主卡里其他低频的段落陆续移过去，比如预算和档位、merge-check、退役 stage 的写法、子代理的细则。
-- **路径。** pack 头部写出说明目录的绝对路径（即上面的 `<notes>`）。rl 能从自己的位置找到这个目录：构建产物里在插件根目录的 `skills/smooth-research/references/`，源码检出里在 `plugin/skills/smooth-research/references/`。两个宿主都不靠 skill 机制找文件。
+- **第一批两份：** `tree-edits`（第 4 节）、`extend-route`（第 5 节）。之后按 6.1 把主卡里少见的段落陆续移过去。卡上现有几处指向参考文件却没给路径的说法（“skill workflow.md, 'The experiment manifest'”“the skill's references/team.md”），在这些段落移过去时改成 `rl guide <主题>`。
 - **触发要确定，不能只靠模型自己想起来。**
-  - 能从记录看出的情况（stage 都做完了、收到顾问的建议）：命令输出的下一步、pack 或收件箱条目直接写出要读的文件。
+  - 能从记录看出的情况（stage 都做完了、收到顾问的建议）：命令输出的下一步、pack 或收件箱条目直接写出 `rl guide <主题>`，或者条目本身就说了怎么做。
   - 只有对话里才知道的情况（用户谈到树）：靠主卡上的那一行。
-- **代价。** 主卡每种情况多一行，约 80 字；pack 头部多一行路径。说明文件只在用到时读，不进其他会话的上下文。
+- **代价。** 主卡每种情况多一行，约 80 字。指引只在用到时打印，不进其他会话的上下文。
+
+### 6.1 各角色的卡还能缩短多少
+
+用户 12-07 问：按条件指引的做法，所有角色的卡能不能进一步缩短。能。卡上的内容分四类，前三类可以离开主卡：
+
+1. **命令输出在当时已经说了的：直接删。** 不用再查什么。
+   - 协调者卡上“What reaches you”一段，列了每种交接的命令；`rl inbox --item N` 本来就打印这些命令。卡上只留每种交接要做的判断。
+   - 公共段的“could not notify X”：命令输出已经写明补救办法，给它们都补上“记录已保存，对方会在收件箱看到”，这一行就能删。
+   - 公共段的“注释最多 300 字”：超长时 CLI 当场标出 long-note，并说明怎么办。
+2. **少见的情况：移进指引（`rl guide <主题>`），卡上留一行 “When: …”。**
+   - 协调者：预算和档位。
+   - 科学家：子代理细则、退役 stage 和另提新路线的写法、改树（`tree-edits.md`）、扩展路线（`extend-route.md`）。
+   - 研究员：远程运行的细节、多次派发后的产物处理、依赖和阻塞。
+   - 建树者：原位修改后的补记。
+   - 所有角色：插件出问题时怎么写报告。
+   - 科学家和研究员共用的评审往来（AUTHOR 段）：只留请求评审和“一轮什么时候结束”，反驳和讨论移出去。
+3. **取决于这次工作种类的段落：pack 只放相关的那一段。** 这是插件替角色做了“如果”，不用查指引。
+   - 评审员：代码评审、结论评审、plan 评审的标准，各自只在对应的评审里出现。
+   - 顾问：带范围的证据咨询那一段，只在咨询带 `routes` 时出现。
+4. **留在主卡：** 身份；负责什么、什么交给别人；交接时要做的判断；少数防过实际损失的规则；这个角色每个会话都会走的核心流程，比如研究员执行任务的五步、科学家设计实验的步骤。核心流程移出去省不了什么：指引一旦打印过，内容就留在上下文里，之后每次回复照样重读，还多一次工具调用。
+
+估计（按段落实测长度推算，起草时再核对）：
+
+| 角色 | 现在 | 估计 | 主要变化 |
+| --- | ---: | ---: | --- |
+| 公共段（各卡都有） | 1,239 | 约 900 | 删去命令输出已说的两行；插件问题改成一行指引；用户对话一行替换 |
+| 协调者 | 4,192 | 约 2,400 | 交接命令删去，只留判断；预算移出 |
+| 科学家 | 5,952 | 约 4,600 | 子代理、退役、改树、扩展路线、评审往来移出；新规则只占几行指引 |
+| 研究员 | 4,387 | 约 3,400 | 远程运行、产物细节、阻塞、评审往来移出 |
+| 评审员 | 3,768 | 约 2,900 | 只放本次评审种类的标准；回答格式的例子交给 `--help` |
+| 建树者 | 2,599 | 约 1,900 | 补记细节移出 |
+| 顾问 | 1,694 | 约 1,300 | 公共段变短；证据咨询那一段按需放入 |
+
+英文大约 4 个字符一个 token。按此估计，协调者每次回复少读约 450 个 token，科学家约 350 个。单次不多，但每个会话的每次回复都要读；在 llm-opt 的审计里，缓存读取占全部输入的 98%。
+
+**风险。** 该查指引的时候没去查。能从记录看出的情况，由命令输出、pack 或收件箱条目直接写出 `rl guide <主题>`；只有对话里才知道的情况，靠主卡上的那一行。
+
+**另外两处小改动。** “could not notify”的各种输出统一补上“记录已保存”；pack 要能按评审种类和咨询种类选段落。
 
 ## 7. 考虑过、不建议的做法
 
@@ -208,12 +245,13 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 | `rl advise ask --routes` | `cli.py`、`reviews.consult` | 新咨询带范围；科学家不带时默认自己的路线 |
 | 顾问 pack 的证据材料；正文预算 12,000 | `pack._advisor`、`pack.BUDGETS` | 范围内每条路线的判定行都在；证据行折叠时，裁剪说明列出编号 |
 | `rl hypothesis evidence H-x`，与顾问材料共用一个函数 | `research.py`、`cli.py` | 按 stage 列出判定、证据和结果编号；太长时折叠，并给出取回命令 |
-| 顾问卡；上限 2,000 → 3,000 | `cards.ADVISOR`、`cards.LIMITS` | 卡长测试 |
+| 顾问卡：带范围的咨询那一段由 pack 按咨询种类放入；上限 2,000 不变 | `cards.ADVISOR`、`pack.build` | 卡长测试；没有范围的咨询看不到那一段 |
 | 答复后，给范围内在测路线的科学家各一条 advice 交接 | `inbox.Rules.advice` | 假说任务还开着的路线各一条，记下基于 AD-x 的决定后消失；没有打开任务的路线不给 |
 | `rl decide --kind route --draft`；`rl review request` 接受路线决定草稿，评审种类为 `plan`；评审员的 pack 给出分析文档、拟加的 stage 和本路线证据 | `research.decide`、`reviews.request`、`pack._reviewer` | 草稿能请求评审；通过后定稿；评审员的 pack 里有这些材料 |
-| 最后一个 stage 判定或停止后的下一步提示；科学家 pack 写明“没有可做的 stage” | `research.decide`（定稿输出）、`pack._scientist` | 没有可做的 stage 时，输出指向 `extend-route.md` |
-| 说明文件 `tree-edits.md`、`extend-route.md`、`plan-review.md`，放在现有的参考目录；pack 头部写出这个目录的绝对路径 | `plugin/skills/smooth-research/references/`、`pack.build`、`scripts/build_plugins.py` | 两个宿主的构建产物都含这些文件；pack 头部的路径在构建产物和源码检出里都存在 |
-| 公共卡换一行；科学家卡和评审员卡各加条件指引；建树者说明加在测路线 stage 的规则 | `cards.COMMON`、`cards.SCIENTIST`、`tree.RULES` | 卡长测试：公共段上限 1,300，科学家卡上限 6,000 不变 |
+| 最后一个 stage 判定或停止后的下一步提示；科学家 pack 写明“没有可做的 stage” | `research.decide`（定稿输出）、`pack._scientist` | 没有可做的 stage 时，输出给出 `rl guide extend-route` |
+| `rl guide [主题] [--role R]`；指引文字在包里，第一批 `tree-edits`、`extend-route`；卡的条件指引由同一份清单生成 | `guides.py`（新）、`cli.py`、`cards.py` | 每个角色卡的条件指引和 `rl guide` 的列表一致；每份指引在两个宿主下都能打印，宿主相关的行只出现在对应宿主；主题不存在时打印列表；不写记录 |
+| 公共卡换一行；科学家卡加条件指引；建树者说明加在测路线 stage 的规则 | `cards.COMMON`、`cards.SCIENTIST`、`tree.RULES` | 卡长测试：公共段上限 1,300，科学家卡上限 6,000 不变 |
+| 所有角色的卡按 6.1 缩短：删去命令输出已说的；少见情况移进指引；评审员和顾问的段落由 pack 按种类选；“could not notify”的输出补上“记录已保存” | `cards.py`、`guides.py`、`pack.build`、`sessions.py`、`cli.py` | 卡长测试改用新的上限；`tests/measure_handoffs.py` 报告新的 pack 大小；Stop 次数不变 |
 | `rl tree check` 对在测路线下的 stage 给出提醒 | `tree.check` | 提醒指名科学家；不拒绝，不影响记录 |
 | 说明文档 | `docs/configuration.md` | 升级说明写明格式 12 |
 
@@ -225,7 +263,7 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 - `rl tree check` 的提醒：用户批准的 stage 挂到在测路线下，而那位科学家从没被告知。用确定性的检查代替说明文字，成本很低。
 - plan 评审和路线决定草稿：用户要求科学家自己加的节点经过评审；没有它们，评审就没有对象，也没有“没有显著必要就停下汇报”的依据。
 - `rl hypothesis evidence`：复盘和顾问都要读整条路线的证据。用一个确定性的命令列出来，比模型逐条 `rl show` 省 token。
-- 条件指引和说明文件：把低频的做法移出主卡。主卡每次回复都在上下文里，变短就省 token；说明文件只在用到时读，也不会出现在其他角色的上下文里。
+- 条件指引和 `rl guide`：把少见的做法移出主卡。主卡每次回复都在上下文里，变短就省 token；指引只在用到时打印，也不会出现在其他角色的上下文里。用命令而不用文件：不用在 pack 里写目录，构建产物和源码检出没有差别，宿主相关的部分按会话选，卡上的条件指引和列表出自同一份清单。这是规则 4 说的确定性的工具。
 - 其余改动只改说明文字，没有新命令。
 
 ## 9. 用户的决定（12-07）
@@ -233,3 +271,4 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 1. **工作流二的规则不加进角色卡。** 用户：“这件事可以慢一点加入角色卡”。角色卡改成主卡加条件指引，用户说明“skill”指“如果什么什么情况，执行 rl …；如果什么什么情况，去读 …”，见第 6 节。科学家卡上限保持 6,000。
 2. **顾问的 stage 建议立即送到科学家。** 用户：“立即”。见 3.4。
 3. **plan 评审只限科学家根据证据自己想出的 stage。** 用户：“按建议”。计划文档里写到的和用户要的不评审，见 5.3。
+4. **指引用命令查。** 用户提议：“给所有角色一个类似 rl --character "..." --help 的命令，让角色们可以查询要做什么事去哪里寻找指引”。设计里叫 `rl guide`，见第 6 节；名字和形式用户可以再改。
