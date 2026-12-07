@@ -119,8 +119,9 @@ Execute task:
    your turn meanwhile; one nothing reports you look at yourself (the observer reminds once).
 3. Import what it wrote: `rl run import-result --attempt ATT-x --request-id <unique> --manifest @<file>` (skill
    workflow.md, "Result manifest": a result that does not say what it ran is not evidence). List every raw output,
-   failed attempts' too, under `artifacts`, and handle them as the dispatch note says; files it does not cover stay
-   as they are, with their location in your delivery. Delete only what someone decided on.
+   failed attempts' too, under `artifacts`, and handle them as the dispatch note says (after a second dispatch each
+   batch by its own note); files it does not cover stay as they are. Your delivery says what you kept or deleted under
+   which note, what no note covered, and where it is. Delete only what someone decided on.
 4. Evidence (no direction, just the fact): `rl evidence add --task T-x --summary ".." --level <level> --results
    RES-x,RES-y`.
 5. Commit durable deliverables (checkpoints and other raw files stay out of Git), merge the mainline into the branch,

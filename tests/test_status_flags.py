@@ -90,3 +90,33 @@ def test_only_the_latest_twenty_groups_are_listed(project, rl):
     flagged = ok(rl("status")).split("not done by the process")[1].split("work but no open session")[0]
     assert flagged.startswith(" (25):") and "cause 25" in flagged and "cause 06" in flagged and "cause 05" not in flagged
     assert "… 5 earlier group(s) of flags (5)" in flagged
+
+
+def test_a_sparse_group_is_named_whole_in_the_json_and_the_line_says_where_to_find_them(project, rl):
+    """181 members with no two in a row: the terminal line keeps its length (first members, how many more); rl --json
+    status carries every record of the group."""
+    import json
+    flow.designed(project, rl)
+    members = [n for n in range(1, 363, 2)]  # 181 runs, every other number
+    with project.write() as tx:
+        for n in members:
+            run(tx, n, flagmod.entry("unreviewed", SAME, "researcher-T-0002"))
+    line = next(x for x in ok(rl("status")).splitlines() if SAME in x)
+    assert "181 flags on 181 record(s):" in line and re.search(r"\(\+\d+ more\)", line)
+    assert "rl --json status lists every record of the group" in line and len(line) < 1200
+    data = json.loads(ok(rl("--json", "status")))
+    [group] = [g for g in data["flag_groups"] if g["text"] == SAME]
+    assert group["flags"] == 181 and group["code"] == "unreviewed"
+    assert group["records"] == [f"RUN-{n:04d}" for n in members]  # every member, whole
+    assert expand(group["ranges"]) == group["records"] and "more)" not in group["ranges"]
+    assert data["flags_settled_later"] == []
+    assert "summary" in data  # the text is as it was
+
+
+def test_a_group_that_fits_keeps_its_line_as_it_was(project, rl):
+    flow.designed(project, rl)
+    with project.write() as tx:
+        for n in range(1, 6):
+            run(tx, n, flagmod.entry("unreviewed", SAME, "a"))
+    line = next(x for x in ok(rl("status")).splitlines() if SAME in x)
+    assert line.strip().endswith("5 flags on 5 record(s): RUN-0001..0005 (rl show RUN-0001)")

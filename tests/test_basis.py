@@ -55,7 +55,7 @@ def test_the_conclusion_reviewer_is_told_and_finalize_flags_and_goes_on(project,
     ok(rl("review", "request", "D-0003", who=S))  # RV-0001 was the design review of T-0002
     ok(rl("evidence", "set", "EV-0001", "--validity", "invalid", "--reason", "the seed was reused", who=R))
     pack = ok(rl("pack", who="reviewer-RV-0002"))
-    assert "the draft rests on what no longer holds (read now): EV-0001 is invalid: the seed was reused" in pack
+    assert "the draft rests on what no longer holds (read now):\n  EV-0001 is invalid: the seed was reused" in pack
     out = ok(rl("decide", "--final", "D-0003", who=S))  # recorded and not refused
     assert "basis-broken" in out
     with project.read() as tx:

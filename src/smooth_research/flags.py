@@ -188,7 +188,7 @@ ID_NUMBER = re.compile(r"([A-Z]+)-(\d+)")
 GROUP_IDS_SHOWN = 600  # characters of the members of one group a status line names
 
 
-def compress_ids(ids) -> str:
+def compress_ids(ids, limit: int | None = GROUP_IDS_SHOWN) -> str:
     """Record ids as ranges: RUN-0119..0130, 0132..0300 (a run of three or more with one prefix and consecutive numbers
     is a range; the prefix is said once for the ids after it that share it; others stay as they are). Long lists end
     with how many more there are."""
@@ -213,7 +213,7 @@ def compress_ids(ids) -> str:
         prefix, i = m[1], j + 1
     text, shown = "", 0
     for token, members in tokens:
-        if len(text) + len(token) > GROUP_IDS_SHOWN and text:
+        if limit is not None and len(text) + len(token) > limit and text:
             return f"{text}, … (+{len(found) - shown} more)"
         text += (", " if text else "") + token
         shown += members
@@ -241,8 +241,18 @@ def group_line(group: list[tuple[dict, dict]]) -> str:
     if len(group) == 1:
         return f"{rec['id']} {line(f)}"
     ids = [r["id"] for r, _ in group]
-    return (f"[{f['code']}] {f.get('text')} — {len(group)} flags on {len(set(ids))} record(s): {compress_ids(ids)} "
-            f"(rl show {sorted(set(ids), key=_id_order)[0]})")
+    named = compress_ids(ids)
+    return (f"[{f['code']}] {f.get('text')} — {len(group)} flags on {len(set(ids))} record(s): {named} "
+            f"(rl show {sorted(set(ids), key=_id_order)[0]}"
+            + ("; rl --json status lists every record of the group" if re.search(r"\(\+\d+ more\)$", named) else "") + ")")
+
+
+def group_data(group: list[tuple[dict, dict]]) -> dict:
+    """A group of flags as data (rl --json status): its code and text, how many flags, and every record that has one,
+    whole (the terminal line may be shorter: compress_ids ends a long list with how many more there are)."""
+    ids = sorted({r["id"] for r, _ in group}, key=_id_order)
+    return {"code": group[-1][1]["code"], "text": group[-1][1].get("text"), "flags": len(group), "records": ids,
+            "ranges": compress_ids(ids, limit=None)}
 
 
 def _id_order(i: str):

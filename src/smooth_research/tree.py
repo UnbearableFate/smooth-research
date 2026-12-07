@@ -673,9 +673,11 @@ class Row:
     def ready(self) -> bool:
         return self.kind == "ready"
 
-    def line(self, at: str = "") -> str:
-        """The row as a line; at is the revision an approval covers ("@2"): it follows the id."""
-        return f"{self.label} {self.id}{at} {self.title} · tier {self.tier} · {self.text}"
+    def line(self, at: str = "", width: int | None = None) -> str:
+        """The row as a line; at is the revision an approval covers ("@2"): it follows the id. width: the title cut to
+        that many characters (with a mark), for a pack that has little room."""
+        title = self.title if width is None or len(self.title) <= width else self.title[:width].rstrip() + "…"
+        return f"{self.label} {self.id}{at} {title} · tier {self.tier} · {self.text}"
 
 
 def schedule_rows(tx: Tx, project: Project) -> list[Row]:

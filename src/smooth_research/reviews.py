@@ -463,15 +463,20 @@ def _design_target(store: Store, tx: Tx, target: str, warnings: list[str], seen:
     entry = {"commit": commit, "target": target}
     if exp:
         entry.update(design=design_key(exp), design_snapshot=sealed_copy(exp))
-    from .tasks import test_record_lines, tests_at
-    mine, other = tests_at(task, commit, entry.get("design"))
-    if not mine:  # the reviewer's pack shows what was tested at this commit: say so when that is nothing (not refused)
-        untested.append(f"no test is recorded at {commit[:12]}" + (" for this design" if other else "")
-                        + f": the reviewer will see none. rl task test {target} records it (the pack reads the "
-                        "records, so a test recorded now is seen)")
-    else:
-        whole, older = test_record_lines(store.project, task, commit, entry.get("design"))
-        seen += [f"the reviewer will see these test records at {commit[:12]}:"] + whole + older
+    from .tasks import classify_tests, test_record_lines
+    same, other, unknown = classify_tests(task, commit, entry.get("design"))
+    if not same:  # the reviewer's pack shows what was tested at this commit: say so when that is nothing of this design
+        background = len(other) + len(unknown)
+        untested.append(f"no test is recorded at {commit[:12]}" + (" for this design" if background else "")
+                        + (f" ({background} record{'s' if background != 1 else ''} of another design, or with no design "
+                           "recorded, will be listed as background)" if background else "")
+                        + (": the reviewer will see none of this design's" if background else ": the reviewer will "
+                                                                                                "see none")
+                        + f". rl task test {target} records it (the pack reads the records, so a test recorded now is "
+                        "seen)")
+    if same or other or unknown:
+        whole, background = test_record_lines(store.project, task, commit, entry.get("design"))
+        seen += [f"the reviewer will see these test records at {commit[:12]}:"] + whole + background
     return target, entry
 
 

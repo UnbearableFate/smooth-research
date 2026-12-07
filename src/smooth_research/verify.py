@@ -90,6 +90,40 @@ def _artifact_path(address: str, tid: str, verification: dict) -> str:
     return f"{address} (location unresolved: no absolute address recorded)"
 
 
+def _artifact_lines(tx: Tx, task: dict, artifacts: list[tuple[str, str]]) -> list[str]:
+    """The raw artifacts of a task's results, with what each dispatch said to do with them (design 2026-12-07, 6). A task
+    dispatched once shows its one note after the list. One dispatched again shows every note in order with its time, and
+    under each the artifacts of the attempts registered after it and before the next: the notes can differ (keep this
+    batch, delete that one), and a later note does not speak for an earlier batch. What cannot be placed under a
+    dispatch is said so: check it, keep the originals."""
+    one = list(dict.fromkeys(f"  {text}" for _, text in artifacts))
+    dispatched = tx.events("task.dispatched", task["id"])
+    if len(dispatched) <= 1:
+        return ["run artifacts (recorded addresses):", *one] + (
+            [f"dispatch note (what to do with the raw artifacts): {task['dispatch_note']}"]
+            if task.get("dispatch_note") else [])
+    registered: dict[str, int | None] = {}
+    for attempt, _ in artifacts:
+        found = tx.events("run.register", attempt)
+        registered[attempt] = found[0]["seq"] if found else None
+    out = ["run artifacts (recorded addresses), under the dispatch each batch was registered after (each dispatch note "
+           "speaks for its own batch):"]
+    placed: set[str] = set()
+    for n, d in enumerate(dispatched):
+        end = dispatched[n + 1]["seq"] if n + 1 < len(dispatched) else None
+        mine = [text for attempt, text in artifacts if registered[attempt] is not None
+                and registered[attempt] > d["seq"] and (end is None or registered[attempt] < end)]
+        placed.update(text for text in mine)
+        out.append(f"  dispatch {n + 1} ({(d.get('created_at') or '')[:16]}): the note says: "
+                   + ((d.get("summary") or "").strip() or "(no note was given)"))
+        out += [f"    {text}" for text in dict.fromkeys(mine)] or ["    (no artifact of an attempt registered under it)"]
+    rest = list(dict.fromkeys(text for _, text in artifacts if text not in placed))
+    if rest:
+        out += ["  not placed under any dispatch (registered before the first, or the records do not say when): no note "
+                "covers these, so check them and keep the originals:", *[f"    {text}" for text in rest]]
+    return out
+
+
 def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
     """9.2: for an execute or prep task. Every line that needs git says it does not know when git cannot say (a
     snapshot of records only), and the others are written all the same."""
@@ -124,7 +158,7 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
         evs = [e["id"] for e in tx.all("Evidence", task_id=tid)]
         lines.append(f"results    {len([r for r in results if r['status'] == 'complete'])} complete; evidence "
                      f"{', '.join(evs) or 'none'}")
-    artifacts = []
+    artifacts: list[tuple[str, str]] = []  # (the attempt, the line)
     for result in results:
         checks = result.get("verification") or []
         for index, artifact in enumerate(result["manifest"].get("artifacts") or []):
@@ -137,11 +171,9 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
                     if key == "path":
                         check = checks[index] if index < len(checks) else {}
                         address = _artifact_path(address, tid, check if check.get("path") == address else {})
-                    artifacts.append(f"  {result['attempt_id']} {result['id']}{role} {key}: {address}")
+                    artifacts.append((result["attempt_id"], f"{result['attempt_id']} {result['id']}{role} {key}: {address}"))
     if artifacts:
-        lines += ["run artifacts (recorded addresses):", *dict.fromkeys(artifacts)]
-        if task.get("dispatch_note"):  # what the dispatch said to do with them: only files it does not cover are asked about
-            lines.append(f"dispatch note (what to do with the raw artifacts): {task['dispatch_note']}")
+        lines += _artifact_lines(tx, task, artifacts)
     rounds = [r for r in task_rounds(tx, tid) if r.get("review_kind") == "design"]
     if rounds:
         r = rounds[-1]

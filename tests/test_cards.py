@@ -62,7 +62,7 @@ def test_the_help_texts_carry_what_the_cards_point_to():
     dispatch = parser_help("task", "dispatch")
     assert "raw artifacts" in dispatch and "--depends-on" in dispatch and "rl session open researcher-T-x" in dispatch
     assert "30 minutes" in parser_help("task", "test")
-    assert "--log" in parser_help("task", "test") and "reviewer's pack reads the end of" in parser_help("task", "test")
+    assert "--log" in parser_help("task", "test") and "its end is kept with the result" in parser_help("task", "test")
     assert "pieces that use each other's output are one task" in parser_help("task", "create")
     assert "waits on a request or another task" in parser_help("task", "block")
     assert "the whole configuration" in parser_help("run", "register") and "--deviation" in parser_help("run", "register")

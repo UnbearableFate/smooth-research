@@ -38,24 +38,88 @@ CAPS = {role: CARD_LIMITS[role] + BUDGETS[role] for role in BUDGETS}  # the whol
 
 KEEP, USEFUL, DROP = 0, 1, 2  # what a cut takes: DROP first, then USEFUL, KEEP never
 INBOX_FULL = 6  # items shown whole in the inbox section; the others one line each
-ID = re.compile(r"\b[A-Z]{1,4}-\d{2,}(?:#F\d+)?")
+ID = re.compile(r"\b[A-Z]{1,4}-\d{2,}(?:-\d+)?(?:#F\d+)?")  # H-0003, ATT-0005-1, RV-0001#F3: a whole id
 NOTE_SHOWN = 160  # characters of an item's ask or note a pack shows (rl inbox --item N shows it whole)
 
 
 @dataclass
 class Block:
     """Lines of a section, with what a cut may do to them. fetch: the command that brings cut lines back. from_end:
-    cut the last lines first (a text read from its beginning), not the oldest."""
+    cut the last lines first (a text read from its beginning), not the oldest.
+
+    fold: the lines of a KEEP block that give way last, when what must be kept is over the budget by itself: first each
+    line is shortened (short: its shorter form, None for a line that goes; without one, the line cut to SHORT_LINE
+    characters, so its leading record id stays), then lines are folded into a count with their ids and the fetch command.
+    A KEEP block that is not fold (a card, an --at, a design commit) is never touched."""
     title: str
     lines: list[str]
     level: int = USEFUL
     fetch: str = "rl show ID"
     from_end: bool = False
+    fold: bool = False
+    short: list[str | None] | None = None
+
+
+SHORT_LINE = 96  # characters a line of a fold block is cut to when what must be kept is over the budget
+
+
+def _clip(text: str, n: int, where: str = "") -> str:
+    """text cut to n characters, with a mark that says so (and where the whole is): never a silent cut."""
+    text = " ".join(str(text).split())
+    if len(text) <= n:
+        return text
+    return text[:n].rstrip() + f"… (+{len(text) - n} characters{'; ' + where if where else ''})"
+
+
+def _short_form(line: str) -> str:
+    return line if len(line) <= SHORT_LINE else line[:SHORT_LINE - 1].rstrip() + "…"
+
+
+def _entries(items: list[str], room: int, where: str) -> str:
+    """The entries of a list whole, as many as fit in `room` characters (the first always), the rest as a count with
+    where the whole list is: a list is cut at an entry, never inside one."""
+    shown, used = [], 0
+    for k, item in enumerate(items):
+        if shown and used + len(item) + 2 > room:
+            return ", ".join(shown) + f", +{len(items) - k} more ({where})"
+        shown.append(item)
+        used += len(item) + 2
+    return ", ".join(shown)
+
+
+def _arm_text(arm: dict, where: str) -> str:
+    seeds = arm.get("seeds")
+    seeds = f"[{_entries([str(x) for x in seeds], 120, where)}]" if isinstance(seeds, list) else seeds
+    return f"{arm.get('name')} seeds {seeds} split {arm.get('split')} config {_clip(arm.get('config'), 160, where)}"
+
+
+def _by_severity(found: list) -> list:
+    """Findings (or (round, finding) pairs) with the open high ones first, then medium, then low; otherwise as they came."""
+    rank = {"high": 0, "medium": 1}
+    return sorted(found, key=lambda x: rank.get((x[1] if isinstance(x, tuple) else x).get("severity"), 2))
+
+
+def _basis_lines(broken: list[str], where: str, room: int = 1200) -> list[str]:
+    """What a draft rests on that no longer holds, a line each: every record's id and what happened to it first, then
+    the reason, sharing what room is left; a line the reason did not fit in says where the whole is."""
+    heads = [b.partition(": ")[0] for b in broken]
+    share = max(50, (room - sum(len(h) for h in heads)) // max(len(broken), 1))
+    out = []
+    for b, head in zip(broken, heads):
+        tail = b[len(head) + 2:] if len(b) > len(head) else ""
+        out.append(f"  {head}" + (f": {_clip(tail, share, where)}" if tail else ""))
+    return out
+
+
+SEVERITY = re.compile(r"^\s*\S+ \w+/(high|medium)\b")  # a finding's line: "  RV-0001#F4 method/high: text"
 
 
 def _lead_id(line: str) -> str | None:
     found = ID.search(line[:80])
-    return found.group(0) if found else None
+    if not found:
+        return None
+    sev = SEVERITY.match(line)  # a medium or high finding keeps its severity in a cut note
+    return found.group(0) + (f"({sev[1]})" if sev and "#F" in found.group(0) else "")
 
 
 def _note(block: Block, gone: list[str]) -> str:
@@ -76,19 +140,96 @@ def _render(blocks: list[Block], gone: list[list[str]]) -> str:
 
 
 def _fit(blocks: list[Block], budget: int) -> str:
-    """The blocks as text within the budget where they can be cut: the blocks of a title are one section."""
-    blocks = [Block(b.title, list(b.lines), b.level, b.fetch, b.from_end) for b in blocks]
-    gone: list[list[str]] = [[] for _ in blocks]
-    while len(_render(blocks, gone)) > budget:
-        for level in (DROP, USEFUL):
-            victims = [i for i, b in enumerate(blocks) if b.level == level and b.lines]
-            if victims:
-                break
+    """The blocks as text within the budget where they can be cut: the blocks of a title are one section. One pass: the
+    size is kept as lines go (nothing is rendered until the end), the largest block of a level loses the next of its
+    lines. What can be dropped goes first, then what is useful; if what must be kept is still over, its fold blocks
+    are shortened and last folded (see Block)."""
+    import heapq
+    n = len(blocks)
+    lo, hi = [0] * n, [len(b.lines) for b in blocks]
+    lines = [list(b.lines) for b in blocks]
+    chars = [sum(len(x) for x in b.lines) for b in blocks]
+    ids: list[dict[str, None]] = [{} for _ in blocks]  # the first 11 ids of the cut lines of a block, in the order they went
+    cut = [0] * n
+    groups: list[list[int]] = []
+    for i, b in enumerate(blocks):
+        if groups and blocks[groups[-1][0]].title == b.title:
+            groups[-1].append(i)
         else:
-            break  # what is left must be kept
-        i = max(victims, key=lambda v: sum(len(x) for x in blocks[v].lines))
-        gone[i].append(blocks[i].lines.pop(-1 if blocks[i].from_end else 0))
-    return _render(blocks, gone)
+            groups.append([i])
+    of = {i: g for g, members in enumerate(groups) for i in members}
+
+    def note_len(i: int) -> int:
+        named = list(ids[i])
+        text = ": " + " ".join(named[:10]) + (" …" if len(named) > 10 else "") if named else ""
+        return len(f"(cut {cut[i]} line{'s' if cut[i] != 1 else ''}{text}; {blocks[i].fetch})")
+
+    def group_len(g: int) -> int:
+        count = sum(hi[i] - lo[i] + (1 if cut[i] else 0) for i in groups[g])
+        if not count:
+            return len(f"## {blocks[groups[g][0]].title}\n(none)")
+        return (len(f"## {blocks[groups[g][0]].title}\n") + sum(chars[i] + (note_len(i) if cut[i] else 0)
+                                                               for i in groups[g]) + count - 1)
+    sizes = [group_len(g) for g in range(len(groups))]
+    total = sum(sizes) + 2 * (len(groups) - 1)
+
+    def settle(i: int) -> None:  # after block i changed: the total, from its group alone
+        nonlocal total
+        g = of[i]
+        new = group_len(g)
+        total += new - sizes[g]
+        sizes[g] = new
+
+    def take(i: int) -> None:  # one line of block i goes
+        k = hi[i] - 1 if blocks[i].from_end else lo[i]
+        line = lines[i][k]
+        if blocks[i].from_end:
+            hi[i] -= 1
+        else:
+            lo[i] += 1
+        chars[i] -= len(line)
+        cut[i] += 1
+        found = _lead_id(line)
+        if found and len(ids[i]) < 11:
+            ids[i][found] = None
+        settle(i)
+
+    def cut_largest(candidates: list[int]) -> None:
+        heap = [(-chars[i], i) for i in candidates if hi[i] > lo[i]]
+        heapq.heapify(heap)
+        while total > budget and heap:
+            size, i = heapq.heappop(heap)
+            if -size != chars[i]:  # not the size it has now
+                heapq.heappush(heap, (-chars[i], i))
+                continue
+            take(i)
+            if hi[i] > lo[i]:
+                heapq.heappush(heap, (-chars[i], i))
+
+    for level in (DROP, USEFUL):
+        if total > budget:
+            cut_largest([i for i, b in enumerate(blocks) if b.level == level])
+    if total > budget:  # what must be kept is over the budget alone: shorten, then fold
+        folding = [i for i, b in enumerate(blocks) if b.level == KEEP and b.fold]
+        for i in sorted(folding, key=lambda v: -chars[v]):
+            if total <= budget:
+                break
+            b = blocks[i]
+            forms = b.short if b.short is not None else [_short_form(x) for x in b.lines]
+            lines[i] = [f for f in forms if f is not None]
+            hi[i], lo[i] = len(lines[i]), 0
+            chars[i] = sum(len(x) for x in lines[i])
+            settle(i)
+        cut_largest(folding)
+    shown, gone = [], []
+    for i, b in enumerate(blocks):
+        shown.append(Block(b.title, lines[i][lo[i]:hi[i]], b.level, b.fetch, b.from_end))
+        gone.append(lines[i][:lo[i]] + lines[i][hi[i]:] if cut[i] else [])
+    if cut and any(cut):  # the cut lines of a block that went from its end are named in the order they went
+        for i in range(n):
+            if cut[i] and blocks[i].from_end:
+                gone[i] = list(reversed(lines[i][hi[i]:])) + lines[i][:lo[i]]
+    return _render(shown, gone)
 
 
 def _safe(title: str, fetch: str, make, level: int = USEFUL) -> list[Block]:
@@ -100,6 +241,8 @@ def _safe(title: str, fetch: str, make, level: int = USEFUL) -> list[Block]:
         what = exc.message if isinstance(exc, RLError) else f"{type(exc).__name__}: {exc}"
         return [Block(title, [f"(this section could not be built: {' '.join(str(what).split())[:160]}; {fetch})"], KEEP,
                       fetch)]
+    if got is None:  # nothing to say: no section at all (not "(none)")
+        return []
     if got and isinstance(got[0], Block):
         return got
     return [Block(title, got, level, fetch)]
@@ -111,8 +254,8 @@ def _doc_text(store: Store, tx: Tx, ref: str | None, limit_chars: int = 4000) ->
     try:
         rev = documents.resolve(tx, ref)
         text = documents.read(store.project, rev)
-    except RLError as exc:
-        return [f"{ref}: unreadable ({exc.message})"]
+    except (RLError, OSError) as exc:  # an unreadable document is one line; the rest of the pack is there
+        return [f"{ref}: unreadable ({exc.message if isinstance(exc, RLError) else exc})"]
     if len(text) > limit_chars:
         text = text[:limit_chars] + f"\n… (cut; rl show {ref} prints it all)"
     return [f"{ref} ({rev['source_path']}):", text]
@@ -139,10 +282,14 @@ def _inbox(tx: Tx, store: Store, who: str) -> list[Block]:
     if not items:
         return [Block("Your inbox", [NONE_WAITS], KEEP, "rl inbox")]
     order = sorted(range(len(items)), key=lambda i: (items[i].type not in FIRST_TYPES, i))
-    lines = [f"{len(items)} item(s)"]
+    lines, short = [f"{len(items)} item(s)"], [f"{len(items)} item(s)"]
     for i in order[:INBOX_FULL]:
-        lines += _item_lines(i + 1, items[i])
-    blocks = [Block("Your inbox", lines, KEEP, "rl inbox")]
+        whole = _item_lines(i + 1, items[i])
+        lines += whole
+        # with no room, an item is its one line: its number, type and subject first, then what it asks
+        short += [f"{i + 1} {items[i].type}  {items[i].subject}: {' '.join(str(items[i].ask).split())[:60]}"] \
+            + [None] * (len(whole) - 1)
+    blocks = [Block("Your inbox", lines, KEEP, "rl inbox", fold=True, short=short)]
     rest = [f"{i + 1} {items[i].type}  {items[i].subject}: {' '.join(str(items[i].ask).split())[:70]}"
             for i in order[INBOX_FULL:]]
     if rest:
@@ -199,6 +346,8 @@ def _constraints_lines(path: Path) -> tuple[list[str], list[str]]:
 
 
 READY_SHOWN = 15  # routes that can start now shown whole; more are named in rl status
+ROW_TITLE = 100  # characters of a route's title in the schedule; SHORT_TITLE when the pack has no room for more
+SHORT_TITLE = 32
 
 
 def _project_blocks(store: Store) -> list[Block]:
@@ -218,12 +367,14 @@ def _project_blocks(store: Store) -> list[Block]:
 def _schedule_blocks(store: Store, tx: Tx) -> list[Block]:
     from .tree import schedule_rows
     rows = schedule_rows(tx, store.project)  # one row per route: what holds it back (stages are their scientists')
-    ready = [r.line() for r in rows if r.ready]
-    shown = ready[:READY_SHOWN] + ([f"+{len(ready) - READY_SHOWN} more can start now: rl status names them"]
-                                   if len(ready) > READY_SHOWN else [])
-    waiting = [r.line() for r in rows if not r.ready]
+    ready = [r for r in rows if r.ready]
+    more = [f"+{len(ready) - READY_SHOWN} more can start now: rl status names them"] if len(ready) > READY_SHOWN else []
+    shown = [r.line(width=ROW_TITLE) for r in ready[:READY_SHOWN]] + more
+    short = [r.line(width=SHORT_TITLE) for r in ready[:READY_SHOWN]] + more  # the same rows, when there is no room
+    waiting = [r.line(width=ROW_TITLE) for r in rows if not r.ready]
     waiting += schedule_lines(tx, skip={r.task for r in rows if r.task})  # tasks of routes decided or not shown above
-    return [Block("Schedule: routes that can start now (yours to schedule)", shown, KEEP),
+    return [Block("Schedule: routes that can start now (yours to schedule)", shown, KEEP, "rl status", fold=True,
+                  short=short),
             Block("Schedule: the other routes and the hypothesis tasks", waiting, USEFUL, "rl tree · rl show T-x")]
 
 
@@ -409,7 +560,7 @@ def _gate_lines(tx: Tx, exp_id: str) -> list[str]:
         k = tx.get(e["id"], "Hypothesis")
         if not k or k.get("kind") != STAGE:
             continue
-        line = f"tests the stage {labels.name(k)} ({k['id']}); its gate: {k['statement']}"
+        line = f"tests the stage {labels.name(k)} ({k['id']}); its gate: {_clip(k['statement'], 400, 'rl show ' + k['id'])}"
         if e.get("revision") is not None and e["revision"] != k["revision"]:
             line += (f" (the experiment was designed against {k['id']}@{e['revision']}; the gate shown is "
                      f"@{k['revision']}, changed since: rl history {k['id']})")
@@ -489,13 +640,16 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                 + " — what only the user may change: claims in scope, data and compute use, the resource ceiling, "
                 "actions that need their decision first"]
         return out
-    routes = [r for r in dict.fromkeys(route_of(tx, h["id"]) or h["id"] for h in hyps)]
-    stage_rows, stage_ids = _stages(tx, routes)
     blocks = _safe("Hypothesis task card", f"rl show {t['id']}", card_lines, KEEP)
-    if stage_rows:
+    stages: dict[str, list[str]] = {"ids": []}  # the stages' ids, for the sections that read their decisions and tests
+
+    def stage_blocks() -> list[Block]:
+        routes = [r for r in dict.fromkeys(route_of(tx, h["id"]) or h["id"] for h in hyps)]
+        rows, stages["ids"] = _stages(tx, routes)
         title = "Stages of your route (yours to add, test and retire)"
-        blocks += [Block(title, stage_rows[:STAGES_KEPT], KEEP),
-                   Block(title, stage_rows[STAGES_KEPT:], USEFUL, "rl hypothesis list", from_end=True)]
+        return [Block(title, rows[:STAGES_KEPT], KEEP, "rl hypothesis list", fold=True),
+                Block(title, rows[STAGES_KEPT:], USEFUL, "rl hypothesis list", from_end=True)] if rows else None
+    blocks += _safe("Stages of your route (yours to add, test and retire)", "rl hypothesis list", stage_blocks)
 
     def shape() -> list[str]:
         mark = {}
@@ -516,7 +670,7 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                 chain.append(cur)
                 cur = next((e["id"] for e in tx.out(cur, "derived_from") if e.get("primary")), None)
         found, listed = [], set()
-        for hid in dict.fromkeys(chain + stage_ids):  # the stages' decisions are the route's too
+        for hid in dict.fromkeys(chain + stages["ids"]):  # the stages' decisions are the route's too
             for e in tx.inc(hid, "decides"):
                 if e["id"] not in listed:  # one decision, one line, however many hypotheses of the chain it decides
                     listed.add(e["id"])
@@ -531,7 +685,7 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                             lines.append("child " + brief(tx.require(d["id"]))[:230])
         title = "Decisions on this hypothesis and its ancestors"
         return [Block(title, lines[:-DECISIONS_KEPT], USEFUL, "rl history · rl show D-x"),
-                Block(title, lines[-DECISIONS_KEPT:], KEEP)]
+                Block(title, lines[-DECISIONS_KEPT:], KEEP, "rl history · rl show D-x", fold=True)]
     blocks += _safe("Decisions on this hypothesis and its ancestors", "rl history · rl show D-x", decisions)
 
     def tasks_under() -> list[Block]:
@@ -551,12 +705,12 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[Block]:
         kept = [g for g in groups if g not in old]  # the unfinished ones and the latest that ended
         title = "Experiments and tasks under it"
         return [Block(title, [x for g in old for x in g[1]], USEFUL, "rl task list --all"),
-                Block(title, [x for g in kept for x in g[1]], KEEP)]
+                Block(title, [x for g in kept for x in g[1]], KEEP, "rl task list --all", fold=True)]
     blocks += _safe("Experiments and tasks under it", "rl task list --all", tasks_under)
 
     def experiments() -> list[str]:
         ids = [h["id"] for h in hyps]
-        return [brief(tx.require(i))[:200] for i in dict.fromkeys(e["id"] for hid in [*sorted(ids), *stage_ids]
+        return [brief(tx.require(i))[:200] for i in dict.fromkeys(e["id"] for hid in [*sorted(ids), *stages["ids"]]
                                                                     for e in tx.inc(hid, "tests"))]
     blocks += _safe("Experiments and tasks under it", "rl show E-x", experiments)  # the same section, a block of its own
 
@@ -581,18 +735,21 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
     t = task_of(tx, actor) or tx.require(actor.subject, "Task")  # a follow-up it holds once its own task ended
     exp = task_design(tx, t["id"]) if t["kind"] == "execute" else None
 
+    where = f"rl show {t['id']}"  # the design sealed for this task is in it (sealed_design), whatever the experiment is now
+
     def card_lines() -> list[str]:
         out = _task_card(store, tx, t)
         if exp:
-            arms = "; ".join(f"{a.get('name')} seeds {a.get('seeds')} split {a.get('split')} config {a.get('config')}"
-                             for a in (exp.get("manifest") or {}).get("arms") or [])
+            manifest = exp.get("manifest") or {}
+            arms = _entries([_arm_text(a, where) for a in manifest.get("arms") or []], 600, where)
+            protected = _entries(list(exp.get("protected") or []), 300, where)
             out += [f"experiment {exp['id']}@{exp['revision']}{' (as sealed for this task)' if t.get('sealed_design') else ''}"
-                    f": {str(exp['question'])[:300]}",
+                    f": {_clip(exp['question'], 300, where)}",
                     f"design commit: {exp.get('design_commit') or 'not sealed'}",
-                    f"manifest: {exp.get('manifest_path')}  · stop_when: {str((exp.get('manifest') or {}).get('stop_when'))[:200]}",
-                    "arms: " + (arms if len(arms) <= 500 else arms[:500] + f"… (rl show {exp['id']})"),
-                    f"protected (do not change): {', '.join(exp.get('protected') or [])[:300] or '-'}",
-                    f"semantic tests: {str(exp.get('semantic_tests') or '-')[:300]}"]
+                    f"manifest: {exp.get('manifest_path')}  · stop_when: {_clip(manifest.get('stop_when'), 200, where)}",
+                    f"arms: {arms or '-'}",
+                    f"protected (do not change): {protected or '-'}",
+                    f"semantic tests: {_clip(exp.get('semantic_tests') or '-', 400, where)}"]
         return out
 
     def texts() -> list[str]:
@@ -609,7 +766,8 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                for r in tx.all("Run", task_id=t["id"]) for a in tx.all("Attempt", run_id=r["id"])
                if a["execution_state"] != "ended"]
         title = "Jobs still running (check them first)"
-        return [Block(title, out[:INFLIGHT_KEPT], KEEP), Block(title, out[INFLIGHT_KEPT:], USEFUL, "rl run show ATT-x")]
+        return [Block(title, out[:INFLIGHT_KEPT], KEEP, f"rl run show {t['id']}", fold=True),
+                Block(title, out[INFLIGHT_KEPT:], USEFUL, f"rl run show {t['id']}")]
 
     def ended() -> list[str]:
         return [f"{a['id']} ended {a['outcome']} result {a['result_status']}" for r in tx.all("Run", task_id=t["id"])
@@ -630,7 +788,7 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                 else:
                     notes.append(line + " (a low note: you may skip it)")
         title = "Open review rounds and findings"
-        return [Block(title, heads + kept[:FINDINGS_KEPT], KEEP),
+        return [Block(title, heads, KEEP), Block(title, kept[:FINDINGS_KEPT], KEEP, "rl show RV-x", fold=True),
                 Block(title, kept[FINDINGS_KEPT:] + notes, USEFUL, "rl show RV-x")]
 
     def deps() -> list[str]:
@@ -641,8 +799,8 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
 
     return [*_safe("Task card", f"rl show {t['id']}", card_lines, KEEP),
             *_safe("Task card", "rl show DOC-x", texts),
-            *_safe("Jobs still running (check them first)", "rl run show ATT-x", running),
-            *_safe("Ended attempts", "rl run show ATT-x", ended, DROP),
+            *_safe("Jobs still running (check them first)", f"rl run show {t['id']}", running),
+            *_safe("Ended attempts", f"rl run show {t['id']}", ended, DROP),
             *_safe("Open review rounds and findings", "rl show RV-x", rounds),
             *_safe("Outputs you depend on", "rl show T-x", deps),
             *_safe("Compute", "rl compute", lambda: _compute(store)),
@@ -653,20 +811,34 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
 # -- reviewer -------------------------------------------------------------------------------------------------
 
 
-EARLIER_KEPT = 3  # open findings of earlier rounds that are never cut
+EARLIER_KEPT = 3  # open findings of earlier rounds that are never cut: the high ones first, then medium, then low
 THIS_KEPT = 4  # open medium and high findings of this round that are never cut
+
+
+def _earlier_findings(left: list, what: str, close: str) -> list[Block]:
+    """The findings that ended earlier rounds of this work left open, chosen for the slots by severity (the open high ones
+    first, then medium, then low): a high finding is never behind low notes. The ones that do not get a slot are useful
+    lines, cut from the end, and a cut note names a medium or high one with its severity."""
+    if not left:
+        return []  # (a list of no blocks: nothing is added to the section)
+    found = [f"  {o['id']}#F{f['n']} {f['category']}/{f['severity']}: {f['text'][:200]}" for o, f in _by_severity(left)]
+    head = [f"open findings of earlier rounds of {what} (close one you checked with --close '{close}'):"]
+    return [Block("Material", head, KEEP),
+            Block("Material", found[:EARLIER_KEPT], KEEP, "rl show RV-x", fold=True),
+            Block("Material", found[EARLIER_KEPT:], USEFUL, "rl show RV-x", from_end=True)]
 
 
 def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
     """Must keep: what is reviewed and the --at to answer with, the test records at the commit actually under review, the
     stage and its gate, what the draft rests on that no longer holds, the open medium and high findings (this round's and
-    earlier rounds'), the sealed design's id, revision and commit. Useful: the design brief, older test records, the other
-    findings and the discussion."""
+    earlier rounds'), the sealed design's id, revision and commit. Useful: the design brief, background test records, the
+    other findings and the discussion. Each piece of the material is built apart (a failing one costs its own block)."""
     from .tasks import test_record_lines
     r = tx.require(actor.subject, "Ticket")
     lp = (r.get("passes") or [{}])[-1]
     kind = r.get("review_kind")
     mat = "Material"
+    where = f"rl show {r['id']}"  # the design this pass was requested for is in it (design_snapshot)
 
     def card_lines() -> list[str]:
         out = [f"{r['id']} {r.get('review_kind')} review · {r['status']} · review {len(r.get('passes') or [])} of "
@@ -674,81 +846,112 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                                      if len(r.get("passes") or []) >= per_round(tx) else ""),
                f"target {r.get('target_id')} · task {r.get('task_id')} · requested by {lp.get('requested_by')}",
                f"answer with --at {target_text(lp)} (what this review is of; a newer target moves it, not you)",
-               f"question: {str(lp.get('question') or '-')[:300]}"]
+               f"question: {_clip(lp.get('question') or '-', 300, where)}"]
         return out + [f"moved here from {target_text(m)} at {m.get('at')} by {m.get('by')}"
                       for m in lp.get("retargeted") or []]
 
-    def design() -> list[Block]:
-        from .reviews import earlier_round, holds_finding, open_findings
+    def exp_of():
+        return lp.get("design_snapshot") or task_design(tx, r["task_id"])  # the design this pass was requested for
+
+    def design_core() -> list[str]:
         t = tx.require(r["task_id"], "Task")
-        exp = lp.get("design_snapshot") or task_design(tx, t["id"])  # the design this pass was requested for
         commit = lp.get("commit")
-        keep = [f"commit under review: {commit}", f"worktree: {_worktree(store, t)} (read with git show "
-                f"{(commit or '')[:12]}:<path>)"]
-        brief_text: list[str] = []
+        out = [f"commit under review: {commit}", f"worktree: {_worktree(store, t)} (read with git show "
+               f"{(commit or '')[:12]}:<path>)"]
+        exp = exp_of()
         if exp:
-            keep += [f"experiment {exp['id']}@{exp['revision']}: {str(exp['question'])[:200]}",
-                     f"manifest: {exp.get('manifest_path')}",
-                     f"protected: {', '.join(exp.get('protected') or [])[:200]}",
-                     f"semantic tests: {str(exp.get('semantic_tests'))[:200]}"]
-            keep += _gate_lines(tx, exp["id"])
-            brief_text = _doc_text(store, tx, exp.get("brief_ref"), 1500)
+            out += [f"experiment {exp['id']}@{exp['revision']}: {_clip(exp['question'], 200, where)}",
+                    f"manifest: {exp.get('manifest_path')}",
+                    f"protected: {_entries(list(exp.get('protected') or []), 300, where) or '-'}",
+                    f"semantic tests: {_clip(exp.get('semantic_tests'), 400, where)}"]
         if len(r.get("passes") or []) > 1:
             prev = r["passes"][-2].get("commit")
-            keep += [f"recheck: diff with `git diff {(prev or '')[:12]} {(commit or '')[:12]}`"]
-        whole, older = test_record_lines(store.project, t, commit, lp.get("design"))
-        keep += [f"tests recorded at {(commit or '')[:12]} (the commit under review):" if whole or older else
-                 f"tests recorded at {(commit or '')[:12]}: none (the author can run rl task test {t['id']}; ask "
-                 "with rl discuss)"] + whole
-        # findings ended rounds of this task left open: this round's verdict may close them (llm-opt bugfix design 6)
-        left = [(o, f) for o in task_rounds(tx, t["id"]) if o.get("review_kind") == "design" and earlier_round(o, r)
-                and round_ended(tx, o) for f in open_findings(o)
-                if holds_finding(store.project, o, f, lp)]
-        found = [f"  {o['id']}#F{f['n']} {f['category']}/{f['severity']}: {f['text'][:200]}" for o, f in left]
-        head = ["open findings of earlier rounds of this task (close one you checked with --close "
-                "'[{\"ref\": \"RV-x#Fn\", \"status\": \"fixed\"}]'):"] if found else []
-        return [Block(mat, keep + head + found[:EARLIER_KEPT], KEEP),
-                Block(mat, found[EARLIER_KEPT:], USEFUL, "rl show RV-x"),
-                Block(mat, older, USEFUL, f"rl show {t['id']}", from_end=False),
-                Block(mat, brief_text, USEFUL, "rl show DOC-x")]
+            out += [f"recheck: diff with `git diff {(prev or '')[:12]} {(commit or '')[:12]}`"]
+        return out
 
-    def conclusion() -> list[Block]:
-        from .research import broken_basis
-        from .reviews import earlier_round, finding_target, open_findings
+    def gates() -> list[str]:
+        exp = exp_of()
+        return _gate_lines(tx, exp["id"]) if exp else []
+
+    def tests() -> list[Block]:
+        t = tx.require(r["task_id"], "Task")
+        commit = lp.get("commit")
+        whole, background = test_record_lines(store.project, t, commit, lp.get("design"))
+        said = f"{len(background)} more record{'s' if len(background) != 1 else ''} follow as background, marked"
+        if whole:
+            head = f"tests recorded at {(commit or '')[:12]} (the commit under review), of this design:"
+        elif background:
+            head = (f"tests recorded at {(commit or '')[:12]}: none of this design; what there is follows as "
+                    "background, marked")
+        else:
+            head = (f"tests recorded at {(commit or '')[:12]}: none (the author can run rl task test {t['id']}; ask "
+                    "with rl discuss)")
+        short = []
+        for line in whole:  # with no room a test is its result line; the output goes first
+            short.append(None if line.startswith("  ") else line)
+        return [Block(mat, [head + (f" {said}" if whole and background else "")], KEEP),
+                Block(mat, whole, KEEP, f"rl show {t['id']}", fold=True, short=short),
+                Block(mat, background, USEFUL, f"rl show {t['id']}")]
+
+    def earlier_design() -> list[Block]:
+        from .reviews import earlier_round, holds_finding, open_findings
+        t = tx.require(r["task_id"], "Task")
+        left = [(o, f) for o in task_rounds(tx, t["id"]) if o.get("review_kind") == "design" and earlier_round(o, r)
+                and round_ended(tx, o) for f in open_findings(o) if holds_finding(store.project, o, f, lp)]
+        return _earlier_findings(left, "this task", '[{"ref": "RV-x#Fn", "status": "fixed"}]')
+
+    def brief_text() -> list[str]:
+        exp = exp_of()
+        return _doc_text(store, tx, exp.get("brief_ref"), 1500) if exp else []
+
+    def conclusion_core() -> list[str]:
         d = tx.require(r["target_id"], "Decision")
         # what the draft decides comes first (a task holds drafts on its route and on its stages: the task's own
         # hypotheses are context, below)
         decided = [(tx.require(e["id"], "Hypothesis"), e.get("revision")) for e in tx.out(d["id"], "decides")
                    if e["label"] == "Hypothesis"]
-        keep = [brief(d)[:300]] + [f"decides {h['id']}@{rev if rev is not None else h['revision']}: {brief(h)[:200]}"
-                                   + (f" · stage of route {route_of(tx, h['id'])}" if h.get("kind") == STAGE else "")
-                                   for h, rev in decided]
-        keep += [f"did: {str(d.get('did'))[:300]}", f"means: {str(d.get('means'))[:300]}"]
-        useful = [f"supports: {d.get('supports')} · challenges: {d.get('challenges')}"]
+        out = [brief(d)[:300]] + [f"decides {h['id']}@{rev if rev is not None else h['revision']}: {brief(h)[:200]}"
+                                  + (f" · stage of route {route_of(tx, h['id'])}" if h.get("kind") == STAGE else "")
+                                  for h, rev in decided]
+        here = f"rl show {d['id']}"
+        out += [f"did: {_clip(d.get('did'), 300, here)}", f"means: {_clip(d.get('means'), 300, here)}"]
+        task = tx.get(d.get("task_id") or "")
+        for e in tx.inc(task["id"], "part_of") if task else []:
+            exp = task_design(tx, e["id"])
+            if exp:
+                out.append(f"sealed design {exp['id']}@{exp['revision']} at "
+                           f"{(exp.get('design_commit') or '-')[:12]}: {_clip(exp['question'], 160, 'rl show ' + e['id'])}")
+        return out
+
+    def basis() -> list[Block]:
+        from .research import broken_basis
+        d = tx.require(r["target_id"], "Decision")
         broken = broken_basis(tx, d)
-        if broken:
-            keep.append("the draft rests on what no longer holds (read now): " + "; ".join(broken)[:600])
-        useful += ["cites " + brief(tx.require(e["id"]))[:200] for e in tx.out(d["id"], "based_on")]
-        useful += ["evidence " + brief(tx.require(ev))[:200] for ev in (d.get("supports") or []) + (d.get("challenges") or [])]
+        if not broken:
+            return None
+        lines = _basis_lines(broken, f"rl show {d['id']}")
+        return [Block(mat, ["the draft rests on what no longer holds (read now):"], KEEP),
+                Block(mat, lines, KEEP, f"rl show {d['id']}", fold=True,
+                      short=[x.partition(": ")[0] for x in lines])]
+
+    def conclusion_useful() -> list[str]:
+        d = tx.require(r["target_id"], "Decision")
+        out = [f"supports: {d.get('supports')} · challenges: {d.get('challenges')}"]
+        out += ["cites " + brief(tx.require(e["id"]))[:200] for e in tx.out(d["id"], "based_on")]
+        out += ["evidence " + brief(tx.require(ev))[:200] for ev in (d.get("supports") or []) + (d.get("challenges") or [])]
         task = tx.get(d.get("task_id") or "")
         if task:
-            useful += ["context, the task's own hypotheses and their decisions (not necessarily this draft):"]
-            useful += hypothesis_lines(tx, task)
-            for e in tx.inc(task["id"], "part_of"):
-                exp = task_design(tx, e["id"])
-                if exp:
-                    keep.append(f"sealed design {exp['id']}@{exp['revision']} at "
-                                f"{(exp.get('design_commit') or '-')[:12]}: {str(exp['question'])[:160]}")
-        # findings that ended rounds of this same draft left open: this round's verdict may take them back (F3)
+            out += ["context, the task's own hypotheses and their decisions (not necessarily this draft):"]
+            out += hypothesis_lines(tx, task)
+        return out
+
+    def earlier_conclusion() -> list[Block]:
+        from .reviews import earlier_round, finding_target, open_findings
+        d = tx.require(r["target_id"], "Decision")
         left = [(o, f) for o in tx.all("Ticket") if o["kind"] == "review" and o.get("review_kind") == "conclusion"
                 and o["id"] != r["id"] and earlier_round(o, r) and round_ended(tx, o)
                 for f in open_findings(o) if finding_target(o, f) == d["id"]]
-        found = [f"  {o['id']}#F{f['n']} {f['category']}/{f['severity']}: {f['text'][:200]}" for o, f in left]
-        head = ["open findings of earlier rounds of this draft (close one you checked with --close "
-                "'[{\"ref\": \"RV-x#Fn\", \"status\": \"fixed|withdrawn\"}]'):"] if found else []
-        return [Block(mat, keep + head + found[:EARLIER_KEPT], KEEP),
-                Block(mat, found[EARLIER_KEPT:], USEFUL, "rl show RV-x"),
-                Block(mat, useful, USEFUL, "rl show D-x")]
+        return _earlier_findings(left, "this draft", '[{"ref": "RV-x#Fn", "status": "fixed|withdrawn"}]')
 
     def findings() -> list[Block]:
         every = r.get("findings") or []
@@ -757,7 +960,7 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                              if f["status"] in ("rejected", "disputed") else ""))
         matters = open_issues(r)  # medium or high, still asking for something
         rest = [f for f in every if f not in matters]
-        out = [Block("Findings so far", [mark(f) for f in matters[:THIS_KEPT]], KEEP),
+        out = [Block("Findings so far", [mark(f) for f in matters[:THIS_KEPT]], KEEP, f"rl show {r['id']}", fold=True),
                Block("Findings so far", [mark(f) for f in matters[THIS_KEPT:]] + [mark(f) for f in rest], USEFUL,
                      f"rl show {r['id']}")]
         if any(f["status"] == "rejected" for f in every):
@@ -771,13 +974,18 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
 
     blocks = [*_safe("Review card", f"rl show {r['id']}", card_lines, KEEP)]
     if kind == "design":
-        blocks += _safe(mat, f"rl show {r.get('task_id')}", design)
+        task_ref = f"rl show {r.get('task_id')}"
+        blocks += [*_safe(mat, where, design_core, KEEP), *_safe(mat, where, gates, KEEP),
+                   *_safe(mat, task_ref, tests), *_safe(mat, where, earlier_design),
+                   *_safe(mat, "rl show DOC-x", brief_text)]
     elif kind == "conclusion":
-        blocks += _safe(mat, f"rl show {r.get('target_id')}", conclusion)
+        ref = f"rl show {r.get('target_id')}"
+        blocks += [*_safe(mat, ref, conclusion_core, KEEP), *_safe(mat, ref, basis),
+                   *_safe(mat, where, earlier_conclusion), *_safe(mat, ref, conclusion_useful)]
     elif kind == "tree":  # older records only
         blocks += _safe(mat, "rl tree", lambda: tree_lines(tx))
-    blocks += _safe("Findings so far", f"rl show {r['id']}", findings)
-    blocks += _safe("Discussion", f"rl show {r['id']}", discussion)
+    blocks += _safe("Findings so far", where, findings)
+    blocks += _safe("Discussion", where, discussion)
     return blocks + [Block("Fetch by id", ["rl show EV-x|RES-x|D-x · git show <commit>:<path>",
                                            "Not in this pack: project status, the authors' other messages."], KEEP)]
 

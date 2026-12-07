@@ -295,7 +295,7 @@ def compute_lines(tx, store_project=None) -> list[str]:
     return out
 
 
-def status_lines(store: Store) -> list[str]:
+def status_lines(store: Store, data: dict | None = None) -> list[str]:
     """The project for the user (8.4): what is at work, what waits on them, what was not done by the process, who
     has work without an open session, whose work ended with the session still open; the observer only as
     information."""
@@ -335,6 +335,9 @@ def status_lines(store: Store) -> list[str]:
         lines += [f"  {i.type} {i.subject}: {i.ask}" + (f" — {i.note}" if i.note else "") for i in mine]
         every = [(rec, f) for rec, f in flagmod.flagged(tx) if f["code"] in flagmod.CODES]  # older codes: rl show
         groups, settled_later = flagmod.group_flags(tx, store.project, every)  # one cause, one line (design 12-07, 7)
+        if data is not None:  # the whole of each group, for a reader that wants every member (the line may be shorter)
+            data["flag_groups"] = [flagmod.group_data(g) for g in groups]
+            data["flags_settled_later"] = sorted({rec["id"] for rec, _ in settled_later})
         lines.append(f"not done by the process ({sum(len(g) for g in groups)}):")
         lines += [f"  {flagmod.group_line(g)}" for g in groups[-20:]]
         if len(groups) > 20:
@@ -393,7 +396,8 @@ def status_lines(store: Store) -> list[str]:
 
 def cmd_status(args):
     store = _store(args)
-    return {"summary": "\n".join(status_lines(store))}
+    data: dict = {}
+    return {"summary": "\n".join(status_lines(store, data)), **data}
 
 
 def cmd_resume(args):
@@ -1176,7 +1180,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--record", choices=["pass", "fail"], help="the outcome of a test job (compute.tests: job)")
     s.add_argument("--attempt", help="the test job's attempt (registered with --purpose design-test)")
     s.add_argument("--commit", help="with --record: the commit the job tested (checked against its run)")
-    s.add_argument("--log", help="with --record: where the job's log is (a local file the reviewer's pack reads the end of)")
+    s.add_argument("--log", help="with --record: where the job's log is: a file this machine can read, resolved from the directory you "
+                   "run the command in; its end is kept with the result and shown in the reviewer's pack")
     s = ss.add_parser("dispatch", help="hand a task to its researcher; the evidence runs' design is sealed",
                       description="Hands the task to its researcher (a session opens for it). The design is sealed here: "
                                   "a changed design is a new revision. The note says what to do with the raw artifacts: "

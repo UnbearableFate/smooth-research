@@ -436,6 +436,7 @@ def _tested_by_job(store: Store, tid: str, record: str, attempt: str | None, com
     if commit and gitops.rev(store.project, commit) != run["code_commit"]:
         raise RLError("INVALID", f"{attempt} tested {run['code_commit'][:12]}, not {commit[:12]}")
     command, at, design = ran["command"], run["code_commit"], ran.get("design")
+    log = absolute_log(log)  # the file the caller named, from where the caller is: stored as that
     checked = source_check(att, store.project.root)
     # results are ordered by when the job ended as observed (the executor's time), else when rl heard of it
     when = att.get("last_trusted_at") if att.get("execution_state") == "ended" else None
@@ -523,11 +524,11 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             if checked == "unverified":
                 fl.add("source-unverified", f"{attempt} ran in {tid}'s worktree and its source check files were not "
                                             "readable when its result was recorded", {"attempt": attempt})
-            tail = log_tail(store.project, log) if record and log else None  # what the log ended with, as recorded
+            seen = log_seen(absolute_log(log)) if record and log else {}  # the log's end, as it is at this moment
             tests = list(task.get("tests") or []) + [{"commit": at, "command": command, "outcome": outcome,
                                                       "at": when, "by": actor.name, "detail": detail,
                                                       "design": design, **({"attempt": attempt} if attempt else {}),
-                                                      **({"log_tail": tail} if tail else {}),
+                                                      **seen,
                                                       **({"source_check": checked} if checked else {}),
                                                       **({"mainline": tip} if tip else {})}]
             tx.update(tid, {"tests": tests})
@@ -656,6 +657,12 @@ def _latest(runs: list[dict]) -> dict | None:
     return late[-1] if late else last
 
 
+def _clip(text, n: int, where: str = "") -> str:
+    """text cut to n characters with a mark that says so (and where the whole is): never a silent cut."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[:n].rstrip() + f"… (+{len(text) - n} characters{'; ' + where if where else ''})"
+
+
 def _when(t: dict) -> str:
     return (t.get("at") or "")[11:16] or "?"
 
@@ -691,17 +698,18 @@ class TestState:
 LOG_TAIL = 240  # characters of a test job's log (and of a test's output) a reviewer's pack shows
 
 
-def tests_at(task: dict, commit: str | None, design: str | None = None) -> tuple[list[dict], list[dict]]:
-    """(the test records at this commit, of this design; those at this commit of another design), each oldest first
-    (the order they were recorded in). A record that names no design counts for the one asked (design 2026-12-07, 5):
-    the reviewer's pack shows what was tested at the commit actually reviewed, and says when it was another design."""
-    here = [t for t in task.get("tests") or [] if commit and t.get("commit") == commit]
-    mine = [t for t in here if not design or not t.get("design") or t["design"] == design]
-    return mine, [t for t in here if t not in mine]
+def absolute_log(log: str | None) -> str | None:
+    """A log location as the caller named it, made absolute against the caller's working directory (a relative name
+    means that directory's file, not the project's)."""
+    if not log or not log.strip():
+        return None
+    import os
+    return os.path.abspath(os.path.expanduser(log.strip()))
 
 
 def log_tail(project, path: str) -> str | None:
-    """The end of a test job's log when it is a file this machine can read, as one line; None when it is not."""
+    """The end of a log as one line: the last lines of a file this machine can read, "" for an empty one, None when it
+    cannot be read. A relative path is the project's (older records)."""
     try:
         file = Path(path)
         file = file if file.is_absolute() else project.root / file
@@ -712,43 +720,82 @@ def log_tail(project, path: str) -> str | None:
     except OSError:
         return None
     tail = " | ".join([x.strip() for x in text.strip().splitlines() if x.strip()][-6:])
-    return tail[-LOG_TAIL:] if tail else ""
+    return tail[-LOG_TAIL:]
+
+
+def log_seen(path: str) -> dict:
+    """What a test record keeps of a log when its result is recorded: log_state read (with log_tail, its end), empty or
+    unreadable. A record without log_state is an older one: its log is read when it is shown, and said to be."""
+    tail = log_tail(None, path)
+    return ({"log_state": "unreadable"} if tail is None else {"log_state": "empty"} if not tail else
+            {"log_state": "read", "log_tail": tail})
+
+
+def classify_tests(task: dict, commit: str | None, design: str | None = None) -> tuple[list[dict], list[dict], list[dict]]:
+    """The task's test records at a commit, by the design they were run for, each list in the order recorded: (those of
+    the design asked for, those of another design, those with no design recorded: older records). One reading for the
+    review request and the reviewer's pack (design 2026-12-07, 5): the pack shows the first in full and the others as
+    background that says what they are."""
+    here = [t for t in task.get("tests") or [] if commit and t.get("commit") == commit]
+    want = design or None
+    same = [t for t in here if "design" in t and (t["design"] or None) == want]
+    return same, [t for t in here if "design" in t and t not in same], [t for t in here if "design" not in t]
+
+
+def _when(t: dict) -> str:
+    return f"{t.get('by') or '?'}, {(t.get('at') or '')[:16]}"
+
+
+def _outline(t: dict, marker: str = "") -> str:
+    """A test record in a line. The marker (what class of record it is) leads, outside anything that is cut."""
+    return (f"  {marker}{t['outcome']}{_source_label_of(t)}: " + _clip(t.get("command"), 100, "rl show T-x")
+            + f" · {_when(t)}")
+
+
+def _tail_of(text: str, n: int) -> str:
+    return text if len(text) <= n else "…" + text[-n:]
 
 
 def test_record_lines(project, task: dict, commit: str | None, design: str | None = None, whole: int = 2,
                       ) -> tuple[list[str], list[str]]:
-    """The test records at a commit for a reviewer (design 2026-12-07, 5.1): the latest `whole` of them in full (result,
-    command, who and when, the output tail, and for a test job the end of its log when the file is readable here, else
-    where the log is), the older ones in a line each; (those lines, the older ones' lines). Records of another design
-    are marked as such."""
-    mine, other = tests_at(task, commit, design)
+    """The test records at a commit for a reviewer (design 2026-12-07, 5.1): the latest `whole` records of the design under
+    review in full (result, command, who and when, the output tail, and for a test job the end of its log as it was
+    when the result was recorded, or what became of it); then, as background, the older ones of this design, those of
+    another design and those with no design recorded, a line each and each marked as what it is. (the full lines, the
+    background lines)."""
+    same, other, unknown = classify_tests(task, commit, design)
     order = {id(t): n for n, t in enumerate(task.get("tests") or [])}  # the order they were recorded in
-    every = sorted([(t, False) for t in mine] + [(t, True) for t in other], key=lambda x: order.get(id(x[0]), 0))
-    full, older = [], []
-    for n, (t, elsewhere) in enumerate(reversed(every)):
-        head = (f"{t['outcome']}{_source_label_of(t)}: {str(t.get('command'))[:160]} · {t.get('by') or '?'}, "
-                f"{(t.get('at') or '')[:16]}" + (f" (a test of another design, {t['design']}: not of the one under "
-                                                 "review)" if elsewhere else ""))
-        if n >= whole:
-            older.append("  " + head[:200])
-            continue
-        full.append(f"test {head}")
+    newest = lambda records: sorted(records, key=lambda t: -order.get(id(t), 0))  # noqa: E731
+    full: list[str] = []
+    for t in newest(same)[:whole]:
+        full.append(f"test {t['outcome']}{_source_label_of(t)}: {_clip(t.get('command'), 160, 'rl show T-x')} · {_when(t)}")
         detail = str(t.get("detail") or "")
         job = re.match(r"job (\S+), log (.*)$", detail)
         if not job:
-            full.append(f"  output: {detail[-LOG_TAIL:]}" if detail else "  (no output was recorded)")
+            full.append(f"  output: {_tail_of(detail, LOG_TAIL)}" if detail else "  (no output was recorded)")
             continue
         where = job[2].strip()
         if where in ("", "not given"):
             full.append(f"  test job {job[1]}: no log was given")
             continue
-        recorded = t.get("log_tail")  # the end of the log as it was when the result was recorded
-        tail = recorded or log_tail(project, where)  # else its end now (an older record)
-        full.append(f"  test job {job[1]}, log {where}{'' if recorded else ' (read now)'}: "
-                    + (f"…{tail}" if tail else "(empty)") if tail is not None else
-                    f"  test job {job[1]}, log {where} (not readable here: look at it where it is, or ask the author "
-                    "with rl discuss)")
-    return full, list(reversed(older))
+        state = t.get("log_state") or ("read" if t.get("log_tail") else None)
+        head = f"  test job {job[1]}, log {where}"
+        if state == "read":
+            full.append(f"{head}, as it ended when recorded: …{t.get('log_tail') or ''}")
+        elif state == "empty":
+            full.append(f"{head}: the log was empty when the result was recorded")
+        elif state == "unreadable":
+            full.append(f"{head}: not readable when the result was recorded (look at it where it is, or ask the author "
+                        "with rl discuss)")
+        else:  # an older record kept nothing of it: the file as it is now, and said to be
+            tail = log_tail(project, where)
+            full.append(f"{head} (not kept when the result was recorded; read now): …{tail}" if tail else
+                        f"{head} (not kept when the result was recorded; empty or not readable now: look at it where "
+                        "it is, or ask the author with rl discuss)")
+    background = [_outline(t) for t in newest(same)[whole:]]
+    background += [_outline(t, f"[another design, {t.get('design') or 'none'}] ") for t in newest(other)]
+    background += [_outline(t, "[no design recorded: an older record] ") for t in newest(unknown)]
+    return full, background
 
 
 def _source_label_of(t: dict) -> str:
