@@ -655,10 +655,18 @@ def conclusions_section(html_text: str) -> str:
     return html_text.split("<h3>假设结论")[1].split("<h3>中间结果")[0]
 
 
+def delivery_lines(html_text: str) -> dict[str, str]:
+    """The page's lines of delivered hypothesis tasks, by task."""
+    import re
+    section = html_text.split("<h3>已交付的假设任务")[1].split("<h3>中间结果")[0]
+    return {re.search(r'mono">([^<]*)<', li).group(1): li for li in section.split("<li>")[1:] if 'mono">' in li}
+
+
 def conclusion_items(html_text: str) -> dict[str, str]:
     """The <li> of the page's conclusions list by the hypotheses it names."""
     import re
-    return {re.search(r"<b>([^<]*)</b>", li).group(1): li for li in conclusions_section(html_text).split("<li>")[1:]}
+    rows = conclusions_section(html_text).split("<h3>已交付的假设任务")[0]
+    return {re.search(r"<b>([^<]*)</b>", li).group(1): li for li in rows.split("<li>")[1:]}
 
 
 def test_the_page_marks_each_conclusion_by_its_own_review_and_keeps_the_routes_summary_off_a_stage(project, rl):
@@ -676,9 +684,11 @@ def test_the_page_marks_each_conclusion_by_its_own_review_and_keeps_the_routes_s
     found = conclusion_items(page.render(project))
     st, ro = found["H-0002"], found["H-0001"]
     assert "未经评审" in st and "评审通过（RV-0001）" in ro  # each by the record of its own decision
-    assert "The route succeeds" not in st and "花费" not in st  # the route's summary and use are not the stage's
-    assert "the stage did X" in st and "the stage means Y" in st and stage in st
-    assert "The route succeeds via the alternate branch." in ro and "花费" in ro and route in ro
+    assert "The route succeeds" not in st + ro and "花费" not in st + ro  # no decision row carries the task's summary
+    assert "the stage did X" in st and "the stage means Y" in st and stage in st and route in ro
+    line = delivery_lines(page.render(project))["T-0001"]  # the delivery is a line of its own
+    assert "The route succeeds via the alternate branch." in line and "花费" in line
+    assert f"路线 H-0001：现行 {route} verdict/supported" in line
     assert "通过结论审核的" not in page.render(project)  # the heading no longer claims it for all of them
 
 
@@ -918,14 +928,15 @@ def test_the_routes_delivery_summary_is_shown_once_with_the_decision_in_effect(p
     ok(rl("task", "deliver", "T-0001", "--conclusion", "The route failed replication.", who=S))
     found = conclusion_items(page.render(project))
     older, newer = found["H-0001, H-0002"], found["H-0001"]
-    assert "The route failed replication." in newer and "花费" in newer and "H-0001 的交付（现行结论）" in newer
     assert "challenged" in newer and "评审通过（RV-0002）" in newer and "it does not hold" in newer
-    assert "The route failed replication." not in older and "花费" not in older  # it keeps its review, not the summary
     assert "supported" in older and "评审通过（RV-0001）" in older and "first run" in older
+    assert "The route failed replication." not in older + newer and "花费" not in older + newer  # rows: their own only
+    line = delivery_lines(page.render(project))["T-0001"]
+    assert f"路线 H-0001：现行 {again} verdict/challenged" in line and "The route failed replication." in line
     assert conclusions_section(page.render(project)).count("The route failed replication.") == 1
 
 
-def test_two_finalizations_of_the_route_alone_put_the_summary_on_the_last_one(project, rl):  # C
+def test_two_finalizations_of_the_route_alone_name_the_last_in_the_delivery_line(project, rl):  # C
     from smooth_research import page
     flow.approved(project, rl, draft=two_directions())
     first = draft(rl, "H-0001", "supported")
@@ -933,11 +944,10 @@ def test_two_finalizations_of_the_route_alone_put_the_summary_on_the_last_one(pr
     second = draft(rl, "H-0001", "challenged")
     ok(rl("decide", "--final", second, who=S))
     ok(rl("task", "deliver", "T-0001", "--conclusion", "The route failed.", who=S))
-    html_text = page.render(project)
-    section = conclusions_section(html_text)
-    assert section.count("The route failed.") == 1  # both rows are named H-0001: the one that carries it is the later
-    carrying = [li for li in section.split("<li>") if "The route failed." in li]
-    assert len(carrying) == 1 and second in carrying[0] and first not in carrying[0]
+    section = conclusions_section(page.render(project))
+    assert section.count("The route failed.") == 1
+    line = delivery_lines(page.render(project))["T-0001"]
+    assert f"现行 {second} verdict/challenged" in line and first not in line
 
 
 def test_a_tier_with_no_ceiling_is_no_route_that_can_start_now_anywhere_the_table_is_read(project, rl):  # D
@@ -1029,3 +1039,146 @@ def test_the_accept_receipt_names_the_route_decision_that_constrains_the_next_ro
     line = next(x for x in out.splitlines() if "can start now (yours to schedule)" in x)
     assert "H2 H-0006" in line and "route decision D-0002: rl show D-0002" in line  # the same text as the pack's row
     assert flow.row(project, "H-0006").line() in line and flow.row(project, "H-0006").line() in ok(rl("pack", who=C))
+
+
+# -- new series, round 2 ------------------------------------------------------------------------------------------------------
+
+
+def test_a_routes_own_upstream_change_is_answered_only_by_a_decision_on_it_or_one_citing_the_change(project, rl):  # G
+    flow.approved(project, rl, draft=two_directions())  # T-0001 on route H-0001; route b is H-0006
+    ok(rl("link", "H-0001", "assumes", "H-0006", who=S))  # the route itself takes b's claim as a premise
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0006", "--priority", "2", "--reason", "b",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0002", who=C))
+    d = draft(rl, "H-0006", "challenged", who="scientist-H2")
+    ok(rl("decide", "--final", d, who="scientist-H2"))
+    [item] = upstream(project)
+    assert item.note == "H-0001 assumes H-0006" and item.subject == "T-0001"
+    ok(rl("decide", "--kind", "route", "--targets", "H-0002", "--rationale", "more calibration repeats", who=S))
+    assert [i.key() for i in upstream(project)] == [item.key()]  # a decision on a stage: routine work, not an answer
+    ok(rl("decide", "--kind", "route", "--targets", "H-0002", "--rationale", "P0 goes on, A does not need H-0006",
+          "--based-on", d, who=S))
+    assert not upstream(project)  # one that cites the changed decision answers it
+
+
+def test_a_decision_on_the_route_itself_answers_its_own_upstream_change(project, rl):  # G
+    flow.approved(project, rl, draft=two_directions())
+    ok(rl("link", "H-0001", "assumes", "H-0006", who=S))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0006", "--priority", "2", "--reason", "b",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0002", who=C))
+    ok(rl("decide", "--final", draft(rl, "H-0006", "challenged", who="scientist-H2"), who="scientist-H2"))
+    assert upstream(project)
+    ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--rationale", "A is judged without H-0006", who=S))
+    assert not upstream(project)
+
+
+def reviewed_final(rl, d: str, n: int, who: str = S) -> None:
+    """Ask a review of the draft, pass it (the round RV-000n) and finalize."""
+    ok(rl("review", "answer", ask_review(rl, d), "--verdict", "pass", "--at", d, who=f"reviewer-RV-{n:04d}"))
+    ok(rl("decide", "--final", d, who=who))
+
+
+def test_a_task_sent_back_has_no_delivery_line_until_it_is_delivered_again(project, rl):  # H
+    from smooth_research import page
+    flow.approved(project, rl, draft=two_directions())
+    first = draft(rl, "H-0001", "supported")
+    reviewed_final(rl, first, 1)
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "The independent replication supports A.", who=S))
+    assert f"现行 {first} verdict/supported" in delivery_lines(page.render(project))["T-0001"]
+    ok(rl("task", "return", "T-0001", "--reason", "run it again with other seeds", who=C))
+    second = draft(rl, "H-0001", "challenged")
+    reviewed_final(rl, second, 2)  # judged again, before the second delivery
+    html_text = page.render(project)
+    assert "T-0001" not in delivery_lines(html_text)  # active: its earlier delivery is history
+    assert "The independent replication supports A." not in conclusions_section(html_text)
+    assert "challenged" in conclusion_items(html_text)["H-0001"]  # the decision rows go on with their own records
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "The replication failed.", who=S))
+    line = delivery_lines(page.render(project))["T-0001"]
+    assert f"现行 {second} verdict/challenged" in line and "The replication failed." in line
+    assert "The independent replication supports A." not in conclusions_section(page.render(project))
+
+
+def test_a_route_ended_by_a_stop_or_an_inconclusive_verdict_keeps_its_delivery_on_the_page(project, rl):  # I
+    from smooth_research import page
+    flow.approved(project, rl, draft=two_directions())
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0006", "--priority", "2", "--reason", "b",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0002", who=C))
+    ok(rl("decide", "--final", draft(rl, "H-0001", "supported"), who=S))  # a route that was supported, then stopped
+    stop = json.loads(ok(rl("--json", "decide", "--kind", "stop", "--targets", "H-0001", "--status", "retired",
+                            "--rationale", "the replication costs too much", who=S)))["id"]
+    reviewed_final(rl, stop, 1)
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "Stopped: the replication costs too much.", who=S))
+    ok(rl("task", "accept", "T-0001", who=C))
+    unsure = draft(rl, "H-0006", "inconclusive", who="scientist-H2")
+    ok(rl("decide", "--final", unsure, who="scientist-H2"))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "Inconclusive: too few seeds.", who="scientist-H2"))
+    ok(rl("task", "accept", "T-0002", who=C))
+    html_text = page.render(project)
+    lines = delivery_lines(html_text)
+    assert f"路线 H-0001：现行 {stop} stop/retired" in lines["T-0001"]
+    assert "Stopped: the replication costs too much." in lines["T-0001"] and "花费" in lines["T-0001"]
+    assert f"路线 H-0006：现行 {unsure} verdict/inconclusive" in lines["T-0002"]
+    assert "Inconclusive: too few seeds." in lines["T-0002"] and "花费" in lines["T-0002"]
+    assert f"另有 1 个结论为“不确定”（折叠）：{unsure}（H-0006）" in html_text  # the folded one names what it is of
+    assert "supported" in conclusion_items(html_text)["H-0001"]  # the older supported row keeps its own record
+
+
+def test_one_task_on_two_routes_is_one_delivery_line_naming_both_with_their_decisions(project, rl):  # J
+    from smooth_research import page
+    flow.tree(project, rl, draft=TWO_ROUTES)
+    ok(rl("tree", "receive", "D-0001", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001,H-0002", "--priority", "1", "--reason", "both",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    a, b = draft(rl, "H-0001", "supported"), draft(rl, "H-0002", "challenged")
+    reviewed_final(rl, a, 1)
+    reviewed_final(rl, b, 2)
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "A is supported, B is challenged.", who=S))
+    html_text = page.render(project)
+    line = delivery_lines(html_text)["T-0001"]
+    assert f"路线 H-0001：现行 {a} verdict/supported" in line and f"路线 H-0002：现行 {b} verdict/challenged" in line
+    assert conclusions_section(html_text).count("A is supported, B is challenged.") == 1  # once, with one use figure
+    rows = conclusion_items(html_text)
+    assert line.count("花费") == 1 and not any("花费" in row for row in rows.values())  # one use figure, not in the rows
+    assert "评审通过（RV-0001）" in rows["H-0001"] and "评审通过（RV-0002）" in rows["H-0002"]  # their own reviews
+
+
+def test_a_scientists_own_trial_run_shows_on_the_routes_step(project, rl):  # K
+    from smooth_research import page
+    flow.designed(project, rl, draft=two_directions(), hypotheses="H-0003")  # T-0002 is the scientist's, in design
+    assert page.collect(project)["steps"]["T-0001"] == "设计中"
+    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--trial", "--request-id", "t1",
+                           "--arm", "single", "--seed", 0, "--config", '{"k": 1}', "--minutes", 90, who=S)))["attempt"]
+    ok(rl("run", "record", "--attempt", att, "--state", "running", who=S))  # 90 minutes, on the scientist's own task
+    assert page.collect(project)["steps"]["T-0001"].startswith("运行 0/1")  # not "设计中": the run is a run
+    ok(rl("review", "request", draft(rl, "H-0002", "supported"), who=S))  # another stage goes to review
+    step = page.collect(project)["steps"]["T-0001"]
+    assert step.startswith("运行 0/1") and step.endswith("结论审核中（阶段 H-0002）")
+
+
+def test_a_delivered_task_still_shows_its_open_runs_and_waiting_reviews(project, rl):  # K
+    from smooth_research import page
+    flow.designed(project, rl, draft=two_directions(), hypotheses="H-0003")
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", flow.head(project, "T-0002")[:12],
+          who="reviewer-RV-0001"))
+    ok(rl("task", "dispatch", "T-0002", "--note", "one arm", who=S))
+    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "r1", "--arm", "single",
+                           "--seed", 0, "--config", '{"k": 1}', "--minutes", 1, who="researcher-T-0002")))["attempt"]
+    ok(rl("run", "record", "--attempt", att, "--state", "running", who="researcher-T-0002"))
+    ok(rl("review", "request", draft(rl, "H-0002", "supported"), who=S))  # a stage's review waits
+    out = ok(rl("task", "deliver", "T-0001", "--conclusion", "A holds so far", who=S))  # delivered with these open
+    assert "open-children" in out
+    step = page.collect(project)["steps"]["T-0001"]
+    assert step.startswith("结论已交付，等协调者接收") and "运行 0/1" in step and step.endswith("结论审核中（阶段 H-0002）")
+
+
+def test_a_review_of_a_draft_on_a_route_and_a_stage_names_each_by_its_kind(project, rl):  # K
+    from smooth_research import page
+    flow.approved(project, rl, draft=two_directions())
+    both = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0001,H-0002", "--status",
+                            "supported", "--rationale", "r", "--did", "d", "--means", "m", who=S)))["id"]
+    ask_review(rl, both)
+    assert page.collect(project)["steps"]["T-0001"].endswith("结论审核中（路线 H-0001, 阶段 H-0002）")

@@ -968,8 +968,8 @@ class Rules:
         """A final decision changed a hypothesis that an undecided one assumes (4.7). A stage is answered for by the open
         hypothesis tasks whose range covers it (research.covering: a task on the stage, on any stage above it, or on its
         route): their holders are told, with the stage named. One change is told once to a task, whichever of its stages
-        assume it. A stage's item is handled by a later decision of the task that decides the stage or the top of the
-        task's range, or cites the changed decision: a decision on a sibling stage is no answer to it."""
+        assume it. The item, a route's or a stage's, is handled by a later decision of the task that decides the hypothesis
+        or the top of the task's range, or cites the changed decision: a decision on another stage is no answer to it."""
         finals = [d for d in self.decisions if d["state"] == "final" and d["kind"] in ("verdict", "stop")]
         found: dict[tuple[str, str], tuple[dict, dict, list[tuple[dict, str]]]] = {}
         for d in finals:
@@ -987,7 +987,7 @@ class Rules:
                         # the task answers for the hypothesis and the top of its own range: a decision on either
                         mine = {x["id"] for x in self.tx.out(t["id"], "targets")} & set(chain) | {h["id"]}
                         later = [x for x in self.decisions if x.get("task_id") == t["id"] and x["created_at"] >= since
-                                 and (not stage or self.answers(x, mine, d["id"]))]
+                                 and self.answers(x, mine, d["id"])]
                         if not later:
                             found.setdefault((t["id"], d["id"]), (t, d, []))[2].append((h, e["id"]))
         for t, d, hits in found.values():

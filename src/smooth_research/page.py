@@ -42,39 +42,44 @@ def esc(text) -> str:
 
 
 def _step(tx: Tx, t: dict) -> str:
-    """Where a hypothesis task is: designing, design review n, runs k/n, analysing, merging; and, beside it, each
-    conclusion review that waits for its reviewer, naming whether it is of a stage or of the route. A task holds several
-    things at once (a stage in review while another stage's experiment runs), so the runs are the progress of all its
-    unfinished execute tasks, and a review shown does not hide them. A draft nobody asked a review of is no review."""
+    """Where a hypothesis task is: designing, design review n, runs k/n, analysing, merging; beside it each conclusion
+    review that waits for its reviewer, naming each hypothesis it decides as a route or a stage. A task holds several
+    things at once (a stage in review while another stage's experiment runs), so the runs are those of all its unfinished
+    tasks, and a review shown does not hide them; a delivered task still shows the runs and the reviews that are open.
+    A draft nobody asked a review of is no review."""
     if t["state"] == "queued":
         return "排队中"
     if t["state"] == "open":
         return "已放行，等科学家"
-    if t["state"] == "delivered":
-        return "结论已交付，等协调者接收"
     waiting = []
     for r in tx.all("Ticket", task_id=t["id"]):
         if r["kind"] == "review" and r.get("review_kind") == "conclusion" and r["status"] == "waiting":
             draft = (r.get("passes") or [{}])[-1].get("target") or r.get("target_id")
-            ids = [e["id"] for e in tx.out(draft, "decides") if e["label"] == "Hypothesis"] if draft else []
-            stage = bool(ids) and all(tx.require(i, "Hypothesis").get("kind") == "stage" for i in ids)
-            waiting.append(f"{'阶段' if stage else '路线'} {', '.join(ids)}".rstrip())
-    review = f"结论审核中（{'；'.join(waiting)}）" if waiting else ""
+            waiting.append(", ".join(f"{'阶段' if tx.require(e['id'], 'Hypothesis').get('kind') == 'stage' else '路线'} "
+                                     f"{e['id']}" for e in tx.out(draft, "decides") if e["label"] == "Hypothesis")
+                           if draft else "")
+    review = f"结论审核中（{'；'.join(x for x in waiting if x)}）" if waiting else ""
     kids = [tx.require(e["id"]) for e in tx.inc(t["id"], "part_of")]
     live = [k for k in kids if k["state"] not in TASK_DONE]
-    return "；".join(x for x in (_work(tx, kids, live), review) if x)
+    if t["state"] == "delivered":
+        return "；".join(x for x in ("结论已交付，等协调者接收", _runs(tx, live), review) if x)
+    return "；".join(x for x in (_runs(tx, live) or _work(tx, kids, live), review) if x)
+
+
+def _runs(tx: Tx, live: list[dict]) -> str:
+    """The progress of the runs of a task's unfinished tasks: from their attempts, whoever holds them (a scientist's own
+    trial run is a run); empty when none is running."""
+    atts = [a for k in live for r in tx.all("Run", task_id=k["id"]) for a in tx.all("Attempt", run_id=r["id"])]
+    running = [a for a in atts if executing(a)]
+    if not running:
+        return ""
+    ended = [a for a in atts if a["execution_state"] == "ended"]
+    end = max((a.get("expected_end") or "" for a in running), default="")
+    return f"运行 {len(ended)}/{len(atts)}" + (f"，预计 {end[11:16]} UTC 结束" if end else "")
 
 
 def _work(tx: Tx, kids: list[dict], live: list[dict]) -> str:
-    """The progress of a task's own work (_step): the runs of all its unfinished tasks when any is running, else where
-    its first unfinished task is."""
-    atts = [a for k in live if not (k.get("holder") or "").startswith("scientist-")  # (a scientist's own is in design)
-            for r in tx.all("Run", task_id=k["id"]) for a in tx.all("Attempt", run_id=r["id"])]
-    running = [a for a in atts if executing(a)]
-    if running:
-        ended = [a for a in atts if a["execution_state"] == "ended"]
-        end = max((a.get("expected_end") or "" for a in running), default="")
-        return f"运行 {len(ended)}/{len(atts)}" + (f"，预计 {end[11:16]} UTC 结束" if end else "")
+    """Where a task's work is when nothing is running: where its first unfinished task is."""
     if not live:
         return "设计中" if not kids else "分析中"
     k = live[0]
@@ -298,34 +303,40 @@ def render(store: Store) -> str:
                           + f"<p class=\"muted\">花费：{esc(cost or '—')}"
                           + (f"；预算（只显示）{esc(ph['budget'])}" if ph.get("budget") else "") + "</p></section>")
     concl = []
-    unsure = 0
-    carried: set[str] = set()  # the tasks whose delivery is already shown: once, not under every decision
+    unsure: list[str] = []
     for d in c["decisions"]:
         if d["kind"] != "verdict" or d["state"] != "final":
             continue
-        if d.get("evidence_status_set") == "inconclusive":
-            unsure += 1
-            continue
         decided = c["decided"].get(d["id"], [])
-        hs = ", ".join(decided)
+        if d.get("evidence_status_set") == "inconclusive":
+            unsure.append(f"{d['id']}（{', '.join(decided)}）")
+            continue
         j = c["reviewed"][d["id"]]
         mark = ("评审通过" if j["passed"] else "评审未通过" if j["answered"] else "未经评审") \
             + (f"（{j['round']['id']}）" if j["round"] else "")  # this decision's own review record
-        # the route's delivery and use go with the decision now in effect for a route, once: an older decision (a route
-        # judged again), and a stage's, carry no summary of their own
-        routes = [x for x in decided if x in hyps and hyps[x].get("kind") != "stage"
-                  and (c["standing"].get(x) or {}).get("id") == d["id"]]
-        t = by_id.get(d.get("task_id") or "")
-        carry = bool(routes and t and t["id"] not in carried and t.get("conclusion"))
-        if carry:
-            carried.add(t["id"])
-        concl.append(f"<li><b>{esc(hs)}</b> {esc(d.get('evidence_status_set'))}"
+        concl.append(f"<li><b>{esc(', '.join(decided))}</b> {esc(d.get('evidence_status_set'))}"
                      f" · <span class=\"muted\">{esc(mark)}</span>"
                      f"<br><span class=\"muted\">做了什么：</span>{esc(d.get('did'))}"
                      f"<br><span class=\"muted\">意味着：</span>{esc(d.get('means'))}"
-                     + (f"<br><span class=\"muted\">路线 {esc(', '.join(routes))} 的交付（现行结论）：</span>"
-                        f"{esc(t.get('conclusion'))} · 花费 {esc(c['usage'].get(t['id'], '—'))}" if carry else "")
-                     + f"<br><span class=\"muted mono\">{esc(d['id'])}</span></li>")
+                     f"<br><span class=\"muted mono\">{esc(d['id'])}</span></li>")
+    # a task's delivery is a line of its own, not a part of any decision: the task, what it was on, the decision now in
+    # effect for each (whatever its kind), what it said and what it cost. A task sent back and not delivered again has
+    # none: its earlier delivery is history.
+    deliveries = []
+    for t in tasks:
+        if t["kind"] != "hypothesis" or t["state"] not in ("delivered", "accepted"):
+            continue
+        parts = []
+        for x in c["targets"][t["id"]]:
+            if x not in hyps:
+                continue
+            now = c["standing"].get(x)
+            what = (f"{now['id']} {now['kind']}/{now.get('evidence_status_set') or now.get('disposition_set')}"
+                    if now else "还没有定稿的结论")
+            parts.append(f"{'阶段' if hyps[x].get('kind') == 'stage' else '路线'} {x}：现行 {what}")
+        deliveries.append(f"<li><span class=\"mono\">{esc(t['id'])}</span>（{esc(t['state'])}）{esc('；'.join(parts))}"
+                          f"<br><span class=\"muted\">交付说明：</span>{esc(t.get('conclusion') or '—')}"
+                          f" · 花费 {esc(c['usage'].get(t['id'], '—'))}</li>")
     interim = []
     for t in tasks:
         parent = by_id.get(c["part"].get(t["id"]) or "")
@@ -414,7 +425,8 @@ def render(store: Store) -> str:
 <section class="panel" aria-label="发现"><h2>发现</h2>
 <h3>阶段结论</h3>{''.join(phase_html) or '<p>还没有阶段结论。</p>'}
 <h3>假设结论（每条注明它自己的评审记录）</h3><ul>{''.join(concl) or '<li>还没有。</li>'}</ul>
-{f'<p class="muted">另有 {unsure} 个结论为“不确定”（折叠）。</p>' if unsure else ''}
+{f'<p class="muted">另有 {len(unsure)} 个结论为“不确定”（折叠）：{esc("；".join(unsure))}。</p>' if unsure else ''}
+<h3>已交付的假设任务（交付说明、各目标的现行结论、花费）</h3><ul>{''.join(deliveries) or '<li>还没有。</li>'}</ul>
 <h3>中间结果，还没下结论</h3><ul>{''.join(interim) or '<li>没有。</li>'}</ul></section>
 <section aria-label="树和花费"><h2>树和花费</h2>
 <div class="toolbar">
