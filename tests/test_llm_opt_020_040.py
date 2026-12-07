@@ -352,7 +352,7 @@ def test_recovery_rechecks_that_the_approval_still_waits_before_opening_coordina
 
     monkeypatch.setattr(sessions, "open_session", receive_before_open)
     watch.beat(project)
-    assert C not in opened(project) and flow.types(project, C) == [] and flow.rows(project) == {"H-0001": "ready"}
+    assert C not in opened(project) and flow.types(project, C) == [] and list(flow.rows(project)) == ["H-0001"]  # (no constraints file here: no ceiling)
 
 
 def test_an_old_prompt_receipt_settles_its_item_after_a_retry(project, rl, fake, monkeypatch):

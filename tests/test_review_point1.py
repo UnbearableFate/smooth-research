@@ -507,7 +507,8 @@ def test_the_acceptance_names_the_premises_of_a_route_that_can_start(project, rl
     ok(rl("decide", "--final", draft(rl, "H-0001"), who=S))
     ok(rl("task", "deliver", "T-0001", "--conclusion", "A holds", who=S))
     out = ok(rl("task", "accept", "T-0001", who=C))
-    assert "can start now (yours to schedule): H3 H-0011 C holds (tier low (0.1 cpu·h)) [assumes H-0006 untested]" in out
+    assert ("can start now (yours to schedule): H3 H-0011 C holds · tier low (0.1 cpu·h) · can start now · D-0001, "
+            "RQ-0001 covers H-0011@1 · assumes H-0006 untested") in out
     row = flow.row(project, "H-0011")
     assert row.kind == "ready" and "can start now" in row.text and row.text.endswith("assumes H-0006 untested")
 
@@ -650,11 +651,14 @@ def test_a_stage_whose_route_has_no_tier_names_the_route_and_the_explicit_envelo
 # -- series 2, 1: the page's list of conclusions follows each decision's own review ------------------------------------------
 
 
+def conclusions_section(html_text: str) -> str:
+    return html_text.split("<h3>假设结论")[1].split("<h3>中间结果")[0]
+
+
 def conclusion_items(html_text: str) -> dict[str, str]:
     """The <li> of the page's conclusions list by the hypotheses it names."""
     import re
-    section = html_text.split("<h3>假设结论")[1].split("<h3>中间结果")[0]
-    return {re.search(r"<b>([^<]*)</b>", li).group(1): li for li in section.split("<li>")[1:]}
+    return {re.search(r"<b>([^<]*)</b>", li).group(1): li for li in conclusions_section(html_text).split("<li>")[1:]}
 
 
 def test_the_page_marks_each_conclusion_by_its_own_review_and_keeps_the_routes_summary_off_a_stage(project, rl):
@@ -789,7 +793,239 @@ def test_the_page_shows_runs_while_the_drafts_of_a_stage_are_nobodys_review(proj
         assert tx.require(old)["state"] == "draft"  # the superseded draft stays as history
     assert page.collect(project)["steps"]["T-0001"].startswith("运行 0/1")  # not "in conclusion review"
     route = draft(rl, "H-0001", "supported")
-    rv = ask_review(rl, route)  # a round that waits for its reviewer: that is the step
-    assert page.collect(project)["steps"]["T-0001"] == "结论审核中"
+    rv = ask_review(rl, route)  # a round that waits for its reviewer: it is shown, and the runs go on showing
+    step = page.collect(project)["steps"]["T-0001"]
+    assert step.startswith("运行 0/1") and "结论审核中（路线 H-0001）" in step
     answer(rl, rv, route, "pass")  # answered: it waits for nobody
     assert page.collect(project)["steps"]["T-0001"].startswith("运行 0/1")
+
+
+# -- new series, round 1 ------------------------------------------------------------------------------------------------------
+
+TWO_ROUTES = """\
+why: two routes
+hypotheses:
+  - key: a
+    kind: main
+    title: A holds
+    statement: A holds.
+    purpose: whether A holds
+    source: docs/plan.md § Averaging
+    tier: low
+  - key: b
+    kind: main
+    title: B holds
+    statement: B holds.
+    purpose: whether B holds
+    source: docs/plan.md § Averaging
+    tier: low
+"""
+
+
+def test_the_task_check_names_each_decisions_own_review_not_the_rounds_current_state(project, rl):  # A
+    flow.tree(project, rl, draft=TWO_ROUTES)
+    ok(rl("tree", "receive", "D-0001", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001,H-0002", "--priority", "1", "--reason", "both",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    both = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0001,H-0002", "--status",
+                            "supported", "--rationale", "r", "--did", "d", "--means", "m", who=S)))["id"]
+    rv = ask_review(rl, both)
+    answer(rl, rv, both, "fail")
+    ok(rl("decide", "--final", both, who=S))  # finalized after a failed review
+    recheck = draft(rl, "H-0002", "challenged")  # only H-0002 is re-judged, in the same round
+    ok(rl("review", "request", recheck, "--recheck-of", rv, who=S))
+    answer(rl, rv, recheck, "pass")
+    ok(rl("decide", "--final", recheck, who=S))
+    out = ok(rl("task", "check", "T-0001", who=C))
+    first, second = out.split("H-0002 by")[0], out.split("H-0002 by")[1]
+    assert f"decision {both} (final): supported" in first and f"{rv} did not pass {both}" in first
+    assert f"{rv} passed" not in first  # the round's later pass is of another draft
+    assert f"decision {recheck} (final): challenged" in second and f"{rv} passed {recheck}" in second
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "challenged", "--rationale", "r", "--did",
+          "d", "--means", "m", who=S))
+    assert "no conclusion review" not in ok(rl("task", "check", "T-0001", who=C)).split("H-0002 by")[0]  # the chosen one
+
+
+def test_the_task_check_says_a_draft_was_not_reviewed_when_its_round_moved_on(project, rl):  # A
+    flow.tree(project, rl, draft=TWO_ROUTES)
+    ok(rl("tree", "receive", "D-0001", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "a",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    first = draft(rl, "H-0001", "supported")
+    rv = ask_review(rl, first)
+    second = draft(rl, "H-0001", "challenged")
+    ok(rl("review", "request", second, "--recheck-of", rv, who=S))  # the waiting review moved to the revised draft
+    ok(rl("decide", "--final", first, who=S))
+    out = ok(rl("task", "check", "T-0001", who=C))
+    assert f"decision {first} (final): supported" in out and f"not reviewed: {rv} moved on to {second}" in out
+
+
+def test_a_premise_lost_below_a_stage_task_reaches_the_holder_of_that_stage_task(project, rl):  # B
+    flow.tree(project, rl, draft=two_directions())  # route a H-0001: stages H-0002 > H-0003 > ...; route b H-0006
+    ok(rl("tree", "receive", "D-0001", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0002", "--priority", "1", "--reason", "P0 on",
+          "--envelope", "about 0.1 cpu·h", who=C))  # T-0001 on the stage only: no task on the route
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0006", "--priority", "2", "--reason", "b",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    ok(rl("task", "release", "T-0002", who=C))
+    with project.read() as tx:
+        own = tx.require("T-0001")["holder"]
+    assert "H-0003" in ok(rl("pack", who=own)).split("## Stages of your task")[1]  # H-0003 is its own
+    ok(rl("link", "H-0003", "assumes", "H-0006", who=own))  # a stage below the one the task is on
+    d = draft(rl, "H-0006", "challenged", who="scientist-H2")
+    ok(rl("decide", "--final", d, who="scientist-H2"))
+    [item] = upstream(project, own)
+    assert item.subject == "T-0001" and "H-0003 (stage H1.1.1)" in item.ask and f"({d})" in item.ask
+    ok(rl("decide", "--kind", "route", "--targets", "H-0004", "--rationale", "a stage below, not the one", who=own))
+    assert [i.key() for i in upstream(project, own)] == [item.key()]  # a sibling or below does not answer it
+    ok(rl("decide", "--kind", "route", "--targets", "H-0002", "--rationale", "P1 goes on without it", who=own))
+    assert not upstream(project, own)  # the top of its range answers it
+
+
+def test_with_a_route_task_too_both_holders_are_told_of_a_change_below_the_stage_task(project, rl):  # B
+    flow.approved(project, rl, draft=two_directions())  # T-0001 on the route H-0001 (scientist-H1)
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0002", "--priority", "2", "--reason", "P0 alone",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0006", "--priority", "2", "--reason", "b",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0002", who=C))
+    ok(rl("task", "release", "T-0003", who=C))
+    with project.read() as tx:
+        own = tx.require("T-0002")["holder"]
+    ok(rl("link", "H-0003", "assumes", "H-0006", who=own))
+    d = draft(rl, "H-0006", "challenged", who="scientist-H2")
+    ok(rl("decide", "--final", d, who="scientist-H2"))
+    [route], [stage] = upstream(project, S), upstream(project, own)
+    assert (route.subject, stage.subject) == ("T-0001", "T-0002") and route.key() != stage.key()
+    ok(rl("decide", "--kind", "route", "--targets", "H-0002", "--rationale", "the stage task decides", who=own))
+    assert not upstream(project, own) and upstream(project, S)  # each task is answered on its own
+
+
+def test_the_routes_delivery_summary_is_shown_once_with_the_decision_in_effect(project, rl):  # C
+    from smooth_research import page
+    flow.approved(project, rl, draft=two_directions())
+    both = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0001,H-0002", "--status",
+                            "supported", "--rationale", "r", "--did", "first run", "--means", "it holds", who=S)))["id"]
+    ok(rl("review", "answer", ask_review(rl, both), "--verdict", "pass", "--at", both, who="reviewer-RV-0001"))
+    ok(rl("decide", "--final", both, who=S))
+    again = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0001", "--status", "challenged",
+                             "--rationale", "r", "--did", "replicated", "--means", "it does not hold", who=S)))["id"]
+    ok(rl("review", "answer", ask_review(rl, again), "--verdict", "pass", "--at", again, who="reviewer-RV-0002"))
+    ok(rl("decide", "--final", again, who=S))  # the route is judged again; the stage stays supported
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "The route failed replication.", who=S))
+    found = conclusion_items(page.render(project))
+    older, newer = found["H-0001, H-0002"], found["H-0001"]
+    assert "The route failed replication." in newer and "花费" in newer and "H-0001 的交付（现行结论）" in newer
+    assert "challenged" in newer and "评审通过（RV-0002）" in newer and "it does not hold" in newer
+    assert "The route failed replication." not in older and "花费" not in older  # it keeps its review, not the summary
+    assert "supported" in older and "评审通过（RV-0001）" in older and "first run" in older
+    assert conclusions_section(page.render(project)).count("The route failed replication.") == 1
+
+
+def test_two_finalizations_of_the_route_alone_put_the_summary_on_the_last_one(project, rl):  # C
+    from smooth_research import page
+    flow.approved(project, rl, draft=two_directions())
+    first = draft(rl, "H-0001", "supported")
+    ok(rl("decide", "--final", first, who=S))
+    second = draft(rl, "H-0001", "challenged")
+    ok(rl("decide", "--final", second, who=S))
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "The route failed.", who=S))
+    html_text = page.render(project)
+    section = conclusions_section(html_text)
+    assert section.count("The route failed.") == 1  # both rows are named H-0001: the one that carries it is the later
+    carrying = [li for li in section.split("<li>") if "The route failed." in li]
+    assert len(carrying) == 1 and second in carrying[0] and first not in carrying[0]
+
+
+def test_a_tier_with_no_ceiling_is_no_route_that_can_start_now_anywhere_the_table_is_read(project, rl):  # D
+    flow.tree(project, rl)  # H-0001 at tier low, the only one the constraints give a ceiling
+    ok(rl("hypothesis", "revise", "H-0001", "--tier", "high", "--reason", "the user asked for high", who=C))
+    row = flow.row(project, "H-0001")
+    assert row.kind == "ceiling" and not row.ready and not row.budget
+    assert "tier high has no ceiling in docs/constraints.md: give --envelope" in row.text
+    assert "within the project total it is yours to give, otherwise the user's" in row.text
+    assert "tier undecided" not in row.text  # the tier is named: it is not the same as undecided
+    out = ok(rl("tree", "receive", "D-0001", who=C))
+    assert "routes D-0001 covers: 1 (1 have a tier with no ceiling)" in out and "can start now" not in out
+    assert "H-0001: no tier with a ceiling" in out and "you schedule them" not in out
+    assert "can start now (the coordinator decides)" not in ok(rl("status"))
+    pack = ok(rl("pack", who=C))
+    ready = pack.split("## Schedule: routes that can start now")[1].split("\n## ")[0]
+    assert "H-0001" not in ready and "(none)" in ready  # not among the routes that can start now
+    assert row.line()[:60] in pack  # but listed with the others, with what is missing
+    code, _, err = rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "x",
+                      who=C)
+    assert code == 1 and "no ceiling" in err  # the plain command does not work: that is why
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "x",
+          "--envelope", "about 0.1 cpu·h", who=C))  # the explicit form does
+
+
+def test_a_stage_in_review_does_not_hide_the_runs_of_the_route(project, rl):  # E
+    from smooth_research import page
+    flow.designed(project, rl, draft=two_directions(), hypotheses="H-0003")
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", flow.head(project, "T-0002")[:12],
+          who="reviewer-RV-0001"))
+    ok(rl("task", "dispatch", "T-0002", "--note", "one arm", who=S))
+    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "r1", "--arm", "single",
+                           "--seed", 0, "--config", '{"k": 1}', "--minutes", 1, who="researcher-T-0002")))["attempt"]
+    ok(rl("run", "record", "--attempt", att, "--state", "running", who="researcher-T-0002"))
+    stage_draft = draft(rl, "H-0002", "supported")
+    rv = ask_review(rl, stage_draft)  # only the stage's conclusion goes to review
+    step = page.collect(project)["steps"]["T-0001"]
+    assert step.startswith("运行 0/1") and step.endswith("结论审核中（阶段 H-0002）")  # both, and which is of what
+    assert "<td>运行 0/1" in page.render(project) and "阶段 H-0002" in page.render(project)
+    answer(rl, rv, stage_draft, "pass")
+    assert page.collect(project)["steps"]["T-0001"].startswith("运行 0/1") and "审核" not in \
+        page.collect(project)["steps"]["T-0001"]
+
+
+def test_the_routes_step_sums_the_runs_of_all_its_unfinished_tasks_not_the_first_only(project, rl):  # E
+    from smooth_research import page
+    flow.approved(project, rl)
+    with project.write() as tx:
+        tx.create("Task", {"id": "T-0002", "title": "first", "kind": "execute", "state": "active", "revision": 1,
+                           "creator": S, "holder": S})  # still in design, the scientist's
+        tx.link("part_of", "T-0002", "T-0001")
+        tx.create("Task", {"id": "T-0003", "title": "second", "kind": "execute", "state": "active", "revision": 1,
+                           "creator": S, "holder": "researcher-T-0003"})  # dispatched and running
+        tx.link("part_of", "T-0003", "T-0001")
+        for n, state in ((1, "ended"), (2, "running")):
+            tx.create("Run", {"id": f"RUN-000{n}", "task_id": "T-0003", "category": "evidence", "request_id": f"r{n}",
+                              "spec": {"arm": f"a{n}"}, "spec_digest": "d", "attempt_count": 1})
+            tx.link("of_task", f"RUN-000{n}", "T-0003")
+            tx.create("Attempt", {"id": f"ATT-000{n}-1", "run_id": f"RUN-000{n}", "index": 1, "execution_state": state,
+                                  "outcome": "success" if state == "ended" else "unknown", "result_status": "absent",
+                                  "submitted_by": "researcher-T-0003", "resource": {"kind": "remote", "name": "cluster"}})
+            tx.link("of_run", f"ATT-000{n}-1", f"RUN-000{n}")
+    assert page.collect(project)["steps"]["T-0001"] == "运行 1/2"  # not "设计中": the second task's run shows
+
+
+def test_the_routes_step_reads_a_child_task_that_nobody_holds(project, rl):  # E: a holder of None is no crash
+    from smooth_research import page
+    flow.approved(project, rl)
+    with project.write() as tx:
+        tx.create("Task", {"id": "T-0002", "title": "returned", "kind": "execute", "state": "active", "revision": 1,
+                           "creator": S, "holder": None})
+        tx.link("part_of", "T-0002", "T-0001")
+    assert page.collect(project)["steps"]["T-0001"]
+    assert "T-0001" in page.render(project)
+
+
+def test_the_accept_receipt_names_the_route_decision_that_constrains_the_next_route(project, rl):  # F
+    flow.tree(project, rl, draft=two_directions())  # routes H-0001 and H-0006
+    ok(rl("tree", "receive", "D-0001", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "a first",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    ok(rl("decide", "--kind", "route", "--targets", "H-0006", "--rationale", "calibrate on independent data before B",
+          who=C))  # D-0002, on H-0006's current revision
+    ok(rl("decide", "--final", draft(rl, "H-0001"), who=S))
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "A holds", who=S))
+    out = ok(rl("task", "accept", "T-0001", who=C))
+    line = next(x for x in out.splitlines() if "can start now (yours to schedule)" in x)
+    assert "H2 H-0006" in line and "route decision D-0002: rl show D-0002" in line  # the same text as the pack's row
+    assert flow.row(project, "H-0006").line() in line and flow.row(project, "H-0006").line() in ok(rl("pack", who=C))

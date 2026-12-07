@@ -659,7 +659,7 @@ def approval_for(tx: Tx, hyp: dict, asks: list[dict]) -> tuple[str | None, dict 
 @dataclass
 class Row:
     """A route in the schedule table (design 2026-12-07, 3.2): what it is and the first thing that holds it back.
-    kind: task, deferred, paused, doubt, approval, candidate, tier, parent or ready."""
+    kind: task, deferred, paused, doubt, approval, candidate, tier, ceiling, parent or ready."""
     id: str
     label: str
     title: str
@@ -685,8 +685,9 @@ def schedule_rows(tx: Tx, project: Project) -> list[Row]:
     """One row per route not tested and not retired, in label order; stages are their scientist's and have none. The
     state is the first of these that holds: a hypothesis task is open; deferred or paused; a candidate with a doubt
     the user has not decided; a revision the user's approval does not cover (so no such revision is ever suggested as a
-    candidate); a candidate; a tier not given; a parent not supported (information only: the coordinator may schedule
-    it all the same); else it can start now. Whatever the state, the row also names the parent and the premises
+    candidate); a candidate; a tier not given; a tier with no ceiling in docs/constraints.md (it needs --envelope); a
+    parent not supported (information only: the coordinator may schedule it all the same); else it can start now,
+    which means rl task create works as given. Whatever the state, the row also names the parent and the premises
     (assumes) that are not supported, with their states, and the route decisions that decide its current revision
     (with or without a user's approval bound to them): the scientific preconditions the coordinator schedules by
     (review point 1, finding 3). Pure: it reads the records and
@@ -731,6 +732,9 @@ def schedule_rows(tx: Tx, project: Project) -> list[Row]:
             kind, text = "candidate", f"a candidate: schedule it, or rl hypothesis defer {hid} --reason .."
         elif tier == "undecided":
             kind, text = "tier", f"tier undecided: ask the user for one before it starts (rl hypothesis revise {hid} --tier ..)"
+        elif tier not in tiers:  # named, and no ceiling to take the envelope from
+            kind, text = "ceiling", (f"tier {tier} has no ceiling in docs/constraints.md: give --envelope (within the "
+                                     "project total it is yours to give, otherwise the user's)")
         elif parent_status != "supported":
             kind, text = "parent", f"parent {parent} is {parent_status}, not supported (information only)"
         else:
@@ -765,7 +769,7 @@ def schedule_counts(kinds: list[str]) -> str:
     of what it covered), for a line."""
     names = {"task": "have a task", "deferred": "deferred", "paused": "paused", "doubt": "wait on a doubt",
              "approval": "wait on approval", "candidate": "candidates", "tier": "need a tier",
-             "parent": "under a parent not supported", "ready": "can start now", "decided": "decided",
+             "ceiling": "have a tier with no ceiling", "parent": "under a parent not supported", "ready": "can start now", "decided": "decided",
              "retired": "retired", "changed": "changed since"}
     return ", ".join(f"{n} {names[k]}" for k in names if (n := kinds.count(k)))
 
@@ -984,13 +988,14 @@ def received_schedule(tx: Tx, project: Project, route: str) -> list[str]:
     out = [f"routes {route} covers: {len(kinds)}" + (f" ({schedule_counts(kinds)})" if kinds else " (no route)")
            + (f"; {stages} stage(s)" if stages else "")]
     listed = [table[h["id"]] for h, rev in edges if h["id"] in table and h.get("kind") != STAGE
-              and (rev is None or rev == h["revision"]) and table[h["id"]].kind in ("ready", "candidate", "tier", "parent")]
-    lacking = [r for r in listed if not r.budget]  # no tier with a ceiling: rl task create cannot take an envelope
+              and (rev is None or rev == h["revision"])
+              and table[h["id"]].kind in ("ready", "candidate", "tier", "ceiling", "parent")]
+    lacking = [r for r in listed if r.kind in ("tier", "ceiling") or not r.budget]  # rl task create cannot take an envelope
     if lacking:  # what is missing first
         out.append(f"{', '.join(r.id for r in lacking)}: no tier with a ceiling in docs/constraints.md yet. The user gives "
                    "one (rl hypothesis revise H-x --tier low|mid|high --reason \"<their words>\"), or you schedule it "
                    "with an explicit envelope (rl task create ... --envelope \"about 4 MIG·h\")")
-    if any(r.budget for r in listed):  # one that rl task create can schedule as given
+    if any(r.budget and r.kind in ("ready", "candidate", "parent") for r in listed):  # as given, rl task create works
         out.append("you schedule them: rl task create --kind hypothesis --targets H-x --priority N --reason ..; "
                    "rl task release T-x")
     out += lines

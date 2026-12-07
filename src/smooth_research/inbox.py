@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 
 from . import gitops
 from .project import limit, reviews_per_round
-from .research import STAGE, route_of, task_design
+from .research import STAGE, covering, task_design
 from .reviews import (decided, ended, open_issues, open_notes, pass_key, round_author, round_ended, same_hypotheses,
                       target_text)
 from .roles import scientist_of, session_name, task_of
@@ -965,11 +965,11 @@ class Rules:
                          frm=a.get("answered_by"), note=a.get("answer"))
 
     def upstream(self) -> None:
-        """A final decision changed a hypothesis that an undecided one assumes (4.7). A stage is tested under its route's
-        task, or under a task of its own that targets it: the holders of both are told, with the stage named (review
-        point 1, finding 2). One change is told once to a task, whichever of its stages assume it. A stage's item is
-        handled by a later decision of the task that decides the stage or its route, or cites the changed decision: a
-        decision on a sibling stage is no answer to it."""
+        """A final decision changed a hypothesis that an undecided one assumes (4.7). A stage is answered for by the open
+        hypothesis tasks whose range covers it (research.covering: a task on the stage, on any stage above it, or on its
+        route): their holders are told, with the stage named. One change is told once to a task, whichever of its stages
+        assume it. A stage's item is handled by a later decision of the task that decides the stage or the top of the
+        task's range, or cites the changed decision: a decision on a sibling stage is no answer to it."""
         finals = [d for d in self.decisions if d["state"] == "final" and d["kind"] in ("verdict", "stop")]
         found: dict[tuple[str, str], tuple[dict, dict, list[tuple[dict, str]]]] = {}
         for d in finals:
@@ -980,13 +980,14 @@ class Rules:
                     if h["evidence_status"] != "untested" or h["disposition"] in ("paused", "retired"):
                         continue
                     stage = h.get("kind") == STAGE
-                    route = route_of(self.tx, h["id"]) if stage else h["id"]
-                    own = self.hyp_tasks(h["id"]) if stage else []  # a task that targets the stage itself
-                    for t in own + [x for x in self.hyp_tasks(route) if x not in own] if route else own:
+                    chain = covering(self.tx, h["id"])  # the nodes whose task answers for it: itself, the stages above
+                    for t in {x["id"]: x for n in chain for x in self.hyp_tasks(n)}.values():
                         if t["state"] != "active" or not t.get("holder") or (stage and d.get("task_id") == t["id"]):
                             continue  # (a stage assuming another stage of the route: its scientist made that decision)
+                        # the task answers for the hypothesis and the top of its own range: a decision on either
+                        mine = {x["id"] for x in self.tx.out(t["id"], "targets")} & set(chain) | {h["id"]}
                         later = [x for x in self.decisions if x.get("task_id") == t["id"] and x["created_at"] >= since
-                                 and (not stage or self.answers(x, {h["id"], route}, d["id"]))]
+                                 and (not stage or self.answers(x, mine, d["id"]))]
                         if not later:
                             found.setdefault((t["id"], d["id"]), (t, d, []))[2].append((h, e["id"]))
         for t, d, hits in found.values():

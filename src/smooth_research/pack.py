@@ -19,8 +19,8 @@ from . import documents, gitops, inbox, labels, refs
 from .cards import LIMITS as CARD_LIMITS, bug_reports_line, card
 from .flags import line as flagline, open_flags
 from .project import constraint_tiers
-from .research import (STAGE, brief, last_final, parent_of, route_of, stages_of, task_design, task_experiment,
-                       tree_lines)
+from .research import (STAGE, brief, last_final, parent_of, range_of, route_of, stages_of, task_design,
+                       task_experiment, tree_lines)
 from .reviews import blocking, open_issues, open_notes, per_round, round_ended, target_text, task_rounds
 from .roles import Actor, parse, task_of
 from .runs import attempt_status, executing
@@ -549,9 +549,7 @@ def _stages(tx: Tx, targets: list[str]) -> tuple[list[str], list[str], list[str]
     for the route's stages; a task on a stage, for that stage and the stages under it (design 2026-12-07, 2.5)."""
     own: dict[str, tuple[int, dict]] = {}
     for hid in dict.fromkeys(targets):
-        h = tx.require(hid, "Hypothesis")
-        found = [(1, h)] + [(d + 1, k) for d, k in stages_of(tx, hid)] if h.get("kind") == STAGE else stages_of(tx, hid)
-        for depth, k in found:
+        for depth, k in range_of(tx, hid):
             own.setdefault(k["id"], (depth, k))
     rest = [_stage_row(tx, depth, k) for r in dict.fromkeys(route_of(tx, h) or h for h in targets)
             for depth, k in stages_of(tx, r) if k["id"] not in own]

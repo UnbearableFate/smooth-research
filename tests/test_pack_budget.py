@@ -150,7 +150,7 @@ def test_the_coordinators_heaviest_day_fits_whole_and_keeps_what_it_must(project
     root = project.project.root
     (root / "docs" / "constraints.md").write_text(
         "# Constraints\n" + "\n".join(f"line {n} of the constraints, which are long and say a great deal about limits"
-                                     for n in range(120)) + "\n")
+                                     for n in range(120)) + "\n## Resource ceiling\n- low: up to 0.1 cpu·h\n")  # a ceiling: ready
     for n in range(1, 8):
         ok(rl("phase", "create", "--title", f"Phase {n} with a long enough title to take room", who=C))
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope", "about 1 cpu·h",

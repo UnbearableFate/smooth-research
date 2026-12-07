@@ -251,12 +251,23 @@ def hypothesis_lines(tx: Tx, task: dict, project: Project | None = None) -> list
         what = (f"{d['evidence_status_set']}" if d["kind"] == "verdict"
                 else f"stopped, {h['id']} {d.get('disposition_set')}")
         lines.append(f"{h['id']} by {d.get('author')} · decision {d['id']} ({d['state']}): {what}")
-        r = conclusion_judgement(tx, d["id"])["round"]  # the review of the decision chosen, whichever round holds it
-        if r:
-            ruled = f" after ruling {r['ruled'].get('by')}" if isinstance(r.get("ruled"), dict) else ""
-            lines.append(f"review       conclusion review {r['id']} {r['status']}{ruled}")
+        j = conclusion_judgement(tx, d["id"])  # what the reviews say of this decision, not of the round's latest draft
+        r = j["round"]
+        ruled = f" after ruling {r['ruled'].get('by')}" if r and isinstance(r.get("ruled"), dict) else ""
+        if r is None:  # a review that waited was moved to a later draft: this one was never reviewed
+            moved = next((t for t in tx.all("Ticket") if t["kind"] == "review" and t.get("review_kind") == "conclusion"
+                          and any(m.get("target") == d["id"] for p in t.get("passes") or []
+                                  for m in p.get("retargeted") or [])), None)
+            lines.append(f"review       not reviewed: {moved['id']} moved on to {moved.get('target_id')}" if moved
+                         else "review       no conclusion review")
+        elif j["passed"]:
+            lines.append(f"review       conclusion review {r['id']} passed {d['id']}{ruled}")
+        elif j["answered"]:
+            lines.append(f"review       conclusion review {r['id']} did not pass {d['id']}{ruled}")
+        elif r.get("target_id") != d["id"]:  # a recheck moved the round to a later draft: this one was not answered
+            lines.append(f"review       not reviewed: {r['id']} moved on to {r.get('target_id')}")
         else:
-            lines.append("review       no conclusion review")
+            lines.append(f"review       not reviewed yet: {r['id']} {r['status']}")
     exps: dict[str, str] = {}  # the experiments as handed over to the children first, then drafts not handed over
     kids = [tx.require(e["id"]) for e in tx.inc(task["id"], "part_of")]
     execs = [k for k in kids if k["kind"] == "execute"]
