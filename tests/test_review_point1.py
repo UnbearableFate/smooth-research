@@ -7,7 +7,10 @@ import json
 import flow
 from flow import ok
 from test_routes import C, S, two_directions
+from test_watch import fake, opened  # noqa: F401  (the fake herdr)
 
+from smooth_research import documents
+from smooth_research.roles import ENV_SESSION_INSTANCE
 from smooth_research.store import Store
 
 FAIL = json.dumps([{"category": "method", "severity": "high", "text": "the gate is not the metric"}])
@@ -138,6 +141,58 @@ def test_two_stages_that_assume_the_same_change_are_one_item(project, rl):
     assert "H-0003 (stage H1.1.1), H-0004 (stage H1.1.1.1)" in item.ask
 
 
+def challenged_premise(project, rl, stage: str = "H-0003") -> str:
+    """The stage assumes route b (H-0006), whose scientist then challenges it, final: returns that decision."""
+    ok(rl("link", stage, "assumes", "H-0006", who=S))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0006", "--priority", "2", "--reason", "b",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0002", who=C))
+    d = draft(rl, "H-0006", "challenged", who="scientist-H2")
+    ok(rl("decide", "--final", d, who="scientist-H2"))
+    return d
+
+
+def test_a_decision_on_a_sibling_stage_does_not_clear_a_stages_upstream_change(project, rl):
+    flow.approved(project, rl, draft=two_directions())
+    d = challenged_premise(project, rl)
+    ok(rl("hypothesis", "add", "--kind", "stage", "--parent", "H-0001", "--title", "A sibling stage", "--statement",
+          "Passed if it holds.", "--purpose", "p", who=S))  # H-0011 under the route, next to the stage that assumes H-0006
+    [item] = upstream(project)
+    ok(rl("decide", "--kind", "route", "--targets", "H-0011", "--rationale", "use two seeds", who=S))
+    assert [i.key() for i in upstream(project)] == [item.key()]  # a decision that targets only the sibling: still news
+    ok(rl("decide", "--kind", "route", "--targets", "H-0011", "--rationale", "H-0003 goes on without it",
+          "--based-on", d, who=S))
+    assert not upstream(project)  # one that cites the changed decision answers it
+
+
+def test_a_decision_that_decides_the_stage_itself_answers_its_upstream_change(project, rl):
+    flow.approved(project, rl, draft=two_directions())
+    challenged_premise(project, rl)
+    assert upstream(project)
+    ok(rl("decide", "--kind", "route", "--targets", "H-0003", "--rationale", "P1 goes on without it", who=S))
+    assert not upstream(project)
+
+
+def test_the_holder_of_a_task_on_the_stage_itself_is_told_as_well_as_the_route_scientist(project, rl):
+    flow.approved(project, rl, draft=two_directions())  # T-0001: route a; the coordinator gives stage P1 a task of its own
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0003", "--priority", "2", "--reason", "P1 alone",
+          "--envelope", "about 0.1 cpu·h", who=C))  # T-0002, released: its holder is not the route's scientist
+    ok(rl("task", "release", "T-0002", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0006", "--priority", "2", "--reason", "b",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0003", who=C))
+    with project.read() as tx:
+        own = tx.require("T-0002")["holder"]
+    assert own != S
+    ok(rl("link", "H-0003", "assumes", "H-0006", who=S))
+    d = draft(rl, "H-0006", "challenged", who="scientist-H2")
+    ok(rl("decide", "--final", d, who="scientist-H2"))
+    [mine] = upstream(project, S)
+    [theirs] = upstream(project, own)
+    assert (mine.subject, theirs.subject) == ("T-0001", "T-0002")  # one item per task and upstream decision
+    assert "H-0003 (stage H1.1.1)" in mine.ask and "H-0003 (stage H1.1.1)" in theirs.ask
+
+
 # -- finding 3: a schedule row keeps the premises ------------------------------------------------------------------------
 
 FAMILY = """\
@@ -187,7 +242,7 @@ def test_a_row_names_the_parent_and_the_premises_that_do_not_hold_and_the_route_
     assert b.kind == c.kind == "parent"  # the state is as it was
     assert "parent H-0001 is challenged, not supported (information only)" in b.text
     assert "assumes H-0001 challenged" in b.text and "assumes" not in c.text
-    assert "route decision D-0001 covers it: rl show D-0001" in b.text and "route decision D-0001" in c.text
+    assert "route decision D-0001: rl show D-0001" in b.text and "route decision D-0001" in c.text
     rb, rc = flow.row(project, b2), flow.row(project, c2)
     assert rb.kind == rc.kind == "candidate"
     assert rb.text.startswith("a candidate: schedule it")
@@ -256,16 +311,13 @@ def test_the_receipt_lists_what_the_approval_covered_a_route_decided_before_it_s
     ok(rl("decide", "--final", d, who=S))  # the route is decided before the coordinator takes the approval over
     assert flow.rows(project) == {"H-0006": "ready"}  # today's table has one row
     out = ok(rl("tree", "receive", "D-0001", who=C))
-    assert "routes D-0001 covers: 2 (1 can start now, 1 decided); 8 stage(s) under them" in out
+    assert "routes D-0001 covers: 2 (1 can start now, 1 decided); 8 stage(s)" in out
     assert "  H1 H-0001@1 A holds · decided: supported" in out
     assert "  H2 H-0006@1 B holds · tier low" in out and "can start now" in out.split("H-0006@1")[1]
     assert "H-0002" not in out  # the stages of a covered route are counted, not listed
 
 
-def test_the_receipt_of_a_stage_added_to_a_recorded_route_names_the_route(project, rl):
-    flow.tree(project, rl)  # H-0001, approved by D-0001
-    ok(rl("tree", "receive", "D-0001", who=C))
-    flow.tree(project, rl, constraints=None, draft="""\
+ONE_MORE_STAGE = """\
 why: one more gated stage for the recorded route
 hypotheses:
   - key: more
@@ -276,10 +328,29 @@ hypotheses:
     purpose: robustness
     source: docs/plan.md § Averaging
     cost: not measured
-""")
+"""
+
+
+def test_the_receipt_of_a_stage_added_to_a_recorded_route_names_the_route_and_where_the_stage_is_now(project, rl):
+    flow.tree(project, rl)  # H-0001, approved by D-0001
+    ok(rl("tree", "receive", "D-0001", who=C))
+    flow.tree(project, rl, constraints=None, draft=ONE_MORE_STAGE)  # D-0002 approves the stage H-0002@1
+    ok(rl("hypothesis", "revise", "H-0002", "--statement", "Passed if it holds with 20 seeds.", "--reason", "stricter",
+          who=S))  # before the coordinator takes the approval over: revised, then judged
+    ok(rl("decide", "--final", draft(rl, "H-0002", "challenged"), who=S))
     out = ok(rl("tree", "receive", "D-0002", who=C))
-    assert "routes D-0002 covers: 1 (1 stages of other routes)" in out
-    assert "H1.1 H-0002@1 One more gate · a stage of route H-0001" in out
+    assert "routes D-0002 covers: 0 (no route); 1 stage(s)" in out  # routes and stages counted apart
+    assert "H1.1 H-0002@1 One more gate · a stage of route H-0001 · now at @2, challenged" in out
+    assert "you schedule them" not in out  # no route in it can be scheduled
+
+
+def test_the_receipt_suggests_scheduling_only_when_a_covered_route_can_be_scheduled_now(project, rl):
+    flow.approved(project, rl)  # H-0001 has its task
+    out = ok(rl("tree", "receive", "D-0001", who=C))
+    assert "routes D-0001 covers: 1 (1 have a task)" in out and "you schedule them" not in out
+    flow.tree(project, rl, constraints=None, draft=COMPETING.replace("kind: main", "kind: competing"))  # D-0002: two
+    out = ok(rl("tree", "receive", "D-0002", who=C))  # candidates, nobody has put them off
+    assert "(2 candidates)" in out and "you schedule them" in out
 
 
 def test_a_revised_competing_candidate_is_not_covered_and_not_suggested_as_a_candidate(project, rl):
@@ -439,3 +510,138 @@ def test_the_acceptance_names_the_premises_of_a_route_that_can_start(project, rl
     assert "can start now (yours to schedule): H3 H-0011 C holds (tier low (0.1 cpu·h)) [assumes H-0006 untested]" in out
     row = flow.row(project, "H-0011")
     assert row.kind == "ready" and "can start now" in row.text and row.text.endswith("assumes H-0006 untested")
+
+
+# -- round 3, B: an approval bound through a decides edge counts, whatever the origin ----------------------------------------
+
+
+def propose(rl) -> str:
+    """The route's scientist proposes a claim of its own: H-0002, a candidate whose origin is its task, not a tree."""
+    return json.loads(ok(rl("--json", "hypothesis", "add", "--title", "Seed luck", "--statement", "s", "--purpose", "p",
+                            who=S)))["id"]
+
+
+def test_a_proposal_approved_by_the_user_and_revised_afterwards_is_not_covered_in_the_row_either(project, rl, fake,
+                                                                                                   monkeypatch):
+    flow.approved(project, rl)
+    h = propose(rl)
+    with project.read() as tx:
+        assert tx.require(h)["origin"] == "T-0001"  # no tree decision behind it
+    ok(rl("tree", "open", who=C))
+    monkeypatch.setenv(ENV_SESSION_INSTANCE, opened(project)["tree-builder"]["id"])
+    ok(rl("decide", "--kind", "route", "--targets", h, "--rationale", "test the seed claim", who=C))  # D-0002
+    ok(rl("request", "new", "--kind", "approval", "--task", "T-0001", "--stuck", "test the seed claim",
+          "--options", "approve or change", "--recommend", "approve", who=C))
+    ok(rl("request", "answer", "RQ-0002", "--by", "user", "--approve", "--text", "go ahead", who=C))
+    with project.write() as tx:
+        prep = documents.prepare(project.project, project.project.constraints_path, "constraints")
+        cons = documents.register(tx, prep, documents.PROJECT)
+    ok(rl("tree", "complete", "--request", 1, "--route", "D-0002", "--approval", "RQ-0002", "--constraints", cons,
+          who="tree-builder"))
+    row = flow.row(project, h)
+    assert row.kind == "candidate" and "route decision D-0002: rl show D-0002" in row.text  # covered at @1: as it was
+    assert f"{h}@1" in ok(rl("tree", "receive", "D-0002", who=C))
+    ok(rl("hypothesis", "revise", h, "--statement", "s, narrowed", "--reason", "narrower", who=S))
+    row = flow.row(project, h)
+    assert row.kind == "approval" and "revision 2 is not covered by the user's approval (route D-0002)" in row.text
+    assert "schedule it" not in row.text  # the receipt and the row agree: not covered
+    out = ok(rl("tree", "receive", "D-0002", who=C))
+    assert f"{h}@1 Seed luck · now at @2, not covered by this approval" in out
+    assert "(1 changed since)" in out and "you schedule them" not in out  # no route in it can start as approved
+
+
+def test_a_route_decision_without_an_approval_is_named_in_the_row_and_is_no_approval(project, rl):
+    flow.approved(project, rl)
+    h = propose(rl)
+    ok(rl("decide", "--kind", "route", "--targets", h, "--rationale", "wait for H1 to show an effect", who=C))  # D-0002
+    row = flow.row(project, h)
+    assert row.kind == "candidate" and row.text.endswith("route decision D-0002: rl show D-0002")
+    assert "approval" not in row.text and "RQ-" not in row.text and "covers" not in row.text
+    assert flow.rows(project)[h] == "candidate"  # nothing was added to hold it back
+    ok(rl("hypothesis", "revise", h, "--statement", "s, narrowed", "--reason", "narrower", who=S))
+    assert "route decision" not in flow.row(project, h).text  # D-0002 decides revision 1, not this one
+    assert flow.row(project, "H-0001").kind == "task"
+
+
+# -- round 3, E: what stands is the decision finalized last -------------------------------------------------------------------
+
+
+def test_the_research_page_and_the_paused_row_read_the_decision_finalized_last(project, rl):
+    flow.tree(project, rl, draft=two_directions())  # H-0001 route a with stage H-0002 (P0); H-0006 route b
+    challenged, supported = draft(rl, "H-0002", "challenged"), draft(rl, "H-0002", "supported")
+    ok(rl("decide", "--final", supported, who=S))
+    ok(rl("decide", "--final", challenged, who=S))  # the lower number is finalized last: it stands
+    from smooth_research import page
+    nodes = page.render(project)
+    assert f"{challenged}：challenged" in nodes and f"{supported}：supported" not in nodes
+    # a route paused twice: the reason shown is the second, not the first
+    stops = []
+    for why in ("wait for the dataset", "wait for the GPU budget"):
+        d = json.loads(ok(rl("--json", "decide", "--kind", "stop", "--targets", "H-0006", "--status", "paused",
+                             "--rationale", why, who=S)))["id"]
+        ok(rl("decide", "--final", d, who=S))
+        stops.append(d)
+    row = flow.row(project, "H-0006")
+    assert row.kind == "paused" and f"paused by {stops[1]}: wait for the GPU budget" in row.text
+    assert stops[0] not in row.text
+
+
+# -- round 3, F: rl hypothesis flag on a stage ------------------------------------------------------------------------------
+
+
+def test_flagging_a_stage_stores_the_doubt_keeps_it_active_and_asks_the_user_nothing(project, rl):
+    flow.tree(project, rl, draft=two_directions())
+    out = ok(rl("hypothesis", "flag", "H-0002", "--lack", "feasibility", "--basis", "needs 4 GPUs", "--options",
+                "narrow | drop", who=S))
+    assert "a doubt usually goes on the route; kept on the stage" in out and "stays active" in out
+    with project.read() as tx:
+        stage = tx.require("H-0002")
+    assert stage["disposition"] == "active" and stage["flag"]["lack"] == "feasibility"
+    assert stage["flag"]["basis"] == "needs 4 GPUs" and not stage["flag"].get("settled")
+    assert flow.types(project, "user") == [] and flow.rows(project) == {"H-0001": "ready", "H-0006": "ready"}
+    ok(rl("hypothesis", "flag", "H-0006", "--lack", "novelty", "--basis", "a paper says so", "--options", "drop | go",
+          who=S))  # a route: as ever, a candidate until the user decides
+    assert flow.types(project, "user") == ["candidate-doubt"] and flow.rows(project)["H-0006"] == "doubt"
+
+
+# -- round 3, G: a conclusion review names what the draft decides first ----------------------------------------------------
+
+
+def test_a_conclusion_review_of_a_stage_draft_names_the_stage_before_the_routes_own_draft(project, rl):
+    flow.approved(project, rl, draft=two_directions())
+    route_draft = draft(rl, "H-0001", "supported")  # the route's own draft, in the same task
+    stage_draft = draft(rl, "H-0002", "challenged")
+    rv = ask_review(rl, stage_draft)  # only the stage's draft goes to review
+    material = ok(rl("pack", who=f"reviewer-{rv}")).split("## Material")[1]
+    own = material.index(f"decides H-0002@1: H1.1 [active/untested stage] P0 of a · stage of route H-0001")
+    assert own < material.index("context, the task's own hypotheses") and own < material.index("H-0001 by ")
+    assert "decides H-0001" not in material  # the route is context only: the draft does not decide it
+    first = material.splitlines()
+    assert stage_draft in first[1] and "decides H-0002@1" in first[2]  # the draft, then what it decides
+    assert route_draft in material  # the route's draft is still there as the task's context
+
+
+# -- round 3, H: a hypothesis task on a stage takes its route's envelope ---------------------------------------------------
+
+
+def test_a_hypothesis_task_on_a_stage_takes_the_envelope_of_its_routes_tier_and_warns(project, rl):
+    flow.tree(project, rl, draft=two_directions())  # route a (H-0001) is tier low; its stage P0 is H-0002
+    ok(rl("tree", "receive", "D-0001", who=C))
+    out = ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0002", "--priority", "1", "--reason",
+                "P0 first", who=C))  # no --envelope
+    assert "envelope from route H-0001's tier: 0.1 cpu·h (tier low of H1, from docs/constraints.md)" in out
+    assert "H-0002 is a stage of H1's route (H-0001): its scientist tests it under that route's task" in out
+    with project.read() as tx:
+        assert tx.require("T-0001")["envelope"] == "0.1 cpu·h"
+
+
+def test_a_stage_whose_route_has_no_tier_names_the_route_and_the_explicit_envelope(project, rl):
+    notier = two_directions().replace("    tier: low\n", "", 1)  # route a has no tier
+    flow.tree(project, rl, draft=notier)
+    ok(rl("tree", "receive", "D-0001", who=C))
+    code, _, err = rl("task", "create", "--kind", "hypothesis", "--targets", "H-0002", "--priority", "1", "--reason", "x",
+                      who=C)
+    assert code == 1 and "H-0002 is a stage of route H-0001: H1's tier is undecided" in err
+    assert "or give --envelope" in err and "revise H-0002" not in err  # not a tier for the stage
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0002", "--priority", "1", "--reason", "x",
+          "--envelope", "about 0.1 cpu·h", who=C))  # the explicit form still works

@@ -637,19 +637,20 @@ def approved_ask(ask: dict) -> bool:
 
 
 def approval_for(tx: Tx, hyp: dict, asks: list[dict]) -> tuple[str | None, dict | None]:
-    """The origin identifies a tree route. A user's approval follows its own decides edges."""
+    """(the route decision a hypothesis is under, the user's approval of its current revision or None). A route decision
+    with an approved ask that decides the hypothesis at some revision puts it under that approval, whatever its origin
+    (a scientist's proposal approved later counts); the approval covers the current revision only when that edge carries
+    it. A hypothesis no approved route decision decides keeps its origin's route (a tree hypothesis: no approval of this
+    revision), or none (a proposal needs no approval)."""
+    approvals = {a["decision_id"]: a for a in asks if approved_ask(a) and a.get("decision_id")}
+    matched = [(approvals[e["id"]], e["id"], e.get("revision") == hyp["revision"]) for e in tx.inc(hyp["id"], "decides")
+               if e["id"] in approvals and tx.require(e["id"], "Decision")["kind"] == "route"]
+    if matched:
+        ask, route, covers = max(matched, key=lambda m: (m[2], m[0].get("answered_at") or "", m[0]["id"]))
+        return route, ask if covers else None
     origin = hyp.get("origin")
     d = tx.get(origin) if origin and origin.startswith("D-") else None
-    if not d or d["kind"] != "route":
-        return None, None
-    approvals = {a["decision_id"]: a for a in asks if approved_ask(a) and a.get("decision_id")}
-    matched = [(approvals[e["id"]], e["id"]) for e in tx.inc(hyp["id"], "decides")
-               if e.get("revision") == hyp["revision"] and e["id"] in approvals
-               and tx.require(e["id"], "Decision")["kind"] == "route"]
-    if not matched:
-        return origin, None
-    ask, route = max(matched, key=lambda match: (match[0].get("answered_at") or "", match[0]["id"]))
-    return route, ask
+    return (origin, None) if d and d["kind"] == "route" else (None, None)
 
 
 # -- the schedule table -----------------------------------------------------------------------------------------
@@ -683,10 +684,11 @@ def schedule_rows(tx: Tx, project: Project) -> list[Row]:
     the user has not decided; a revision the user's approval does not cover (so no such revision is ever suggested as a
     candidate); a candidate; a tier not given; a parent not supported (information only: the coordinator may schedule
     it all the same); else it can start now. Whatever the state, the row also names the parent and the premises
-    (assumes) that are not supported, with their states, and the route decision that covers its revision: the
-    scientific preconditions the coordinator schedules by (review point 1, finding 3). Pure: it reads the records and
+    (assumes) that are not supported, with their states, and the route decisions that decide its current revision
+    (with or without a user's approval bound to them): the scientific preconditions the coordinator schedules by
+    (review point 1, finding 3). Pure: it reads the records and
     decides nothing (nothing here is a to-do item: the table is shown where the coordinator schedules)."""
-    from .research import STAGE, open_stages, parent_of, stages_of
+    from .research import STAGE, last_final, open_stages, parent_of, stages_of
     from .schema import TASK_DONE
     from .usage_view import task_usage_short
     tiers, asks = constraint_tiers(project), tx.all("Ask")
@@ -715,8 +717,7 @@ def schedule_rows(tx: Tx, project: Project) -> list[Row]:
         elif h.get("defer_reason"):
             kind, text = "deferred", f"not now: {h['defer_reason']}"
         elif h["disposition"] == "paused":
-            stop = next((d for e in tx.inc(hid, "decides") if (d := tx.require(e["id"], "Decision"))["kind"] == "stop"
-                         and d["state"] == "final" and d.get("disposition_set") == "paused"), None)
+            stop = last_final(tx, hid, ("stop",), lambda d: d.get("disposition_set") == "paused")  # the last one
             kind, text = "paused", "paused" + (f" by {stop['id']}: {stop['rationale'][:80]}" if stop else "")
         elif h["disposition"] == "candidate" and flag and not flag.get("settled"):
             kind, text = "doubt", (f"a {flag.get('lack')} doubt the user decides: rl hypothesis keep|drop {hid} "
@@ -736,8 +737,12 @@ def schedule_rows(tx: Tx, project: Project) -> list[Row]:
             and kind != "parent" else []
         premises += [f"assumes {e['id']} {_standing(tx, e['id'])}" for e in tx.out(hid, "assumes")
                      if tx.require(e["id"])["evidence_status"] != "supported"]
+        named = route if kind in ("ready", "approval") else None  # (the state's text names it already)
+        covering = [e["id"] for e in tx.inc(hid, "decides") if e.get("revision") == h["revision"] and e["id"] != named
+                    and tx.require(e["id"], "Decision")["kind"] == "route"]
         text += (" · " + "; ".join(premises) if premises else "") + (
-            f" · route decision {route} covers it: rl show {route}" if approval and kind != "ready" else "")
+            f" · route decision{'s' if len(covering) > 1 else ''} {', '.join(covering)}: rl show {covering[0]}"
+            if covering else "")
         shown = f"{tier} ({tiers[tier]})" if tier in tiers else tier
         rows.append(Row(hid, h.get("label") or hid, h["title"], shown, kind, text,
                         open_tasks[hid][0]["id"] if kind == "task" else "", "; ".join(premises)))
@@ -758,7 +763,7 @@ def schedule_counts(kinds: list[str]) -> str:
     names = {"task": "have a task", "deferred": "deferred", "paused": "paused", "doubt": "wait on a doubt",
              "approval": "wait on approval", "candidate": "candidates", "tier": "need a tier",
              "parent": "under a parent not supported", "ready": "can start now", "decided": "decided",
-             "retired": "retired", "changed": "changed since", "stage": "stages of other routes"}
+             "retired": "retired", "changed": "changed since"}
     return ", ".join(f"{n} {names[k]}" for k in names if (n := kinds.count(k)))
 
 
@@ -940,24 +945,28 @@ def receive(store: Store, actor: Actor | None, route: str) -> dict:
 
 def received_schedule(tx: Tx, project: Project, route: str) -> list[str]:
     """What an approval covered, each hypothesis as H@revision with where it stands now: its row of the schedule
-    table; decided; a stage of a route; or revised since, so no longer covered. Then the count by where they stand,
-    the routes that can start now among them, and whether rl compute repo is still due: the coordinator schedules from
-    this (it is no to-do item; design 2026-12-07, 3.2). The stages of a covered route are counted, not listed."""
+    table; decided; revised since, so no longer covered; or, for a stage of a route this approval does not cover, its
+    route and its state now. Then the routes and the stages counted apart, the routes by where they stand, the command
+    to schedule them when one of them can be scheduled now, and whether rl compute repo is still due: the coordinator
+    schedules from this (it is no to-do item; design 2026-12-07, 3.2). The stages of a covered route are counted, not
+    listed."""
     from .research import STAGE, route_of
     table = {r.id: r for r in schedule_rows(tx, project)}
     edges = [(tx.require(e["id"], "Hypothesis"), e.get("revision")) for e in tx.out(route, "decides")
              if e["label"] == "Hypothesis"]
     covered = {h["id"] for h, _ in edges}
-    kinds, lines, folded = [], [], 0
+    kinds, lines, stages = [], [], 0
     for h, rev in edges:
         at = f"@{rev}" if rev is not None else ""
         if h.get("kind") == STAGE:  # a stage needs no approval of its own
+            stages += 1
             top = route_of(tx, h["id"])
-            if top in covered:
-                folded += 1
-                continue
-            kind, where = "stage", f"a stage of route {top}" if top else "a stage"
-        elif rev is not None and rev != h["revision"]:
+            if top not in covered:
+                state = h["evidence_status"] if h["evidence_status"] != "untested" else h["disposition"]
+                lines.append(f"  {h.get('label') or h['id']} {h['id']}{at} {h['title']} · a stage of route "
+                             f"{top or '(none above it)'} · now at @{h['revision']}, {state}")
+            continue
+        if rev is not None and rev != h["revision"]:
             kind, where = "changed", f"now at @{h['revision']}, not covered by this approval"
         elif h["id"] in table:
             kinds.append(table[h["id"]].kind)
@@ -969,10 +978,9 @@ def received_schedule(tx: Tx, project: Project, route: str) -> list[str]:
             kind, where = "retired", h["disposition"]
         kinds.append(kind)
         lines.append(f"  {h.get('label') or h['id']} {h['id']}{at} {h['title']} · {where}")
-    out = [f"routes {route} covers: {len(kinds)}" + (f" ({schedule_counts(kinds)})" if kinds else " (none is waiting "
-                                                                                                "to be scheduled)")
-           + (f"; {folded} stage(s) under them" if folded else "")]
-    if any(r.id in covered for r in table.values()):
+    out = [f"routes {route} covers: {len(kinds)}" + (f" ({schedule_counts(kinds)})" if kinds else " (no route)")
+           + (f"; {stages} stage(s)" if stages else "")]
+    if any(k in ("ready", "candidate", "tier", "parent") for k in kinds):  # one that can be scheduled now
         out.append("you schedule them: rl task create --kind hypothesis --targets H-x --priority N --reason ..; "
                    "rl task release T-x")
     out += lines

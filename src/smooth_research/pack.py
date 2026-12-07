@@ -19,7 +19,8 @@ from . import documents, gitops, inbox, labels, refs
 from .cards import LIMITS as CARD_LIMITS, bug_reports_line, card
 from .flags import line as flagline, open_flags
 from .project import constraint_tiers
-from .research import STAGE, brief, parent_of, route_of, stages_of, task_design, task_experiment, tree_lines
+from .research import (STAGE, brief, last_final, parent_of, route_of, stages_of, task_design, task_experiment,
+                       tree_lines)
 from .reviews import blocking, open_issues, open_notes, per_round, round_ended, target_text, task_rounds
 from .roles import Actor, parse, task_of
 from .runs import attempt_status, executing
@@ -420,11 +421,7 @@ def _gate_lines(tx: Tx, exp_id: str) -> list[str]:
                 break
             before = parent_of(tx, before)
         if found:
-            # its state and its decision from the one verdict finalized last (event order), not the highest number
-            verdicts = [d for x in tx.inc(found["id"], "decides") if (d := tx.require(x["id"], "Decision"))["kind"]
-                        == "verdict" and d["state"] == "final"]
-            last = max(verdicts, key=lambda d: (max((v["seq"] for v in tx.events("decision", d["id"])), default=0),
-                                                d.get("final_at") or "", d["id"]), default=None)
+            last = last_final(tx, found["id"], ("verdict",))  # its state and its decision: the one finalized last
             out.append(f"the nearest stage before it with a verdict: {labels.name(found)} ({found['id']}) "
                        f"{(last or {}).get('evidence_status_set') or found['evidence_status']}"
                        + (f", {last['id']}" if last else ""))
@@ -719,7 +716,14 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
         from .research import broken_basis
         from .reviews import earlier_round, finding_target, open_findings
         d = tx.require(r["target_id"], "Decision")
-        keep = [brief(d)[:300], f"did: {str(d.get('did'))[:300]}", f"means: {str(d.get('means'))[:300]}"]
+        # what the draft decides comes first (a task holds drafts on its route and on its stages: the task's own
+        # hypotheses are context, below)
+        decided = [(tx.require(e["id"], "Hypothesis"), e.get("revision")) for e in tx.out(d["id"], "decides")
+                   if e["label"] == "Hypothesis"]
+        keep = [brief(d)[:300]] + [f"decides {h['id']}@{rev if rev is not None else h['revision']}: {brief(h)[:200]}"
+                                   + (f" · stage of route {route_of(tx, h['id'])}" if h.get("kind") == STAGE else "")
+                                   for h, rev in decided]
+        keep += [f"did: {str(d.get('did'))[:300]}", f"means: {str(d.get('means'))[:300]}"]
         useful = [f"supports: {d.get('supports')} · challenges: {d.get('challenges')}"]
         broken = broken_basis(tx, d)
         if broken:
@@ -728,6 +732,7 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
         useful += ["evidence " + brief(tx.require(ev))[:200] for ev in (d.get("supports") or []) + (d.get("challenges") or [])]
         task = tx.get(d.get("task_id") or "")
         if task:
+            useful += ["context, the task's own hypotheses and their decisions (not necessarily this draft):"]
             useful += hypothesis_lines(tx, task)
             for e in tx.inc(task["id"], "part_of"):
                 exp = task_design(tx, e["id"])

@@ -86,7 +86,7 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
     fl = _check(actor, *(("coordinator",) if kind in ("hypothesis", "phase") else ("scientist",) if kind == "execute"
                          else ("coordinator", "scientist")), what=f"making a {kind} task")
     coordinators = kind in ("hypothesis", "phase") or (kind == "prep" and actor.role == "coordinator")
-    tier_note = ""
+    tier_note, via = "", None
     card = ("a hypothesis task card has four items: --targets H-x, --priority N, --envelope \"about 4 MIG·h\" (by "
             "default the tier ceiling in docs/constraints.md of its one hypothesis), --reason \"<why here>\"")
     if kind == "hypothesis" and (not targets or priority is None or not reason
@@ -126,9 +126,14 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
                 raise RLError("INVALID", "--title is needed (a hypothesis task takes its hypothesis's title)")
             title = ("Test " if kind == "hypothesis" else "") + "; ".join(named)
         if kind == "hypothesis" and not envelope:  # read in this transaction: a tier revised meanwhile counts
-            envelope, tier_note = tier_envelope(tx, store.project, targets[0])
+            first = tx.require(targets[0], "Hypothesis")
+            from .research import route_of
+            route = route_of(tx, first["id"]) if first.get("kind") == "stage" else None  # a stage has no tier
+            envelope, tier_note = tier_envelope(tx, store.project, route or targets[0])
             if not envelope:
-                raise RLError("INVALID", f"{card}; {tier_note}")
+                raise RLError("INVALID", f"{card}; " + (f"{first['id']} is a stage of route {route}: " if route else "")
+                              + tier_note)
+            via = route
         tid = tx.next_id("Task")
         deps = [tx.require(d, "Task") for d in depends_on]
         waiting = [d["id"] for d in deps if d["state"] not in ("accepted", "cancelled")]
@@ -163,9 +168,12 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
     waits = "" if coordinators or held else \
         f"; it waits on {', '.join(waiting)}: rl task dispatch {tid} hands it to its researcher, whose session " \
         f"opens when they are accepted; rl task claim {tid} starts its branch now (merge the mainline later)"
-    return _submodules(store, _result(tid, f"{tid} {kind} {task['state']}: {title}{where}{waits}"
-                       + (f"; envelope {envelope} ({tier_note})" if tier_note and kind == "hypothesis" else ""), fl,
-                       warnings=warnings), tid)
+    given = ""
+    if tier_note and kind == "hypothesis":  # the envelope came from a tier: of the hypothesis, or of a stage's route
+        given = f"; envelope from route {via}'s tier: {envelope} ({tier_note})" if via else \
+            f"; envelope {envelope} ({tier_note})"
+    return _submodules(store, _result(tid, f"{tid} {kind} {task['state']}: {title}{where}{waits}{given}", fl,
+                                      warnings=warnings), tid)
 
 
 def tier_envelope(tx: Tx, project, target: str) -> tuple[str | None, str]:

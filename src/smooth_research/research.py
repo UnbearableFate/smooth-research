@@ -324,16 +324,21 @@ def revise_hypothesis(store: Store, actor: Actor, hid: str, reason: str, stateme
 
 def flag_hypothesis(store: Store, actor: Actor, hid: str, lack: str, basis: str, options: str) -> dict:
     """A hypothesis whose novelty or feasibility falls short (its `flag`, a doubt for the user, not a process flag);
-    it stays a candidate until the user decides (4.8)."""
+    it stays a candidate until the user decides (4.8). A stage is its scientist's own step: its doubt is stored, and
+    it keeps its disposition (the tree draft does the same); nobody is asked."""
     fl = _flags(actor, "scientist", "coordinator", what="flagging a hypothesis")
     if lack not in ("novelty", "feasibility"):
         raise RLError("INVALID", "--lack is novelty or feasibility")
     with store.write() as tx:
         h = tx.require(hid, "Hypothesis")
+        stage = h.get("kind") == STAGE
         tx.update(hid, {"flag": {"lack": lack, "basis": basis, "options": options, "by": actor.name},
-                        "disposition": "candidate" if h["disposition"] == "active" else h["disposition"]})
+                        "disposition": "candidate" if h["disposition"] == "active" and not stage else h["disposition"]})
         fl.write(tx, hid)
         tx.event("hypothesis.flagged", hid, f"{lack}: {basis}")
+    if stage:
+        return _result(hid, f"{hid} flagged ({lack}); the stage stays {h['disposition']}", fl,
+                       warnings=["a doubt usually goes on the route; kept on the stage"])
     return _result(hid, f"{hid} flagged ({lack}); it stays a candidate until the user decides", fl)
 
 
@@ -818,6 +823,16 @@ def children(tx: Tx, hid: str) -> list[dict]:
 def parent_of(tx: Tx, hid: str) -> str | None:
     found = [e["id"] for e in tx.out(hid, "derived_from") if e.get("primary")]
     return found[0] if found else None
+
+
+def last_final(tx: Tx, hid: str, kinds: tuple[str, ...] = ("verdict", "stop"), keep=None) -> dict | None:
+    """The final decision of one of these kinds on a hypothesis that was finalized last (what stands): by where its
+    `decision` event is in the log, then final_at, then id; keep says which decisions count (a stop that paused, say).
+    Not the highest number: a draft written later can be finalized earlier."""
+    found = [d for e in tx.inc(hid, "decides") if (d := tx.require(e["id"], "Decision"))["kind"] in kinds
+             and d["state"] == "final" and (keep is None or keep(d))]
+    return max(found, key=lambda d: (max((v["seq"] for v in tx.events("decision", d["id"])), default=0),
+                                     d.get("final_at") or "", d["id"]), default=None)
 
 
 def route_of(tx: Tx, hid: str) -> str | None:

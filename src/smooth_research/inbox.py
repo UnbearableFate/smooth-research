@@ -966,8 +966,10 @@ class Rules:
 
     def upstream(self) -> None:
         """A final decision changed a hypothesis that an undecided one assumes (4.7). A stage is tested under its route's
-        task: that task's holder is told, with the stage named (review point 1, finding 2). One change is told once to
-        a task, whichever of its stages assume it."""
+        task, or under a task of its own that targets it: the holders of both are told, with the stage named (review
+        point 1, finding 2). One change is told once to a task, whichever of its stages assume it. A stage's item is
+        handled by a later decision of the task that decides the stage or its route, or cites the changed decision: a
+        decision on a sibling stage is no answer to it."""
         finals = [d for d in self.decisions if d["state"] == "final" and d["kind"] in ("verdict", "stop")]
         found: dict[tuple[str, str], tuple[dict, dict, list[tuple[dict, str]]]] = {}
         for d in finals:
@@ -979,13 +981,12 @@ class Rules:
                         continue
                     stage = h.get("kind") == STAGE
                     route = route_of(self.tx, h["id"]) if stage else h["id"]
-                    for t in self.hyp_tasks(route) if route else []:
+                    own = self.hyp_tasks(h["id"]) if stage else []  # a task that targets the stage itself
+                    for t in own + [x for x in self.hyp_tasks(route) if x not in own] if route else own:
                         if t["state"] != "active" or not t.get("holder") or (stage and d.get("task_id") == t["id"]):
                             continue  # (a stage assuming another stage of the route: its scientist made that decision)
-                        # a decision of the task since: for a stage, a route decision (another stage's verdict is no
-                        # answer to this one)
                         later = [x for x in self.decisions if x.get("task_id") == t["id"] and x["created_at"] >= since
-                                 and (not stage or x["kind"] == "route")]
+                                 and (not stage or self.answers(x, {h["id"], route}, d["id"]))]
                         if not later:
                             found.setdefault((t["id"], d["id"]), (t, d, []))[2].append((h, e["id"]))
         for t, d, hits in found.values():
@@ -993,11 +994,17 @@ class Rules:
             staged = [f"{h['id']} (stage {h['label']})" for h, _ in hits if h.get("kind") == STAGE]
             self.add(type="upstream-changed", to=t["holder"], subject=t["id"], cmd="rl decide --kind route|stop ..",
                      ask=f"{changed} changed ({d['id']}): " + (
-                         f"{', '.join(staged)} of your route assume(s) it: continue, change the design, retire the "
-                         "stage or stop" if staged else "continue, change the design or stop"),
+                         f"{', '.join(staged)} assume(s) it: continue, change the design, retire the stage or stop"
+                         if staged else "continue, change the design or stop"),
                      since=d.get("final_at") or now_utc(), frm="cli",
                      note="; ".join(f"{h['id']} assumes {e}" for h, e in hits),
                      extra={"rev": d["id"]})  # each decision that changed it is news (C1)
+
+    def answers(self, x: dict, nodes: set[str], upstream: str) -> bool:
+        """Whether a decision answers a change of the upstream decision for these hypotheses: it decides one of them, or
+        cites the upstream decision."""
+        return bool(self.draft_targets(x["id"]) & nodes) or any(e["id"] == upstream
+                                                                 for e in self.tx.out(x["id"], "based_on"))
 
     def usage(self) -> None:
         """Envelope lines (design 2026-12-01, C1): the item is about one crossing of a line, the instance being the

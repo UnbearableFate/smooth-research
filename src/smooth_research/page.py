@@ -22,7 +22,7 @@ from importlib import resources
 
 from . import gitops, inbox, tree
 from .project import agents_value
-from .research import children, parent_of
+from .research import children, last_final, parent_of
 from .runs import executing
 from .schema import TASK_DONE
 from .store import Store, Tx
@@ -111,6 +111,7 @@ def collect(store: Store) -> dict:
         running = {eid: any(executing(a) for a in atts) for eid, atts in attempts_of.items()}  # with an executor (C2)
         prepared = {eid: any(a["execution_state"] == "prepared" for a in atts) for eid, atts in attempts_of.items()}
         asks = tx.all("Ask")
+        standing = {hid: last_final(tx, hid) for hid in hyps}  # the verdict or stop that stands for each hypothesis
     return locals()
 
 
@@ -209,10 +210,8 @@ def render(store: Store) -> str:
     lines = [{"key": f"l{i}", "name": f"{hyps[r].get('label')} {hyps[r]['title']}",
               "desc": hyps[r].get("purpose") or "", "tree": [item(r)]} for i, r in enumerate(sorted(roots))]
     nodes = {}
-    final = {d["id"]: d for d in c["decisions"] if d["state"] == "final"}
     for hid, h in hyps.items():
-        dec = next((d for d in reversed(list(final.values())) if hid in c["decided"].get(d["id"], [])
-                    and d["kind"] in ("verdict", "stop")), None)
+        dec = c["standing"][hid]
         cost = "; ".join(f"{c['usage'][t['id']]}" for t in tasks if t["kind"] == "hypothesis"
                          and hid in c["targets"][t["id"]])
         nodes[hid] = {"kind": "H", "title": f"{h.get('label')} {h['title']}" + ("（阶段）" if h.get("kind") == "stage" else ""),
