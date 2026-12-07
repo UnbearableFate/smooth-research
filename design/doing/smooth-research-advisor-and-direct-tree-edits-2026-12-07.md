@@ -1,0 +1,152 @@
+# 顾问的证据综合，以及用户和科学家直接对话时的假说树修改
+
+2026-12-07 · 设计提案，待用户确认
+
+**结论。** 两种工作流都不给顾问写树的权限。它们只把“谁提出”和“谁记录”之间的交接写明确。
+
+- **顾问。** 读用户指定的几条（或全部）主假说的正反证据，解释为什么有的实验成功、有的失败，提出新的 stage 和新的主假说，写进咨询答复，但不改假说树。
+  - 在测路线的 stage 建议，直接交给那条路线的科学家。
+  - 新的主假说，连同尚未开测路线的 stage，交给建树者。用户在建树者那里批准后记录，协调者照常排程。
+- **科学家。** 用户在科学家窗格里谈出来的东西，科学家可以直接记：自己路线的 stage（现在就可以），以及凭用户原话修改自己路线尚未判定的陈述和档位。新的主假说不由科学家记成已批准：用户要测就交给建树者，只是想法就记成候选。
+
+## 1. 现在的做法
+
+| 环节 | 现在的行为 | 位置 |
+| --- | --- | --- |
+| 顾问 | 一次只答一个咨询。`rl advise ask` 只收一个问题；材料是提问者任务的目标和决定，没有证据清单。卡的上限是 2,000 字，正文预算 6,000 字。答复后，提问者收到一条 advice 条目，直到它记下基于该咨询的决定 | `src/smooth_research/reviews.py:871`、`src/smooth_research/pack.py:1197`、`src/smooth_research/inbox.py:820`、`src/smooth_research/cards.py:185` |
+| 建树者 | 从文档和用户原话起草 `research/tree-draft/tree.yaml`，用 `rl tree check` 检查。用户批准后，`rl tree record --approval` 一次记下假说、一个路线决定和用户的批准；协调者收到 tree-approval 交接后排程。草稿条目的 `parent` 可以是已记录的假说，所以增补几个节点只需写增补的条目 | `src/smooth_research/tree.py:30`、`src/smooth_research/tree.py:1008` |
+| 打开建树者 | `rl tree open --from <文档> --note "<用户原话>"` 任何会话都能运行。它记下是谁转达的原话，并入当前打开的请求 | `src/smooth_research/tree.py:177` |
+| 科学家改树 | `rl hypothesis add --kind stage` 立即生效，由路线预算覆盖。不带 stage 的 add 记成候选，进协调者的排程表。`rl hypothesis revise` 只改尚未判定的陈述，改了科学内容会告诉协调者 | `src/smooth_research/research.py:234`、`src/smooth_research/research.py:299`、`src/smooth_research/tree.py:684` |
+| 和用户对话 | 公共卡写的是：只有协调者和用户对话，建树者只和用户谈树稿；其他角色把问题写进记录，不在窗格里等 | `src/smooth_research/cards.py:18` |
+
+## 2. 谁决定树上的哪一部分
+
+| 节点 | 谁决定 | 谁写进记录 |
+| --- | --- | --- |
+| 主假说（路线）的范围和档位 | 用户 | 建树者在用户批准后用 `rl tree record` 记；科学家和协调者可以记成候选 |
+| 在测路线（假说任务还开着）的 stage | 该路线的科学家 | 该科学家 |
+| 尚未开测路线的 stage | 用户，随主假说一起批准 | 建树者 |
+| 顾问的建议 | 没人需要决定，它只是建议 | 顾问写进咨询答复 |
+
+顾问不直接改树，理由有四条：
+
+1. **归属。** stage 归路线的科学家，主假说的范围和预算归用户批准。顾问写进树里，就替他们做了决定。
+2. **建议和采纳分开记。** 顾问的价值在于独立判断。采纳由负责人记录：AD-x → 基于它的决定 D-y → `motivated_by D-y` 的新假说。一个假说为什么存在，可以一路查回证据。
+3. **顾问不跟进。** 它答完一次咨询就收尾，之后不负责它写进去的节点。
+4. **建树者有整树检查。** 建树者检查格式和挂接位置，用文献检索判断新颖性，对照约束里的档位。用户的批准以标准形式记下，协调者随后收到交接去排程。
+
+## 3. 工作流一：顾问的证据综合
+
+### 3.1 提问
+
+- 命令：`rl advise ask --question "<用户原话>" --routes H-0001,H-0003`，或 `--routes all`。
+  - 用户在协调者窗格里提出，由协调者运行。
+  - 科学家不带 `--routes` 时，范围默认是它自己的路线。
+- 咨询记录（Ticket）加一个可选字段 `routes`，存主假说编号的列表。记录格式升到 12，迁移不补值：旧咨询没有范围，照旧处理。
+
+### 3.2 顾问拿到的材料
+
+pack 按范围内的每条路线列出：
+
+- 路线行：标签、陈述、档位、当前判定和理由摘要；
+- 各 stage 的门槛和判定，以及已退役的 stage 和停止理由；
+- 证据：EV 编号、级别、支持或挑战哪个节点、摘要、来源结果的编号；
+- 实验的问题和封存修订（E-x@rev）。
+
+路线行和判定行必留。证据行可以折叠，裁剪说明列出编号，用 `rl show` 取回。
+
+顾问的正文预算从 6,000 字提到 12,000 字，和科学家、建树者相同。顾问会话只为一次咨询打开，加大的预算只影响这一个会话。
+
+### 3.3 顾问卡（新文本）
+
+```
+# Role: advisor
+You answer one consultation. You advise: you record no hypothesis, decision or task and edit no code.
+- A consultation on routes (your pack lists their evidence): explain from the records why tests passed or failed,
+  each claim with its ids (EV-x, RES-x, D-x), and keep what the evidence shows apart from what you infer. Then
+  propose stages under these routes (statement = the gate, purpose, cost, the evidence behind it, what it decides);
+  main hypotheses on the same basis from another angle, after naming the choices the evidence rules out (parent:
+  the shared basis); and the stages or candidates the evidence retires.
+- Write each proposal with the fields of a tree draft entry (key, kind, title, statement, purpose, parent, cost,
+  tier) and its basis ids: the tree builder and the scientists take them from there.
+- Any other consultation: assess the state and the evidence, name the bottleneck, propose at most three
+  mechanism-distinct routes; you may challenge the asker's reading.
+- The user may talk to you in your pane; answer there. When they want main hypotheses taken forward: `rl tree open
+  --from <your answer> --note "<their words>"`.
+- Write your answer to a file (research/work/advice-AD-x.md), then `rl advise answer AD-x --doc <file>`.
+```
+
+卡的上限从 2,000 字提到 3,000 字。答复记下后用户还有新问题，就开一次新咨询。
+
+### 3.4 谁接手
+
+- **在测路线的 stage 建议：交给该路线的科学家。**
+  - 答复记下后，范围内每条假说任务还开着的路线，其科学家收到一条 advice 交接。这是新增的；现在只有提问者收到。
+  - 科学家记一个基于 AD-x 的路线决定：`rl decide --kind route --targets H-x --based-on AD-x ..`，写明采纳哪些、不采纳哪些、为什么。
+  - 采纳的 stage 用 `rl hypothesis add --kind stage .. --motivated-by D-y` 加上。
+  - 这条交接在科学家记下基于 AD-x 的决定后消失，和提问者现在的规则相同。
+- **新的主假说、尚未开测路线的 stage、退役某条路线的建议：由用户决定。**
+  - 协调者收到 advice 条目后向用户说明。用户要推进的部分，协调者运行 `rl tree open --from <答复文档> --note "<用户原话>"`。
+  - 用户在顾问窗格里说要推进时，顾问自己运行这条命令。
+  - 建树者只起草用户要的条目，挂在已记录的节点下。用户批准后记录，协调者照常收到 tree-approval 去排程。
+- **证据已排除的在测路线 stage：** 仍由该路线的科学家决定是否退役（现有的 `rl decide --kind stop`）。
+
+## 4. 工作流二：用户直接和科学家对话
+
+### 4.1 公共卡
+
+把“Only the coordinator talks with the user, and the tree builder about the tree draft. Others put questions into records and do not wait in their pane.”换成：
+
+```
+- The user may talk to you in your pane: answer there, and record what they decide with their words ("the user:
+  .."). Questions you have for them go into records (the coordinator asks them); do not wait in your pane.
+```
+
+### 4.2 科学家可以直接记的
+
+| 用户在对话中定下的 | 科学家怎么记 | 现有还是新增 |
+| --- | --- | --- |
+| 自己路线的 stage：新增、修改未判定的、退役 | `rl hypothesis add --kind stage ..`、`rl hypothesis revise ..`、`rl decide --kind stop ..`，原话写进 `--reason` 或理由 | 现有权限；卡上写明原话怎么记 |
+| 自己路线尚未判定的陈述或范围 | `rl hypothesis revise H-x --statement .. --reason "the user: .."`，协调者会被告知 | 现有行为 |
+| 自己路线的档位 | `rl hypothesis revise H-x --tier .. --reason "the user: .."` | 现有做法 |
+| 新的主假说，用户要测 | 写一页说明（陈述、目的、挂在哪个已记录节点下、成本、依据），运行 `rl tree open --from <说明> --note "<用户原话>"`，请用户到建树者的标签页批准 | 卡上新增 |
+| 新的主假说，只是想法 | `rl hypothesis add --parent H-x ..`，记成候选，进协调者的排程表 | 现有 |
+| 其他路线的 stage | 转给那条路线的科学家：`rl question --to scientist-Hy --on H-y --text "the user: .."` | 卡上新增 |
+
+已判定的假说不改陈述（现有规则）；要换说法，就提一个新的假说。
+
+### 4.3 建树者
+
+- 建树者的说明里加一条：在测路线的 stage 归它的科学家，不写进树稿。用户在建树者窗格里提出这类 stage 时，建树者用 `rl question --to ..` 把原话转给那位科学家。
+- `rl tree check` 遇到挂在在测路线下的 stage 时给出提醒，指名该科学家。只提醒，不拒绝。现在 `rl tree record` 不会告诉路线的科学家有新 stage 挂到它名下，这条提醒防止 stage 记下了却没人知道。
+
+## 5. 考虑过、不建议的做法
+
+- **让顾问直接 `rl hypothesis add`。** 不建议，理由见第 2 节。
+- **让科学家凭用户原话直接记一个已批准的主假说**，例如给 `rl hypothesis add` 加 `--approval`，在内部写路线决定和批准。这样少一次跳转，但会出现第二条记录已批准路线的路径，也绕过了建树者的整树检查和新颖性检索。用户在建树者那里批准的是确切的文本。
+- **把咨询范围放进现有的 `target_id` 字段，避免升格式。** 同一个字段在两种咨询里含义不同，读者得先看咨询种类。按 AGENTS.md 规则 3 升格式更清楚。
+
+## 6. 改动清单
+
+| 改动 | 位置 | 验收 |
+| --- | --- | --- |
+| `rl advise ask --routes`；Ticket 加 `routes`；记录格式 12，迁移不补值；冻结一份 schema-12 场景 | `cli.py`、`reviews.consult`、`schema.py`、`upgrade.py`、`tests/fixtures/projects/` | 格式 11 的项目升级后，旧咨询照旧；新咨询带范围 |
+| 顾问 pack 的证据材料；正文预算 12,000 | `pack._advisor`、`pack.BUDGETS` | 范围内每条路线的判定行都在；证据行折叠时，裁剪说明列出编号 |
+| 顾问卡；上限 2,000 → 3,000 | `cards.ADVISOR`、`cards.LIMITS` | 卡长测试 |
+| 答复后，给范围内在测路线的科学家各一条 advice 交接 | `inbox.Rules.advice` | 假说任务还开着的路线各一条，记下基于 AD-x 的决定后消失；没有打开任务的路线不给 |
+| 公共卡、科学家卡、建树者说明 | `cards.COMMON`、`cards.SCIENTIST`、`tree.RULES` | 卡长测试：公共段上限 1,300；科学家卡见第 7 节第 1 条 |
+| `rl tree check` 对在测路线下的 stage 给出提醒 | `tree.check` | 提醒指名科学家；不拒绝，不影响记录 |
+| 说明文档 | `docs/configuration.md` | 升级说明写明格式 12 |
+
+回归检查：全部测试通过；`tests/measure_handoffs.py` 的 Stop 次数不变；报告各角色 pack 的大小。
+
+**按 AGENTS.md 规则 4，每项新增防的是什么：**
+
+- `routes` 字段和给科学家的交接：在测路线的 stage 建议如果要靠协调者转达，就可能送不到。023、028 都是这一类：批准没有送到下一个负责人手里。
+- `rl tree check` 的提醒：用户批准的 stage 挂到在测路线下，而那位科学家从没被告知。用确定性的检查代替说明文字，成本很低。
+- 其余改动都只改卡上的文字，没有新命令。
+
+## 7. 待用户定
+
+1. **科学家卡的字数。** 工作流二要在科学家卡上再加约 250 字；现在是 5,952 字，上限 6,000。是把上限提到 6,300，还是压缩第 4 条里退役 stage 的写法？我倾向提高上限。
+2. **stage 建议什么时候到科学家手里。** 顾问答复后，在测路线的科学家是立即收到 stage 建议，还是等用户在协调者那里看过再转？我倾向立即：stage 归科学家判断，用户的偏好可以写在提问里。
