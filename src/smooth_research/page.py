@@ -51,14 +51,15 @@ def _step(tx: Tx, t: dict) -> str:
         return "排队中"
     if t["state"] == "open":
         return "已放行，等科学家"
-    waiting = []
+    waiting: dict[str, list[str]] = {"conclusion": [], "plan": []}  # a plan review: the stages a route decision proposes
     for r in tx.all("Ticket", task_id=t["id"]):
-        if r["kind"] == "review" and r.get("review_kind") == "conclusion" and r["status"] == "waiting":
+        if r["kind"] == "review" and r.get("review_kind") in waiting and r["status"] == "waiting":
             draft = (r.get("passes") or [{}])[-1].get("target") or r.get("target_id")
-            waiting.append(", ".join(f"{'阶段' if tx.require(e['id'], 'Hypothesis').get('kind') == 'stage' else '路线'} "
-                                     f"{e['id']}" for e in tx.out(draft, "decides") if e["label"] == "Hypothesis")
-                           if draft else "")
-    review = f"结论审核中（{'；'.join(x for x in waiting if x)}）" if waiting else ""
+            waiting[r["review_kind"]].append(
+                ", ".join(f"{'阶段' if tx.require(e['id'], 'Hypothesis').get('kind') == 'stage' else '路线'} {e['id']}"
+                          for e in tx.out(draft, "decides") if e["label"] == "Hypothesis") if draft else "")
+    review = "；".join(f"{name}审核中（{'；'.join(x for x in waiting[kind] if x)}）"
+                       for kind, name in (("conclusion", "结论"), ("plan", "计划")) if waiting[kind])
     kids = [tx.require(e["id"]) for e in tx.inc(t["id"], "part_of")]
     live = [k for k in kids if k["state"] not in TASK_DONE]
     runs = _runs(tx, [t] + live)  # the task's own runs (a trial on the route) and those of its unfinished tasks

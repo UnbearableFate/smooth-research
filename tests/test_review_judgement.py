@@ -9,8 +9,8 @@ import json
 import pytest
 from test_reviews_v6 import (FAIL_METHOD, S, ok, refused, res, reviews_per_round, setup, ticket, items)
 
-from smooth_research import reviews
-from smooth_research.cards import AUTHOR, REVIEWER
+from smooth_research import guides, reviews
+from smooth_research.cards import AUTHOR, card
 
 LOW = json.dumps([{"category": "engineering", "severity": "low", "text": "a long line"},
                   {"category": "method", "severity": "low", "text": "the seed could be named in the log"}])
@@ -88,13 +88,15 @@ def test_a_finding_of_an_older_record_that_is_low_is_read_as_a_note():
 
 
 def test_the_cards_say_what_a_review_is_for_and_what_severity_means():
-    reviewer, author = " ".join(REVIEWER.split()), " ".join(AUTHOR.split())
+    reviewer, author = " ".join(card("reviewer", "design").split()), " ".join(AUTHOR.split())  # the card, its kind paragraph
     assert "What a review is for: that the research tests its hypotheses truthfully" in reviewer
     assert "Pass when no medium or high finding stays open (low notes may stay)" in reviewer
     assert "a method finding, medium or higher" in reviewer and "test records in your pack" in reviewer
     assert "low, a note the author may skip" in reviewer
-    assert "ends the round (low notes may stay)" in author and "low notes need no answer" in author
-    assert "could not change the answer nor stop the runs may be rejected for that reason" in author
+    assert "ends the round (low notes may stay)" in author
+    talk = " ".join(guides.BY_TOPIC["review-talk"].text.split())  # what to do with a finding one disagrees with: a guide
+    assert "low notes need no answer" in talk
+    assert "could not change the answer nor stop the runs may be rejected for that reason" in talk
 
 
 # -- F2: a later fail is not hidden ----------------------------------------------------------------------------

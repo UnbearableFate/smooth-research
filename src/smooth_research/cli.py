@@ -25,13 +25,13 @@ from .util import LABEL_RE, RLError, load_json_arg, load_json_records, now_utc, 
 
 CONFLICT_CODES = {"CONFLICT", "STALE_REVISION"}
 # arguments that may name hypotheses or experiments by label (H1.2): they become ids before the command runs
-ID_ARGS = ("id", "targets", "hypotheses", "parent", "assumes", "based_on", "supports", "challenges", "experiment",
-           "motivated_by", "target", "source", "on")
+ID_ARGS = ("id", "ids", "targets", "hypotheses", "parent", "assumes", "based_on", "supports", "challenges", "experiment",
+           "motivated_by", "target", "source", "on", "routes")
 
 
 # what rl --read-only runs: the commands that read the records and write no file (None: every action)
 READ_ONLY = {"status": None, "session": ("list",), "show": None, "history": None, "tree": (None, "prompt", "check"), "doctor": None, "inbox": None,
-             "pack": None, "refs": None, "usage": None, "hypothesis": ("list",), "task": ("list",),
+             "pack": None, "guide": None, "refs": None, "usage": None, "hypothesis": ("list", "evidence"), "task": ("list",),
              "run": ("show",), "compute": ("show", "steps")}
 
 
@@ -242,6 +242,24 @@ def cmd_inbox(args):
     with store.read() as tx:
         items = inbox.for_recipient(tx, store.project.config, who)
     return {"items": [i.__dict__ for i in items], "summary": inbox.render(items, who)}
+
+
+def cmd_guide(args):
+    """`rl guide [topic] [--role R]`: what to do in one rare situation (design 2026-12-07, 6). It reads no record but the
+    calling session's own, for its host, and writes nothing."""
+    from . import guides
+    actor = _actor(args)
+    caller = actor if actor and actor.role != "user" else None
+    host = None
+    if caller:
+        try:  # outside a project (a person at a shell) there is no host to ask: both hosts' lines print
+            with _store(args).read() as tx:
+                row = sessions.latest_row(tx, caller.name)
+            host = (row or {}).get("host")
+        except RLError:
+            host = None
+    role = args.role or (caller.role if caller else None)
+    return {"summary": guides.show(args.topic, role, host).rstrip("\n"), "topic": args.topic, "role": role, "host": host}
 
 
 def compute_lines(tx, store_project=None) -> list[str]:
@@ -612,6 +630,11 @@ def cmd_hypothesis(args):
         return research.settle_flag(store, actor, args.id, a, args.answer)
     if a == "defer":
         return research.defer_hypothesis(store, actor, args.id, None if args.clear else args.reason)
+    if a == "evidence":
+        from . import evidence_view
+        with store.read() as tx:  # no route named: a scientist's own, else every route
+            found = evidence_view.views(tx, L(args.ids) or evidence_view.own_routes(tx, actor))
+        return {"summary": "\n".join(evidence_view.render(found)) or "no routes yet", "routes": [v.route for v in found]}
     with store.read() as tx:
         return {"summary": "\n".join(research.tree_lines(tx)) or "no hypotheses yet"}
 
@@ -646,7 +669,7 @@ def cmd_decide(args):
     highlights = load_json_arg(args.highlights) or []
     return research.decide(store, actor, args.kind, L(args.targets), args.rationale, L(args.based_on), args.status,
                            L(args.supports), L(args.challenges), args.did, args.means, highlights,
-                           args.rationale_file)
+                           args.rationale_file, args.draft)
 
 
 def cmd_task(args):
@@ -747,7 +770,7 @@ def cmd_review(args):
 def cmd_advise(args):
     store, actor = _store(args), _actor(args)
     if args.action == "ask":
-        return reviews.consult(store, actor, args.question)
+        return reviews.consult(store, actor, args.question, L(args.routes))
     return reviews.advise(store, actor, args.id, args.doc)
 
 
@@ -961,6 +984,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("inbox", cmd_inbox, "what waits on the calling session now (computed from the records)")
     sp.add_argument("--for", dest="for_", help="another recipient: a session name, or user")
     sp.add_argument("--item", type=int, help="open item N: its subject expanded, check lines, next commands")
+    sp = add("guide", cmd_guide, "what to do in one rare situation: a topic's guide, or without one the guides of your "
+                                 "role (records nothing)")
+    sp.add_argument("topic", nargs="?", help="the guide to print (a topic that does not exist prints the list)")
+    sp.add_argument("--role", choices=[*schema.ROLES, "tree"],
+                    help="list another role's guides (for the user and the coordinator); default: the calling session's")
     add("status", cmd_status, "the project now: what waits on you, what was not done by the process, sessions "
                               "(starts nothing)")
     add("resume", cmd_resume, "run the project on, once: the coordinator's pane, every session with work, the "
@@ -1049,7 +1077,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("paths")
     sp.add_argument("--message", required=True)
 
-    sp = add("hypothesis", cmd_hypothesis, "hypotheses: add, revise, flag, keep, drop, defer, list")
+    sp = add("hypothesis", cmd_hypothesis, "hypotheses: add, revise, flag, keep, drop, defer, list, evidence")
     ss = subs(sp)
     s = ss.add_parser("add")
     s.add_argument("--title", required=True)
@@ -1088,6 +1116,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reason")
     s.add_argument("--clear", action="store_true")
     ss.add_parser("list")
+    s = ss.add_parser("evidence", help="what the records say about routes: each route's stages with their gates and "
+                      "verdicts, the evidence on them and the experiments that test them (records nothing)")
+    s.add_argument("ids", nargs="*", metavar="H-x", help="routes, or stages of them, or all (none: your own route if "
+                   "you are its scientist, else every route)")
 
     sp = add("experiment", cmd_experiment, "experiments: add, set")
     ss = subs(sp)
@@ -1140,6 +1172,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--did", help="verdict: what was done (one or two sentences, no copied numbers)")
     sp.add_argument("--means", help="verdict: what it means")
     sp.add_argument("--highlights", help="phase: JSON list of {decision, why}")
+    sp.add_argument("--draft", action="store_true", help="route: a draft that waits for its plan review (rl review "
+                    "request D-x), final with rl decide --final; a verdict and a stop are drafts already")
 
     sp = add("task", cmd_task, "tasks: create, claim, release, cancel, test, dispatch, block, answer, set, deliver, "
                                "accept, return, check, list")
@@ -1255,9 +1289,10 @@ def build_parser() -> argparse.ArgumentParser:
                                    "waiting review to a newer target), answer, reject a finding")
     ss = subs(sp)
     s = ss.add_parser("request")
-    s.add_argument("target", help="an execute or preparation task (a design review of its current commit) or a draft "
-                                  "verdict or stop D-x (a conclusion review)")
-    s.add_argument("--kind", choices=["design", "conclusion", "tree"],
+    s.add_argument("target", help="an execute or preparation task (a design review of its current commit), a draft "
+                                  "verdict or stop D-x (a conclusion review) or a draft route decision D-x (a plan "
+                                  "review: the stages you propose from the evidence)")
+    s.add_argument("--kind", choices=["design", "conclusion", "plan", "tree"],
                    help="read from the target; tree is refused with what replaced it (older tree rounds stay "
                         "readable)")
     s.add_argument("--question")
@@ -1282,6 +1317,8 @@ def build_parser() -> argparse.ArgumentParser:
     ss = subs(sp)
     s = ss.add_parser("ask")
     s.add_argument("--question", required=True)
+    s.add_argument("--routes", help="the main hypotheses it is about (H-x,H-y, or all): the advisor reads their "
+                   "evidence; a scientist that names none asks about its own route")
     s = ss.add_parser("answer")
     s.add_argument("id")
     s.add_argument("--doc", required=True)
@@ -1463,8 +1500,8 @@ def unexpected_hint(root) -> str:
     except Exception:  # the hint never hides the error it follows
         where, made = "in the directory your pack head names for them, or in your next note", ""
     return (f"unexpected error in smooth-research{made}; if the command wrote records before it, check them (rl show "
-            f"/ rl status) before running it again; if this looks like a plugin problem, record it {where} (your "
-            "role card says how)")
+            f"/ rl status) before running it again; if this looks like a plugin problem, record it {where} "
+            "(rl guide plugin-problem says how)")
 
 
 def _main(args) -> int:
@@ -1553,7 +1590,8 @@ def handoff(store: Store, args, result: dict) -> list[str]:
     try:
         lines += sessions.wake_all(store, names, closures) if closures else sessions.wake_all(store, names)
     except Exception as exc:  # the records are written; the notice is only a pointer
-        lines.append(f"could not notify {', '.join(names)}: {exc}; remedy: rl resume")
+        lines.append(f"could not notify {', '.join(names)}: {exc}; your record is saved, and they find the item in "
+                     "rl inbox; remedy: rl resume")
     if result.get("focus") and result["focus"] != me:  # the session the user talks to next: its tab in front
         try:
             lines += [x for x in [sessions.focus(store, result["focus"])] if x]

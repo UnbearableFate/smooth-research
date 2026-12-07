@@ -360,6 +360,7 @@ def test_without_herdr_the_command_succeeds_and_says_how_to_open_the_session(pro
                 who="scientist-H1"))
     out = ok(rl("task", "dispatch", "T-0002", who="scientist-H1"))
     assert "could not notify researcher-T-0002" in out and "rl session open researcher-T-0002" in out
+    assert "your record is saved, and researcher-T-0002 finds the item in rl inbox" in out  # the sender is done
     printed = ok(rl("session", "open", "researcher-T-0002", "--print"))
     assert "SMOOTH_RESEARCH_SESSION=researcher-T-0002" in printed
 

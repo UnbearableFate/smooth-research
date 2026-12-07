@@ -118,7 +118,7 @@ def test_a_failing_opening_waits_ten_minutes_and_stops_no_one_else(project, rl, 
     real = sessions.choose_entry
     monkeypatch.setattr(sessions, "choose_entry", lambda store, role: None)
     out = watch.beat(project)["actions"]
-    assert any("could not open" in o for o in out)
+    assert any("could not open" in o and "your record is saved" in o for o in out)
     monkeypatch.setattr(sessions, "choose_entry", real)
     n = _starts(fake)
     watch.beat(project)

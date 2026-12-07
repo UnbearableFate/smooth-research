@@ -1,4 +1,4 @@
-"""Record types, enumerations and relations of the research graph (schema 11).
+"""Record types, enumerations and relations of the research graph (schema 12).
 
 Hypotheses, experiments, evidence, decisions, tasks, papers and phases are graph nodes; documents, runs, attempts,
 execution references, observations, results, usage, sessions, dialogue entries, asks, tickets and events are
@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 # Schema 9 (design 2026-12-01) also moves the records to LatticeDB 0.18 (RECORDS_FORMAT 2), whose files 0.15 cannot
 # open: that step is a switch (switch.py), not only a migration. Schema 9 is settled all at once: a later change of
 # Changes to the record layout advance this version.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 # The storage format of the records library this build writes: 1 is LatticeDB 0.15 (builds up to 0.7.0; no marker
 # file), 2 is LatticeDB 0.18 (schema 9 on). research/state/rl-format holds the project's; bin/rl declares the same
 # number as records_format= (tests check the two agree). ENGINE_VERSION is the exact LatticeDB this build locks
@@ -49,8 +49,9 @@ ENUMS: dict[str, tuple[str, ...]] = {
     "ask_choice": ("approve", "change"),
     "answerer": ("coordinator", "user"),
     "ticket_kind": ("review", "advice"),
-    # tree: older records only (a tree is approved by the user now)
-    "review_kind": ("design", "conclusion", "tree"),
+    # tree: older records only (a tree is approved by the user now). plan (schema 12): a review of a draft route decision
+    # that proposes stages a scientist thought up from the evidence (design 2026-12-07, 5)
+    "review_kind": ("design", "conclusion", "tree", "plan"),
     # ruling: older records only (a round no longer escalates)
     "advice_kind": ("consult", "ruling"),
     # waiting: the reviewer or advisor works on it; answered: a verdict is in, the author acts; passed: ended with a
@@ -198,7 +199,9 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        review_kind=F(enum="review_kind"), advice_kind=F(enum="advice_kind"), task_id=F(), target_id=F(),
        segment=F(enum="segment"), passes=F("json"), findings=F("json"), requested_by=F(required=True),
        question=F(), answer_ref=F(), ruling_of=F(), ruled=F("json"), verdict=F(), answered_at=F(),
-       entry=F(), model=F(), author=F(), flags=F("json")),
+       entry=F(), model=F(), author=F(), flags=F("json"),
+       # schema 12: the routes (main hypotheses) a consultation is about; none on an older or a project-level one
+       routes=F("json")),
     _e("Event", "EVT", width=6, seq=F("int", True), type=F(required=True), entity_id=F(), actor=F(), summary=F()),
     _e("Request", "REQ", op=F(required=True), request_id=F(required=True), digest=F(required=True),
        result=F("json", True)),

@@ -24,7 +24,7 @@ The command that hands work on tells the session that takes it, and opens that s
 | `{{rl}} review request` / `answer` | the reviewer (a recheck wakes the same session) / the author |
 | `{{rl}} discuss`, `reply`, `question` | the other party |
 | `{{rl}} request` / `request answer` | the coordinator / the scientist that asked and holders of tasks explicitly waiting for the answer |
-| `{{rl}} advise ask` / `answer` | the advisor / the scientist |
+| `{{rl}} advise ask` / `answer` | the advisor / the asker, and the scientist of each route the question names that is still being tested |
 | `{{rl}} run ended` | the submitter |
 | `{{rl}} run usage` | the hypothesis task's holder at an envelope line; the coordinator too at the last one |
 | `{{rl}} decide --final` | the holders of the tasks of hypotheses that depend on it |
@@ -36,8 +36,8 @@ its first prompt tells it to run `{{rl}} pack`. Opening waits for the agent to s
 coordinator's and the tree builder's panes are the user's too: while the user typed there in the last `agents.user_quiet_minutes`, nothing
 is typed; the UserPromptSubmit hook adds the items to the user's next message, the Stop hook hands them over.
 
-When telling fails (no herdr, a timeout) the command still succeeds and prints `could not notify X: ...; remedy:
-{{rl}} session open X or {{rl}} resume`. The item stays in X's inbox. Without herdr, `{{rl}} session open X --print`
+When telling fails (no herdr, a timeout) the command still succeeds and prints `could not notify X: ...; your record is
+saved, and X finds the item in {{rl}} inbox; remedy: {{rl}} session open X or {{rl}} resume`. The item stays in X's inbox. Without herdr, `{{rl}} session open X --print`
 prints the command that starts the session in a terminal.
 
 ## The pack
@@ -119,13 +119,8 @@ same command when the inbox reports a pending close.
 
 ## Plugin problems
 
-An rl error or traceback, a refusal or output that is plainly wrong, a hook, the observer, notices and sessions,
-acceptance and merging: any session that meets one writes a file in the directory the pack head names for plugin
-problems (in the project's main checkout, not a task worktree): make the directory (`mkdir -p`), then
-`NNN-<short-english-slug>.md`, NNN one above the highest there, created without overwriting (`set -C; cat > file`;
-if it exists, take the next number). Write: `# NNN title`, who you are and when, the symptom (error type and message,
-with credentials, tokens and private text removed), what triggered it, the record ids (T-x, RV-x, ATT-x; unknown is
-fine), the plugin build and the part that failed, the effect, your workaround, optionally a suggestion. Keep no index;
-do not commit it on a task branch. If you cannot write the file, put the same in your next note or reply. Do not
-change the plugin; go on with your work. Errors of the research code, and refusals the rules in your card explain, are
-not plugin problems; when unsure, record it.
+An rl error or traceback, a refusal or output that is plainly wrong, a hook, the observer, notices, sessions,
+acceptance and merging that misbehave: any session that meets one writes it up in the directory the pack head names
+for plugin problems (the project's main checkout, not a task worktree). `{{rl}} guide plugin-problem` says how: the file
+name, what to write. Errors of the research code, and refusals the rules in your card explain, are not plugin
+problems; when unsure, record it.

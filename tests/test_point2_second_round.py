@@ -133,6 +133,7 @@ def test_a_name_held_by_a_live_agent_is_said_and_the_remedy_is_not_the_command_t
                                       "state_change_seq": 1}
     out = sessions.open_session(project, S, [])
     assert "could not open" in out and "alive" in out and row["herdr_pane"] in out
+    assert f"your record is saved, and {S} finds the item in rl inbox" in out
     assert f"remedy: rl session open {S}" not in out and "close that pane in herdr" in out
 
 

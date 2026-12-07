@@ -1,0 +1,306 @@
+"""The advisor reads the evidence of routes, its advice reaches the scientists of the routes being tested, and a scientist
+that has no stage left takes stock and proposes stages through a plan review (design 2026-12-07, 3, 5 and 6)."""
+
+import json
+from pathlib import Path
+
+import flow
+from flow import ok
+from test_routes import two_directions
+
+from smooth_research import evidence_view, pack
+
+C, S, AD, REVIEWER = "coordinator", "scientist-H1", "advisor-AD-0001", "reviewer-RV-0002"
+
+ROUTE_WITH_STAGE = flow.DRAFT + """\
+  - key: gate
+    kind: stage
+    parent: main
+    title: Mean of three beats one
+    statement: Passed when mean3 has the lower error on seed 0, failed when it does not.
+    purpose: whether the first gate passes
+    source: docs/plan.md § Averaging
+    cost: about 0.01 cpu·h
+"""
+
+
+def write(path: str, text: str) -> str:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(text, encoding="utf-8")
+    return path
+
+
+def settled_stage(project, rl) -> str:
+    """The route H-0001 with one stage H-0002 whose experiment ran: the scientist accepts the researcher's task, writes the
+    stage's verdict D-0003 on EV-0001 and finalizes it (the last stage is decided). Returns the finalize output."""
+    flow.delivered(project, rl, draft=ROUTE_WITH_STAGE, hypotheses="H-0002")
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0002", "--status", "supported", "--rationale",
+          "the first gate holds", "--supports", "EV-0001", "--did", "simulated both arms", "--means", "mean3 is lower",
+          who=S))
+    return ok(rl("decide", "--final", "D-0003", who=S))
+
+
+def ticket(project, tid: str) -> dict:
+    with project.read() as tx:
+        return tx.require(tid, "Ticket")
+
+
+# -- the consultation names its routes ----------------------------------------------------------------------------------
+
+
+def test_a_consultation_names_its_routes_by_label_by_stage_or_all(project, rl):
+    flow.approved(project, rl, draft=two_directions())  # H-0001 (H1) with stages H-0002.., H-0006 (H2) with H-0007..
+    out = ok(rl("advise", "ask", "--question", "why did it fail?", "--routes", "H1,H-0007", who=C))
+    assert "AD-0001 waits for an advisor, about H-0001, H-0006" in out  # the stage stands for its route
+    assert ticket(project, "AD-0001")["routes"] == ["H-0001", "H-0006"]
+    ok(rl("advise", "ask", "--question", "everything", "--routes", "all", who=C))
+    assert ticket(project, "AD-0002")["routes"] == ["H-0001", "H-0006"]
+    ok(rl("advise", "ask", "--question", "mine", who=S))  # a scientist that names none asks about its own route
+    assert ticket(project, "AD-0003")["routes"] == ["H-0001"]
+    ok(rl("advise", "ask", "--question", "in general", who=C))  # anyone else about none in particular
+    assert ticket(project, "AD-0004").get("routes") is None
+    code, out, err = rl("advise", "ask", "--question", "x", "--routes", "T-0001", who=C)
+    assert code != 0 and "T-0001" in err  # an id that is no hypothesis is refused, naming it
+
+
+def test_the_advisors_pack_lists_the_routes_and_the_card_has_the_paragraph_for_routes_only_then(project, rl):
+    flow.approved(project, rl, draft=two_directions())
+    ok(rl("advise", "ask", "--question", "what next?", "--routes", "H1", who=C))
+    text = ok(rl("pack", who=AD))
+    assert "A consultation on routes" in text and "## Routes: stages, standing, evidence" in text
+    assert "H-0001 claim:" in text and "H-0002 gate:" in text and "H-0001 standing: no decision yet" in text
+    assert "routes: H-0001" in text and "H-0006" not in text.split("## Routes")[1]  # only the route it is about
+    ok(rl("advise", "ask", "--question", "in general", who=C))
+    other = ok(rl("pack", who="advisor-AD-0002"))
+    assert "Assess the state and the evidence" in other
+    assert "A consultation on routes" not in other and "## Routes: stages" not in other
+    assert pack.BUDGETS["advisor"] == 12000
+
+
+# -- what the records say about a route ------------------------------------------------------------------------------
+
+
+def test_rl_hypothesis_evidence_reads_the_stages_their_verdicts_the_evidence_and_the_experiments(project, rl):
+    settled_stage(project, rl)
+    out = ok(rl("hypothesis", "evidence", "H1", who=S))
+    assert "H-0001 route H1 [active/untested] tier low: Averaging helps" in out
+    assert "H-0002 stage H1.1 [active/supported]: Mean of three beats one" in out
+    assert "H-0002 gate: Passed when mean3 has the lower error" in out
+    assert "H-0002 standing: D-0003 verdict supported (final): the first gate holds" in out
+    assert "H-0001 route decisions: D-0001 (final)" in out and "D-0002 (final) simulate" in out
+    assert "EV-0001 [diagnostic/" in out and "supports H-0002 (H1.1): mean3 error lower" in out and "results RES-" in out
+    assert "E-0001@" in out and "tests H-0002: is mean3 better?" in out
+    assert ok(rl("hypothesis", "evidence", who=S)) == out  # a scientist that names none: its own route
+    assert ok(rl("hypothesis", "evidence", "H-0002", who=C)) == out  # a stage names its route
+    assert "H-0001 claim:" in ok(rl("--read-only", "hypothesis", "evidence", "all", who=C))
+
+
+def test_evidence_beyond_what_is_shown_is_folded_into_its_ids():
+    view = evidence_view.RouteView("H-0001", ["H-0001 claim: c"], ["EV-0001 a", "EV-0002 b", "EV-0003 c"], ["E-0001 e"])
+    lines = view.lines(shown=1)
+    assert lines == ["H-0001 claim: c", "EV-0001 a", "(+2 more evidence rows, folded: EV-0002 EV-0003; rl show EV-x)",
+                     "E-0001 e"]
+    assert view.lines(shown=None)[1:4] == ["EV-0001 a", "EV-0002 b", "EV-0003 c"]
+
+
+def test_the_advisors_pack_keeps_the_standing_lines_and_names_the_evidence_it_cuts(project, rl, monkeypatch):
+    settled_stage(project, rl)
+    ok(rl("advise", "ask", "--question", "why did it pass?", "--routes", "H1", who=C))
+    full = ok(rl("pack", who=AD))
+    assert "EV-0001 [diagnostic/" in full and "H-0002 standing: D-0003 verdict supported" in full
+    whole = len(full[full.index("## Advice card"):])
+    monkeypatch.setitem(pack.BUDGETS, "advisor", whole - 30)  # little room: the evidence goes first, the standing stays
+    small = ok(rl("pack", who=AD))
+    assert "H-0001 claim:" in small and "H-0002 standing: D-0003 verdict supported" in small
+    assert "EV-0001 [diagnostic/" not in small and "(cut" in small and "EV-0001" in small
+    assert "rl hypothesis evidence H-0001" in small  # and the command that gets it back
+    monkeypatch.setitem(pack.BUDGETS, "advisor", whole - 200)  # none: the claims and gates go too, the heads stay
+    tiny = ok(rl("pack", who=AD))
+    assert "H-0001 standing: no decision yet" in tiny and "H-0002 standing: D-0003 verdict supported" in tiny
+    assert "H-0001 route H1 [active/untested]" in tiny and "H-0002 stage H1.1 [active/supported]" in tiny
+    assert "H-0001 claim:" not in tiny and "H-0002 gate:" not in tiny
+
+
+# -- advice reaches the scientists of the routes being tested ------------------------------------------------------------
+
+
+def answered(project, rl, who: str = C, routes: str = "all") -> str:
+    ok(rl("advise", "ask", "--question", "what next?", "--routes", routes, who=who))
+    write("research/work/advice-AD-0001.md", "# Advice\n\nA stage for H-0001: five seeds.\n")
+    return ok(rl("--json", "advise", "answer", "AD-0001", "--doc", "research/work/advice-AD-0001.md", who=AD))
+
+
+def advice_items(project, who: str) -> list:
+    return [i for i in flow.items(project, who) if i.type == "advice"]
+
+
+def test_advice_on_routes_reaches_the_scientist_of_each_route_being_tested_and_clears_with_its_decision(project, rl):
+    flow.approved(project, rl, draft=two_directions())  # only H-0001 has a task: scientist-H1; H-0006 is not scheduled
+    out = json.loads(answered(project, rl))
+    assert out["wake"] == [C, S] and "coordinator, scientist-H1 are told" in out["summary"]
+    mine = advice_items(project, S)
+    assert len(mine) == 1 and mine[0].subject == "AD-0001"
+    assert "rl decide --kind route --targets H-0001 --based-on AD-0001" in mine[0].ask
+    assert "rl hypothesis add --kind stage" in mine[0].ask and "--motivated-by D-x" in mine[0].ask
+    assert mine[0].cmd == "rl show DOC-0002@1" or mine[0].cmd.startswith("rl show DOC-")
+    assert [i.subject for i in advice_items(project, C)] == ["AD-0001"]  # the asker's own item
+    assert not advice_items(project, "scientist-H2")  # a route with no task open has no scientist to reach
+    ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--based-on", "AD-0001", "--rationale",
+          "adopt the five seeds; decline the rest: too costly", who=S))
+    assert not advice_items(project, S)  # a decision that rests on the advice clears the scientist's item
+
+
+def test_the_scientist_who_asked_has_one_item_not_two(project, rl):
+    flow.approved(project, rl, draft=two_directions())
+    out = json.loads(answered(project, rl, who=S, routes="H1"))
+    assert out["wake"] == [S]
+    assert len(advice_items(project, S)) == 1
+
+
+def test_an_answer_the_coordinator_takes_to_the_tree_builder_clears_its_item(project, rl):
+    flow.approved(project, rl, draft=two_directions())
+    answered(project, rl)
+    assert [i.subject for i in advice_items(project, C)] == ["AD-0001"]
+    ok(rl("tree", "open", "--from", "research/work/advice-AD-0001.md", "--note", "the user: take the first one",
+          who=C))
+    assert not advice_items(project, C)  # the user took it forward: nothing more waits on the coordinator
+    assert [i.subject for i in advice_items(project, S)] == ["AD-0001"]  # the route's scientist decides its own stages
+
+
+# -- no stage left: the hint, the plan review ------------------------------------------------------------------------------
+
+
+def test_the_last_stage_decided_tells_the_scientist_there_is_no_stage_left_and_where_to_read_what_to_do(project, rl):
+    out = settled_stage(project, rl)
+    assert "no stage of H-0001 is left to do and it has no verdict" in out and "rl guide extend-route" in out
+    text = ok(rl("pack", who=S))
+    assert "No stage of H-0001 is left to do and it has no verdict" in text
+    assert "rl guide extend-route" in text.split("## Stages of your route")[1].split("##")[0]
+
+
+def test_a_route_with_an_undecided_stage_or_a_draft_verdict_is_not_idle(project, rl):
+    flow.delivered(project, rl, draft=ROUTE_WITH_STAGE, hypotheses="H-0002")
+    ok(rl("task", "accept", "T-0002", who=S))
+    with project.read() as tx:
+        from smooth_research.research import route_idle
+        assert not route_idle(tx, "H-0001")  # its stage is not decided
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0002", "--status", "supported", "--rationale", "holds",
+          "--supports", "EV-0001", "--did", "d", "--means", "m", who=S))
+    with project.read() as tx:
+        assert not route_idle(tx, "H-0001")  # a draft is being worked on
+    out = ok(rl("decide", "--final", "D-0003", who=S))
+    assert "rl guide extend-route" in out
+    ok(rl("hypothesis", "add", "--kind", "stage", "--parent", "H-0001", "--title", "five seeds", "--statement",
+          "passes when the gap holds on five seeds, fails when it does not", "--purpose", "robustness", "--cost",
+          "about 0.05 cpu·h", who=S))
+    with project.read() as tx:
+        assert not route_idle(tx, "H-0001")  # a new stage is a stage to do
+
+
+def test_a_plan_review_checks_the_stages_a_scientist_proposes_before_they_are_added(project, rl):
+    settled_stage(project, rl)
+    analysis = write("research/work/T-0001/analysis.md",
+                     "# Taking stock\n\nThe first gate passed (EV-0001, RES-0001). Proposed stage: five seeds.\n")
+    out = ok(rl("decide", "--kind", "route", "--draft", "--targets", "H-0001", "--rationale-file", analysis,
+                "--based-on", "EV-0001", who=S))
+    assert "D-0004 route draft on H-0001" in out and "rl review request D-0004" in out
+    with project.read() as tx:
+        assert tx.require("D-0004")["state"] == "draft"
+        assert tx.require("H-0001")["evidence_status"] == "untested"  # a route decision changes no hypothesis
+    out = ok(rl("review", "request", "D-0004", who=S))
+    assert "RV-0002 waits for its reviewer: plan review of D-0004" in out
+    assert ticket(project, "RV-0002")["review_kind"] == "plan"
+    text = ok(rl("pack", who=REVIEWER))
+    assert "The standard of this review (plan" in text and "The standard of this review (design or code)" not in text
+    assert "Taking stock" in text and "draft route decision D-0004 (draft) by scientist-H1" in text  # what it reviews
+    assert "H-0002 standing: D-0003 verdict supported" in text and "EV-0001 [diagnostic/" in text  # and the evidence
+    ok(rl("review", "answer", "RV-0002", "--verdict", "fail", "--at", "D-0004", "--findings", json.dumps([
+        {"category": "method", "severity": "medium", "text": "no cheaper test was considered", "loc": "D-0004"}]),
+        who=REVIEWER))
+    mine = [i for i in flow.items(project, S) if i.type == "review-verdict"]
+    assert len(mine) == 1 and "the plan review did not pass (1 finding(s) open)" in mine[0].ask
+    assert "rl guide extend-route" in mine[0].ask and mine[0].cmd == "rl review request D-y --recheck-of RV-0002"
+    revised = write("research/work/T-0001/analysis2.md", "# Taking stock again\n\nFive seeds, cheaper than ten.\n")
+    ok(rl("decide", "--kind", "route", "--draft", "--targets", "H-0001", "--rationale-file", revised, "--based-on",
+          "EV-0001", who=S))
+    ok(rl("review", "request", "D-0005", "--recheck-of", "RV-0002", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", "D-0005", "--close",
+          json.dumps([{"n": 1, "status": "fixed"}]), who=REVIEWER))
+    mine = [i for i in flow.items(project, S) if i.type == "review-verdict"]
+    assert len(mine) == 1 and "rl decide --final D-0005" in mine[0].ask and "rl hypothesis add --kind stage" in mine[0].ask
+    out = ok(rl("decide", "--final", "D-0005", who=S))
+    assert "D-0005 final (route decision on H-0001)" in out and "--motivated-by D-0005" in out
+    with project.read() as tx:
+        assert tx.require("D-0005")["state"] == "final" and not tx.require("D-0005").get("flags")
+        assert {e["id"] for e in tx.out("D-0005", "based_on")} >= {"EV-0001", "RV-0002"}  # the review it passed
+        assert tx.require("H-0001")["evidence_status"] == "untested" and tx.require("H-0001")["disposition"] == "active"
+    ok(rl("hypothesis", "add", "--kind", "stage", "--parent", "H-0001", "--title", "five seeds", "--statement",
+          "passes when the gap holds on five seeds, fails when it does not", "--purpose", "robustness", "--cost",
+          "about 0.05 cpu·h", "--motivated-by", "D-0005", who=S))
+    assert "[plan]" not in ok(rl("pack", who=S)) and "No stage of H-0001" not in ok(rl("pack", who=S))
+
+
+def test_a_route_decision_finalized_without_a_passing_plan_review_is_recorded_and_flagged(project, rl):
+    settled_stage(project, rl)
+    ok(rl("decide", "--kind", "route", "--draft", "--targets", "H-0001", "--rationale", "one more stage, no review",
+          who=S))
+    out = ok(rl("decide", "--final", "D-0004", who=S))
+    assert "D-0004 final" in out and "unreviewed" in out
+    with project.read() as tx:
+        assert [f["code"] for f in tx.require("D-0004")["flags"]] == ["unreviewed"]
+        assert "no plan review of D-0004 passed" in tx.require("D-0004")["flags"][0]["text"]
+
+
+def test_a_draft_belongs_to_a_route_decision_only(project, rl):
+    flow.approved(project, rl)
+    code, out, err = rl("decide", "--kind", "phase", "--draft", "--targets", "PH-0001", "--rationale", "x", who=C)
+    assert code != 0 and "--draft is for a route decision" in err
+    code, out, err = rl("review", "request", "D-0001", who="scientist-H1")  # the tree's route decision is final
+    assert code == 0 and "final already" in out  # a warning, as for a final conclusion draft
+
+
+# -- the tree builder is warned of a stage under a route being tested ----------------------------------------------------
+
+
+def test_the_tree_check_names_the_scientist_of_a_route_being_tested_when_a_stage_hangs_under_it(project, rl):
+    flow.approved(project, rl)  # H-0001 is being tested by scientist-H1
+    draft = """\
+why: one more stage of the route being tested, and a new route with a stage of its own.
+hypotheses:
+  - key: more
+    kind: stage
+    parent: H-0001
+    title: Five seeds
+    statement: Passed when the gap holds on five seeds, failed when it does not.
+    purpose: whether it is robust
+    source: docs/plan.md § Averaging
+    cost: about 0.05 cpu·h
+  - key: other
+    kind: main
+    parent: H-0001
+    title: Another way
+    statement: a second claim
+    purpose: whether it holds
+    source: docs/plan.md § Averaging
+    cost: about 0.01 cpu·h
+    tier: low
+  - key: step
+    kind: stage
+    parent: other
+    title: First step
+    statement: Passed when it runs, failed when it does not.
+    purpose: whether it runs
+    source: docs/plan.md § Averaging
+    cost: about 0.01 cpu·h
+"""
+    path = flow.tree_draft.draft_path(project.project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(draft, encoding="utf-8")
+    flow.tree_draft.constraints_draft(project.project).write_text(flow.CONSTRAINTS, encoding="utf-8")
+    code, out, err = rl("--json", "tree", "check", who="tree-builder")
+    assert code == 0, err
+    warnings = json.loads(out)["warnings"]
+    named = [w for w in warnings if "a stage of route H-0001, which scientist-H1 is testing" in w]
+    assert len(named) == 1 and "hypothesis 'more'" in named[0]  # the stage under the new route 'other' has none
+    assert "rl question --to scientist-H1 --on H-0001" in named[0] and "recorded as it is if you keep it" in named[0]

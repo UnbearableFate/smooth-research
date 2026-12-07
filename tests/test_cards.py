@@ -11,12 +11,40 @@ C, S = "coordinator", "scientist-H1"
 
 
 def test_every_card_is_within_its_length_and_the_common_part_within_its_own():
-    assert len(cards.COMMON.strip()) <= cards.COMMON_LIMIT == 1300
-    assert cards.LIMITS == {"coordinator": 4500, "scientist": 6000, "researcher": 4500, "reviewer": 3800,
-                            "tree": 3000, "advisor": 2000}
+    assert len(cards.COMMON.strip()) <= cards.COMMON_LIMIT == 900
+    assert cards.LIMITS == {"coordinator": 3100, "scientist": 5100, "researcher": 3600, "reviewer": 3300, "tree": 2450,
+                            "advisor": 2000}
     assert set(cards.LIMITS) == set(cards.CARDS)
     for role, limit in cards.LIMITS.items():
-        assert len(cards.card(role)) <= limit, f"{role}: {len(cards.card(role))} of {limit}"
+        for kind in cards.KINDS.get(role) or [None]:  # the card with each paragraph the pack may put under it
+            assert len(cards.card(role, kind)) <= limit, f"{role} {kind}: {len(cards.card(role, kind))} of {limit}"
+
+
+SESSION = {"coordinator": "coordinator", "scientist": "scientist-H1", "researcher": "researcher-T-0001",
+           "reviewer": "reviewer-RV-0001", "advisor": "advisor-AD-0001", "tree": "tree-builder"}
+
+
+def test_a_card_ends_with_the_guides_of_its_role_and_rl_guide_lists_the_same(project, rl):
+    from smooth_research import guides
+    for role in cards.CARDS:
+        lines = guides.when_lines(role)
+        assert cards.card(role).endswith(lines), role
+        listed = ok(rl("guide", who=SESSION[role]))
+        for g in guides.for_role(role):
+            assert f"- {g.when}: rl guide {g.topic}" in lines and f"- {g.topic}: {g.when}" in listed, (role, g.topic)
+        assert all(f"- {g.topic}: " not in listed for g in guides.GUIDES if role not in g.roles), role
+
+
+def test_the_paragraph_for_the_kind_of_work_is_in_the_card_of_that_kind_only():
+    for kind, text in cards.REVIEW_STANDARDS.items():
+        card = cards.card("reviewer", kind)
+        assert text in card
+        assert all(other not in card for k, other in cards.REVIEW_STANDARDS.items() if k != kind)
+    assert "plan: new stages a scientist proposes" in cards.card("reviewer", "plan")
+    assert "A consultation on routes" in cards.card("advisor", "routes")
+    assert "A consultation on routes" not in cards.card("advisor") and "Assess the state" in cards.card("advisor")
+    assert "Assess the state" not in cards.card("advisor", "routes")
+    assert cards.card("reviewer") == cards.card("reviewer", "design")  # no kind given: the one most reviews are
 
 
 def test_the_project_level_phase_is_not_on_any_card_and_the_phase_commands_stay():
@@ -37,12 +65,15 @@ def test_the_card_of_each_role_names_what_it_owns_and_what_goes_to_others():
         assert "rl inbox --item N" in text[role]  # the exact command of each handoff comes from the item
 
 
-def test_the_coordinator_card_has_a_line_for_each_kind_of_handoff_and_the_budget_rule():
-    text = " ".join(cards.COORDINATOR.split())
-    for handoff in ("build-tree:", "tree-approval:", "hypothesis-conclusion:", "decision-request:",
-                    "session-needs-decision:"):
+def test_the_coordinator_card_has_a_line_for_each_kind_of_handoff_and_points_to_the_budget_guide():
+    from smooth_research import guides
+    text = " ".join(cards.card("coordinator").split())
+    for handoff in ("build-tree:", "tree-approval:", "hypothesis-conclusion:", "decision-request:", "advice:",
+                    "session-needs-decision"):
         assert handoff in text, handoff
-    assert "within the total in docs/constraints.md it is yours" in text and "past the total, or with no total" in text
+    assert "rl guide budget" in text and "rl guide ask-advisor" in text
+    budget = " ".join(guides.BY_TOPIC["budget"].text.split())
+    assert "within the total in docs/constraints.md it is yours" in budget and "Past the total, or with no total" in budget
 
 
 # -- what the cards no longer carry has another source at the moment it is needed -----------------------------------------
@@ -83,7 +114,7 @@ def test_the_skill_holds_the_plugin_problem_details_and_the_manifest_formats():
     from pathlib import Path
     refs = Path(__file__).resolve().parents[1] / "plugin" / "skills" / "smooth-research" / "references"
     team, workflow = (refs / "team.md").read_text(), (refs / "workflow.md").read_text()
-    assert "## Plugin problems" in team and "set -C; cat > file" in team
+    assert "## Plugin problems" in team and "guide plugin-problem" in team
     assert "## The experiment manifest" in workflow and "## Result manifest" in workflow
     assert "### Raw artifact handoff" in workflow
 
@@ -102,8 +133,8 @@ BEFORE = {"pack": 5, "inbox_item": 13, "help": 4}
 
 def test_the_commands_each_role_runs_to_get_its_work_do_not_grow(project, rl):
     from measure_commands import drive, tally
-    calls, seen = drive(project, rl)
-    counted = tally(calls, seen, cards)
+    calls, seen, named = drive(project, rl)
+    counted = tally(calls, seen, cards, named)
     for kind, before in BEFORE.items():
         assert counted["total"][kind] <= before, (kind, counted)
     assert counted["total"]["commands"] >= 20  # the flow was driven

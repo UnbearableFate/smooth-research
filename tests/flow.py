@@ -148,9 +148,9 @@ def head(store, tid: str) -> str:
     return git(worktree(store, tid), "rev-parse", "HEAD")
 
 
-def dispatched(store, rl) -> None:
+def dispatched(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001") -> None:
     """The design review RV-0001 passes at the tested commit; the scientist dispatches T-0002 to researcher-T-0002."""
-    designed(store, rl)
+    designed(store, rl, draft, hypotheses)
     ok(rl("review", "request", "T-0002", who="scientist-H1"))
     ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", head(store, "T-0002")[:12],
           who="reviewer-RV-0001"))
@@ -178,9 +178,9 @@ def run_arm(store, rl, arm: str, seed: int = 0, minutes: float = 1) -> str:
     return json.loads(out)["result"]
 
 
-def delivered(store, rl) -> None:
+def delivered(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001") -> None:
     """The researcher runs both arms, writes evidence, commits outputs and delivers."""
-    dispatched(store, rl)
+    dispatched(store, rl, draft, hypotheses)
     r = "researcher-T-0002"
     res = [run_arm(store, rl, "single"), run_arm(store, rl, "mean3")]
     ok(rl("evidence", "add", "--task", "T-0002", "--summary", "mean3 error lower", "--level", "diagnostic",

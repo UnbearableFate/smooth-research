@@ -218,7 +218,7 @@ def test_a_log_empty_or_absent_when_recorded_stays_so_whatever_is_written_later(
 
 def test_the_reviewer_is_not_asked_to_check_counts_written_in_the_request():
     from smooth_research import cards
-    text = " ".join(cards.REVIEWER.split()) + " " + " ".join(cards.SCIENTIST.split())
+    text = " ".join(cards.card("reviewer", "design").split()) + " " + " ".join(cards.SCIENTIST.split())
     assert "counts in the review request" not in text and "write the counts into" not in text
     assert "test records in your pack" in text
     assert tasks.LOG_TAIL <= 400  # the same bound as the output tail a test record keeps

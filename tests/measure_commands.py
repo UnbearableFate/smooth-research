@@ -58,7 +58,7 @@ def cards_of(commit: str | None) -> types.ModuleType:
 
 
 def card_text(cards: types.ModuleType, role: str) -> str:
-    return " ".join((cards.CARDS[role].strip() + "\n\n" + cards.COMMON.strip()).split())
+    return " ".join(cards.card(role).split())
 
 
 def covered(text: str, group: str, action: str | None, options: set[str]) -> bool:
@@ -69,11 +69,13 @@ def covered(text: str, group: str, action: str | None, options: set[str]) -> boo
     return bool(spans) and options <= shown
 
 
-def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set]]:
-    """The whole hypothesis flow through `run` (a rl runner: (args, who=) -> (code, out, err)), with every call kept and
-    the handoffs each role is seen to have after each one."""
+def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set], dict[str, set]]:
+    """The whole hypothesis flow through `run` (a rl runner: (args, who=) -> (code, out, err)), with every call kept, the
+    handoffs each role is seen to have after each one, and the commands those items name (a card need not spell out
+    what `rl inbox --item N` prints: design 2026-12-07, advisor and direct tree edits, 6.1)."""
     calls: list[tuple[str | None, list[str]]] = []
     seen: dict[str, set] = {who: set() for who in ROLES}
+    named: dict[str, set] = {who: set() for who in ROLES}
 
     def rl(*args, who=None):
         calls.append((who, [str(a) for a in args]))
@@ -84,16 +86,18 @@ def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set
             for name in ROLES:
                 for item in inbox.for_recipient(tx, store.project.config, name):
                     seen[name].add((item.type, item.subject))
+                    named[name].add(item.cmd)
         return out
     flow.concluded(store, rl)
-    return calls, seen
+    return calls, seen, named
 
 
-def tally(calls, seen, cards: types.ModuleType) -> dict:
-    """The counts of a driven flow against the cards: per role and in all."""
+def tally(calls, seen, cards: types.ModuleType, named: dict[str, set] | None = None) -> dict:
+    """The counts of a driven flow against the cards: per role and in all. A command an item of the role names (its
+    `cmd`) is shown to it as the card would show it."""
     out: dict[str, dict] = {}
     for who, role in ROLES.items():
-        text = card_text(cards, role)
+        text = card_text(cards, role) + " " + " ".join(f"`{c}`" for c in sorted((named or {}).get(who, ())) if c)
         commands: dict[tuple[str, str | None], set[str]] = {}
         for caller, args in calls:
             if caller != who:
@@ -126,8 +130,8 @@ def measure(commit: str | None = None) -> dict:
                            ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.org")):
             os.environ[key] = value
         store = m._project(base / "flow")
-        calls, seen = drive(store, m._rl(m._capture()))
-    return tally(calls, seen, cards)
+        calls, seen, named = drive(store, m._rl(m._capture()))
+    return tally(calls, seen, cards, named)
 
 
 if __name__ == "__main__":

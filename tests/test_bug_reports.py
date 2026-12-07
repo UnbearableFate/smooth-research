@@ -14,16 +14,15 @@ from smooth_research.store import Store
 from conftest import git
 
 
-def test_every_role_card_carries_the_rule_without_naming_the_directory_and_the_details_are_in_the_skill():
+def test_every_role_card_points_to_the_plugin_problem_guide_and_the_guide_holds_the_details():
+    from smooth_research import guides
     for role in CARDS:
         text = " ".join(card(role).split())
-        assert "A plugin problem" in text and "in the directory the pack head names" in text, role
-        assert "set -C" in text and "references/team.md" in text and "bug-report" not in text, role
-    team = (Path(__file__).resolve().parents[1] / "plugin/skills/smooth-research/references/team.md").read_text()
-    team = " ".join(team.split())
+        assert "rl guide plugin-problem" in text and "bug-report" not in text, role
+    text = " ".join(guides.BY_TOPIC["plugin-problem"].text.split())
     for detail in ("the directory the pack head names", "mkdir -p", "NNN-<short-english-slug>.md", "set -C; cat > file",
                    "Do not change the plugin", "who you are and when", "the symptom", "the plugin build"):
-        assert detail in team, detail
+        assert detail in text, detail
 
 
 def test_the_pack_names_the_main_checkouts_directory_from_a_task_worktree(project, monkeypatch, tmp_path):

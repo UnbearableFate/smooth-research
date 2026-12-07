@@ -70,7 +70,7 @@ def test_dispatch_wait_survives_restore_and_older_tasks_keep_no_wait(tmp_path, r
             older.setattr(module, "SCHEMA_VERSION", 9)
         snapshot.restore(str(FROZEN / "schema-9"), str(old))
     code, out, err = rl("--project", old, "upgrade")
-    assert code == 0 and "from format 9 to 11 in place" in out, err
+    assert code == 0 and "from format 9 to 12 in place" in out, err
     with Store(find_project(str(old)), "test").read() as tx:
         assert tx.meta()["schema_version"] == schema.SCHEMA_VERSION
         assert not any(t.get("dispatch_wait_on") for t in tx.all("Task"))
@@ -94,6 +94,35 @@ def test_dispatch_wait_survives_restore_and_older_tasks_keep_no_wait(tmp_path, r
         items = inbox.for_recipient(tx, restored.project.config, "scientist-H1")
         assert not any(i.type == "dispatch-wait" for i in items)
         assert any(i.type == "hypothesis-task" and "RQ-0002" in i.note for i in items)
+
+
+def test_format_12_upgrades_a_format_11_project_and_leaves_its_consultations_and_reviews_as_they_were(tmp_path, rl,
+                                                                                                    monkeypatch):
+    root = tmp_path / "old"
+    with monkeypatch.context() as older:  # restored as the format 11 plugin does: the project stays in format 11
+        for module in (schema, snapshot, store_mod, upgrade):
+            older.setattr(module, "SCHEMA_VERSION", 11)
+        snapshot.restore(str(FROZEN / "schema-11"), str(root))
+    data = json.loads((FROZEN / "schema-11" / "snapshot.json").read_text())
+    monkeypatch.chdir(root)
+    code, out, err = rl("upgrade")
+    assert code == 0 and "from format 11 to 12 in place" in out, err
+    assert len(list((root / "research/state/backups").glob("schema-11-*"))) == 1
+    with Store(find_project(str(root)), "test").read() as tx:
+        assert tx.meta()["schema_version"] == 12
+        old = tx.require("RV-0001")
+        assert old["review_kind"] == "design" and old.get("routes") is None  # what was there is unchanged
+        assert len(tx.all("Ticket")) == len(data["nodes"]["Ticket"])
+    code, out, err = rl("advise", "ask", "--question", "why?", "--routes", "H1", who="coordinator")  # the new writers work
+    assert code == 0 and "AD-0001 waits for an advisor, about H-0001" in out, err
+
+
+def test_the_frozen_format_12_project_holds_a_consultation_on_routes_and_a_plan_review(tmp_path, monkeypatch):
+    _, data = restored("schema-12", tmp_path, monkeypatch)
+    tickets = {t["id"]: t for t in data["nodes"]["Ticket"]}
+    assert json.loads(tickets["AD-0001"]["routes"]) == ["H-0001"]
+    assert tickets["RV-0002"]["review_kind"] == "plan" and tickets["RV-0002"]["status"] == "passed"
+    assert tickets["RV-0001"].get("routes") is None  # the format 11 records are as they were
 
 
 def test_a_project_from_before_the_redesign_is_refused_with_what_to_do(tmp_path, rl, monkeypatch):

@@ -24,7 +24,7 @@ from .flags import Flags
 from .project import (CONFIG_NAME, MODEL_LISTS, RESEARCH_DIRS, Project, load_config, model_entries,
                       write_default_config)
 from .roles import Actor, need
-from .schema import ENUMS, LINKABLE, RELATIONS
+from .schema import ENUMS, LINKABLE, RELATIONS, TASK_DONE
 from .store import Store, Tx, _sort_key, label_of
 from .upgrade import environment
 from .util import RLError, atomic_write, digest_file, now_utc
@@ -657,11 +657,14 @@ def sealed_copy(exp: dict) -> dict:
 
 def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale: str | None, based_on: list[str] = (),
            status: str | None = None, supports: list[str] = (), challenges: list[str] = (), did: str | None = None,
-           means: str | None = None, highlights: list[dict] = (), rationale_file: str | None = None) -> dict:
+           means: str | None = None, highlights: list[dict] = (), rationale_file: str | None = None,
+           draft: bool = False) -> dict:
     """A decision: verdicts and stops usually by a scientist, route decisions by a scientist or the coordinator, the
     phase conclusion by the coordinator (ownership design 2026-11-28, 3.1). verdict and stop are drafts until rl
     decide --final, normally after a passing conclusion review; route and phase decisions are final now and change no
-    hypothesis. A phase conclusion opens the phase report for the user (it is on the research page)."""
+    hypothesis. A route decision with draft=True waits for its plan review the same way (design 2026-12-07, 5.4): the
+    stages a scientist proposes from the evidence are added once it passes. A phase conclusion opens the phase report
+    for the user (it is on the research page)."""
     fl = _flags(actor, *(("scientist", "coordinator") if kind == "route" else ("coordinator",) if kind == "phase"
                          else ("scientist",)), what=f"writing a {kind} decision")
     warnings = []
@@ -675,6 +678,9 @@ def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale:
         raise RLError("INVALID", f"a stop sets --status {'|'.join(STOPS)} (the hypothesis is not judged)")
     if kind in ("route", "phase") and status:
         raise RLError("INVALID", f"a {kind} decision changes no hypothesis state")
+    if draft and kind == "phase":
+        raise RLError("INVALID", "--draft is for a route decision that waits for its plan review (a verdict and a stop "
+                                 "are drafts already); a phase conclusion is final at once")
     if kind == "verdict" and not (did and means):
         raise RLError("INVALID", "a verdict carries the interpretation in two parts, --did (what was done) and "
                                  "--means (what it means), three sentences at most together, no copied numbers")
@@ -721,7 +727,7 @@ def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale:
                                     "recorded as given")
         task = _task_of(tx, actor)
         dec = tx.next_id("Decision")
-        final = kind in ("route", "phase")
+        final = kind in ("route", "phase") and not draft
         tx.create("Decision", {"id": dec, "kind": kind, "state": "final" if final else "draft",
                                "rationale": rationale, "evidence_status_set": status if kind == "verdict" else None,
                                "disposition_set": status if kind == "stop" else None, "did": did, "means": means,
@@ -746,6 +752,10 @@ def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale:
     staged = kind in ("verdict", "stop") and all(r.get("kind") == STAGE for r in recs)  # a stage is its scientist's own step
     if final:
         nxt = []
+    elif kind == "route":
+        nxt = [f"rl review request {dec} (a plan review of the stages you propose: the reviewer checks that they are "
+               f"needed); when it passes, rl decide --final {dec}, then add the stages: rl hypothesis add --kind stage "
+               f"--parent H-x .. --motivated-by {dec}"]
     elif staged:
         nxt = [f"rl decide --final {dec}; a review (rl review request {dec}) is yours to ask for, and due before a "
                "costlier stage"]
@@ -767,6 +777,8 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
         d = tx.require(dec, "Decision")
         if d["state"] == "final":
             return _result(dec, f"{dec} is already final")
+        if d["kind"] == "route":  # a route decision that waited for its plan review: no hypothesis changes with it
+            return _finalize_route(tx, store, fl, d)
         edges = [e for e in tx.out(dec, "decides") if e["label"] == "Hypothesis"]
         hyps = [tx.require(e["id"]) for e in edges]
         moved = [f"{e['id']} is at revision {h['revision']}, the draft decides revision {e.get('revision')}"
@@ -808,11 +820,67 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
         fl.write(tx, dec)
         tx.event("decision", dec, f"{d['kind']} final: {', '.join(h['id'] for h in hyps)} "
                                   f"{d.get('evidence_status_set') or d.get('disposition_set')}")
+        idle = [r for r in dict.fromkeys(route_of(tx, h["id"]) for h in hyps if h.get("kind") == STAGE)
+                if r and route_idle(tx, r)]  # (the last stage was decided or retired just now)
     from .inbox import recipients
     with store.read() as tx:  # the holders of tasks on hypotheses that assume these (3.2: upstream changed)
         tell = recipients(tx, store.project.config, ("upstream-changed",))
     return _result(dec, f"{dec} final; {', '.join(h['id'] for h in hyps)} -> "
-                        f"{d.get('evidence_status_set') or d.get('disposition_set')}", fl, wake=tell)
+                        f"{d.get('evidence_status_set') or d.get('disposition_set')}", fl, wake=tell,
+                   next=[IDLE_NEXT.format(route=r) for r in idle])
+
+
+def _finalize_route(tx: Tx, store: Store, fl: Flags, d: dict) -> dict:
+    """A draft route decision becomes final: its plan review's verdict stands, and a review that did not pass it, or no
+    review, is flagged all the same (unreviewed, open-findings). No hypothesis changes; the stages it brought are added
+    by the scientist with --motivated-by (design 2026-12-07, 5.2)."""
+    from .reviews import conclusion_flags, conclusion_judgement
+    dec = d["id"]
+    judged = conclusion_judgement(tx, dec, "plan")
+    for code, text in conclusion_flags(tx, dec, judged, "plan"):
+        fl.add(code, f"finalized: {text}")
+    broken = broken_basis(tx, d)
+    if broken:
+        fl.add("basis-broken", f"finalized while it rests on what no longer holds: {'; '.join(broken)}")
+    review = judged["round"]
+    cited = {e["id"] for e in tx.out(dec, "based_on")}
+    if review and review["id"] not in cited:
+        tx.link("based_on", dec, review["id"])
+    tx.update(dec, {"state": "final", "final_at": now_utc()})
+    fl.write(tx, dec)
+    targets = [e["id"] for e in tx.out(dec, "decides") if e["label"] == "Hypothesis"]
+    tx.event("decision", dec, f"route final: {', '.join(targets)}")
+    where = targets[0] if targets else "H-x"
+    return _result(dec, f"{dec} final (route decision on {', '.join(targets)})", fl,
+                   next=[f"add the stages it brought, each with rl hypothesis add --kind stage --parent {where} .. "
+                         f"--motivated-by {dec}; a stage it declined is not added"])
+
+
+IDLE_NEXT = ("no stage of {route} is left to do and it has no verdict: if the evidence decides it, write the verdict "
+             "as usual; if it does not, rl guide extend-route")
+
+
+def route_idle(tx: Tx, route: str) -> bool:
+    """A route being tested whose stages are all decided or retired, with no verdict, no draft decision and no unfinished
+    task under its hypothesis task: nothing is left to do but to conclude it or to take stock and propose stages
+    (design 2026-12-07, 5.1). A route that had no stages is tested by experiments on itself: never idle."""
+    r = tx.require(route, "Hypothesis")
+    if r.get("kind") == STAGE or r["evidence_status"] != "untested" or r["disposition"] != "active":
+        return False
+    stages = stages_of(tx, route)
+    if not stages or open_stages(tx, route):
+        return False
+    for hid in [route] + [k["id"] for _, k in stages]:
+        if any(tx.require(e["id"], "Decision")["state"] == "draft" for e in tx.inc(hid, "decides")):
+            return False  # a verdict, a stop or a plan is being worked on
+    for e in tx.inc(route, "targets"):
+        if e["label"] != "Task":
+            continue
+        t = tx.require(e["id"], "Task")
+        if t["kind"] == "hypothesis" and t["state"] not in TASK_DONE and any(
+                tx.require(k["id"], "Task")["state"] not in TASK_DONE for k in tx.inc(t["id"], "part_of")):
+            return False  # a task is still running under it
+    return True
 
 
 def _answered(tx: Tx, task_id: str) -> bool:

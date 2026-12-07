@@ -296,17 +296,18 @@ def last_passed_design(tx: Tx, task_ids: list[str]) -> tuple[dict, str] | None:
 def finding_target(t: dict, f: dict) -> str | None:
     """What the review that raised finding f looked at: the draft decision of a conclusion review (one round's reviews
     can look at a draft each, and each finding belongs to the draft its own review saw), the task of a design review."""
-    if t.get("review_kind") == "conclusion":
+    if t.get("review_kind") in ("conclusion", "plan"):
         return raised_pass(t, f).get("target") or t.get("target_id")
     return t.get("task_id")
 
 
-def conclusion_judgement(tx: Tx, decision_id: str) -> dict:
+def conclusion_judgement(tx: Tx, decision_id: str, kind: str = "conclusion") -> dict:
     """What stands for a draft verdict or stop, read from all the rounds that reviewed it (design 12-01, F2): the round
     whose latest answered review of this draft is the latest judgement and whether it passed; and the medium or higher
     findings still open on this draft in any round (a finding belongs to the draft the review that raised it looked
-    at). {round, passed, answered, earlier_pass, issues: [(round, finding)], notes}."""
-    rounds = [t for t in tx.all("Ticket") if t["kind"] == "review" and t.get("review_kind") == "conclusion"
+    at). {round, passed, answered, earlier_pass, issues: [(round, finding)], notes}. kind "plan": the same reading for a
+    draft route decision and its plan reviews (design 2026-12-07, 5.4)."""
+    rounds = [t for t in tx.all("Ticket") if t["kind"] == "review" and t.get("review_kind") == kind
               and any(p.get("target") == decision_id for p in t.get("passes") or [])]
     answered = [(i, t, p) for i, t in enumerate(rounds) for p in t.get("passes") or []
                 if p.get("target") == decision_id and p.get("verdict")]
@@ -325,20 +326,21 @@ def conclusion_passed(tx: Tx, decision_id: str) -> dict | None:
     return j["round"] if j["passed"] else None
 
 
-def conclusion_flags(tx: Tx, decision_id: str, judgement: dict | None = None) -> list[tuple[str, str]]:
-    """The flags finalizing a draft gets (5.2): unreviewed when its latest conclusion review did not pass it, and
-    open-findings for every medium or high finding still open on it in any round. They are read from the same
-    judgement finalize links from (based_on), so the text and the edge name the same round."""
-    j = judgement or conclusion_judgement(tx, decision_id)
+def conclusion_flags(tx: Tx, decision_id: str, judgement: dict | None = None,
+                     kind: str = "conclusion") -> list[tuple[str, str]]:
+    """The flags finalizing a draft gets (5.2): unreviewed when its latest conclusion (or, kind "plan", plan) review did
+    not pass it, and open-findings for every medium or high finding still open on it in any round. They are read from
+    the same judgement finalize links from (based_on), so the text and the edge name the same round."""
+    j = judgement or conclusion_judgement(tx, decision_id, kind)
     out = []
     r = j["round"]
     if not j["passed"]:
         if r is None:
-            out.append(("unreviewed", f"no conclusion review of {decision_id} passed"))
+            out.append(("unreviewed", f"no {kind} review of {decision_id} passed"))
         elif not j["answered"]:
-            out.append(("unreviewed", f"no conclusion review of {decision_id} passed ({r['id']} {r['status']})"))
+            out.append(("unreviewed", f"no {kind} review of {decision_id} passed ({r['id']} {r['status']})"))
         else:
-            out.append(("unreviewed", f"no conclusion review of {decision_id} passed: its latest, {r['id']} "
+            out.append(("unreviewed", f"no {kind} review of {decision_id} passed: its latest, {r['id']} "
                                       f"({r['status']}), did not" + (" (an earlier review that passed it does not "
                                                                     "stand)" if j["earlier_pass"] else "")))
     if j["issues"]:
@@ -395,7 +397,11 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
     inferred = KINDS.get(label)
     if inferred is None:
         raise RLError("INVALID", f"{target} is a {label}: a review is of an execute or preparation task (its current "
-                                 "commit) or of a draft verdict or stop (D-x)")
+                                 "commit), of a draft verdict or stop (D-x), or of a draft route decision (D-x: a "
+                                 "plan review)")
+    if inferred == "conclusion":
+        with store.read() as tx:  # a draft route decision proposes stages: the plan review of design 2026-12-07, 5.4
+            inferred = "plan" if tx.require(target, "Decision")["kind"] == "route" else "conclusion"
     if kind and kind != inferred:
         raise RLError("INVALID", f"{target} is a {label}, so its review is a {inferred} review (omit --kind)")
     kind = inferred
@@ -491,8 +497,9 @@ def _design_target(store: Store, tx: Tx, target: str, warnings: list[str], seen:
 
 def _conclusion_target(tx: Tx, target: str, warnings: list[str]) -> tuple[str | None, dict]:
     d = tx.require(target, "Decision")
-    if d["kind"] not in ("verdict", "stop"):
-        raise RLError("INVALID", f"{target} is a {d['kind']} decision: a conclusion review is of a verdict or stop")
+    if d["kind"] not in ("verdict", "stop", "route"):
+        raise RLError("INVALID", f"{target} is a {d['kind']} decision: a conclusion review is of a verdict or stop, a "
+                                 "plan review of a route decision")
     task = tx.get(d["task_id"], "Task") if d.get("task_id") else None
     if task and task["state"] in TASK_DONE:
         raise RLError("INVALID", f"{target}'s task {task['id']} is {task['state']}: its review rounds ended with it "
@@ -749,13 +756,13 @@ def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]],
     if not sep or not n.strip().isdigit():
         raise RLError("INVALID", f"--close ref {ref!r}: name the finding as RV-x#Fn")
     kind = t.get("review_kind")
-    if kind not in ("design", "conclusion"):
-        raise RLError("INVALID", f"{t['id']} is a {kind} review: only a design or a conclusion round closes findings "
-                                 "of earlier rounds")
+    if kind not in ("design", "conclusion", "plan"):
+        raise RLError("INVALID", f"{t['id']} is a {kind} review: only a design, a conclusion or a plan round closes "
+                                 "findings of earlier rounds")
     o = tx.get(other, "Ticket")
     if not o or o["kind"] != "review" or o.get("review_kind") != kind or other == t["id"] or \
             (kind == "design" and o.get("task_id") != t.get("task_id")):
-        what = f"design round of {t.get('task_id')}" if kind == "design" else "conclusion round"
+        what = f"design round of {t.get('task_id')}" if kind == "design" else f"{kind} round"
         raise RLError("INVALID", f"{ref} is not a finding of an earlier {what}")
     if not round_ended(tx, o):  # ended by the rule in force now: a limit that was lowered ends a round left answered
         raise RLError("INVALID", f"{other} is {o['status']}, not ended: its own reviewer closes its findings")
@@ -767,7 +774,7 @@ def _earlier_finding(tx: Tx, t: dict, ref: str, earlier: dict[str, list[dict]],
         raise RLError("NOT_FOUND", f"{ref} does not exist")
     if f["status"] in FINDING_CLOSED:
         raise RLError("INVALID", f"{ref} is {f['status']} already")
-    if kind == "conclusion":
+    if kind in ("conclusion", "plan"):
         now = (t.get("passes") or [{}])[-1].get("target") or t.get("target_id")
         was = finding_target(o, f)
         if was != now:
@@ -868,20 +875,25 @@ def finding_owner(tx: Tx, rv: dict, finding: dict | None) -> str:
 # -- advice ---------------------------------------------------------------------------------------------------
 
 
-def consult(store: Store, actor: Actor, question: str) -> dict:
-    """A scientist asks an advisor (8.7); the advisor session is told (result wake)."""
+def consult(store: Store, actor: Actor, question: str, routes: list[str] | None = None) -> dict:
+    """Someone asks an advisor (8.7); the advisor session is told (result wake). routes: the main hypotheses it is about
+    (design 2026-12-07, 3.1): ids or labels (a stage stands for its route), or all; a scientist that names none asks about
+    its own route, anyone else about no route in particular. The advisor's pack lists their evidence."""
+    from . import evidence_view
     fl = Flags(actor.name if actor else "?")
     need(actor, "scientist", what="a consultation", flags=fl)
     with store.write() as tx:
         ad = tx.next_id("Ticket", "AD")
         found = task_of(tx, actor)
         task = found["id"] if found else None
+        scope = evidence_view.routes_in(tx, routes) if routes else evidence_view.own_routes(tx, actor)
         tx.create("Ticket", {"id": ad, "kind": "advice", "status": "waiting", "advice_kind": "consult",
-                             "task_id": task, "requested_by": actor.name, "question": question})
+                             "task_id": task, "requested_by": actor.name, "question": question,
+                             "routes": scope or None})
         written = fl.write(tx, ad)
         tx.event("advice.requested", ad, question[:300])
-    return {"id": ad, "summary": f"{ad} waits for an advisor", "flags": written,
-            "wake": [session_name("advisor", ad)]}
+    return {"id": ad, "routes": scope, "flags": written, "wake": [session_name("advisor", ad)],
+            "summary": f"{ad} waits for an advisor" + (f", about {', '.join(scope)}" if scope else "")}
 
 
 def advise(store: Store, actor: Actor, ad: str, answer_doc: str) -> dict:
@@ -899,6 +911,9 @@ def advise(store: Store, actor: Actor, ad: str, answer_doc: str) -> dict:
         tx.update(ad, {"status": "closed", "answer_ref": ref, "answered_at": now_utc()})
         written = fl.write(tx, ad)
         tx.event("advice.answered", ad, ref)
-    return {"id": ad, "summary": f"{ad} answered ({ref}); {t['requested_by']} is told", "flags": written,
-            "wake": [t["requested_by"]]}
+        from . import evidence_view  # the scientist of each route still being tested hears it too (design 3.4)
+        scientists = [s for s in evidence_view.route_scientists(tx, t.get("routes") or []) if s != t["requested_by"]]
+    told = [t["requested_by"], *scientists]
+    return {"id": ad, "flags": written, "wake": told,
+            "summary": f"{ad} answered ({ref}); {', '.join(told)} {'is' if len(told) == 1 else 'are'} told"}
 

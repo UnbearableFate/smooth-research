@@ -19,8 +19,8 @@ from . import documents, gitops, inbox, labels, refs
 from .cards import LIMITS as CARD_LIMITS, bug_reports_line, card
 from .flags import line as flagline, open_flags
 from .project import constraint_tiers, usable_entries
-from .research import (STAGE, brief, last_final, parent_of, range_of, route_of, stages_of, task_design,
-                       task_experiment, tree_lines)
+from .research import (IDLE_NEXT, STAGE, brief, last_final, parent_of, range_of, route_idle, route_of, stages_of,
+                       task_design, task_experiment, tree_lines)
 from .reviews import blocking, open_issues, open_notes, per_round, round_ended, target_text, task_rounds
 from .roles import Actor, parse, task_of
 from .runs import attempt_status, executing
@@ -32,8 +32,8 @@ from .util import RLError, now_utc
 from .verify import design_count, hypothesis_lines, task_lines
 
 # the budget of the body (the sections); the whole pack may be as long as the role's card limit and this
-BUDGETS = {"coordinator": 6000, "scientist": 12000, "researcher": 7000, "reviewer": 6000, "advisor": 6000,
-           "tree": 12000}
+BUDGETS = {"coordinator": 6000, "scientist": 12000, "researcher": 7000, "reviewer": 6000, "advisor": 12000,
+           "tree": 12000}  # (the advisor's: a consultation on routes lists their evidence, design 2026-12-07, 3.2)
 CAPS = {role: CARD_LIMITS[role] + BUDGETS[role] for role in BUDGETS}  # the whole pack, head and card included
 
 KEEP, USEFUL, DROP = 0, 1, 2  # what a cut takes: DROP first, then USEFUL, KEEP never
@@ -393,15 +393,29 @@ def build(store: Store, actor: Actor) -> dict:
             raise RLError("INVALID", f"no pack for {actor.name}")
         blocks = body + _safe("Your inbox", "rl inbox", lambda: _inbox(tx, store, actor.name), KEEP)
         subagents = subagent_line(store, tx, actor.name)
+        kind = card_kind(tx, actor)
     from .launch import rl_command
     cli = rl_command(store.project)
     head = (f"# Pack · {actor.name} · {now_utc()[:16]} UTC\nRead from the records only; nothing was queried."
             + (f"\nThe CLI is {cli}: write that path wherever this pack says `rl`." if cli != "rl" else "")
             + (f"\n{subagents}" if subagents else "") + f"\n{bug_reports_line(store.project.root)}")
-    top = head + "\n\n" + card(role) + "\n\n"
-    # the whole pack is counted, head and card too; the savings of a short card are not given to the body
-    text = top + _fit(blocks, min(BUDGETS[role], CAPS[role] - len(top)))
+    top = head + "\n\n" + card(role, kind) + "\n\n"
+    # the whole pack is counted, head and card too, and the newline the command ends it with; the savings of a short card
+    # are not given to the body
+    text = top + _fit(blocks, min(BUDGETS[role], CAPS[role] - len(top) - 1))
     return {"pack": text, "summary": text}
+
+
+def card_kind(tx: Tx, actor: Actor) -> str | None:
+    """The kind of work the role's card has a paragraph for: the review kind of a reviewer's round, "routes" or "other" for
+    an advisor's consultation (design 2026-12-07, 6.1, third kind). None for a role whose card has no such paragraph and
+    for a ticket that is not there."""
+    if actor.role not in ("reviewer", "advisor") or not actor.subject:
+        return None
+    t = tx.get(actor.subject, "Ticket")
+    if t is None:
+        return None
+    return t.get("review_kind") if actor.role == "reviewer" else "routes" if t.get("routes") else "other"
 
 
 def subagent_line(store: Store, tx: Tx, name: str) -> str | None:
@@ -776,6 +790,11 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                  Block(own_title, rows[STAGES_KEPT:], USEFUL, "rl hypothesis list", from_end=True)] if rows else []) + \
             ([Block(context, rest, DROP, "rl hypothesis list", from_end=True)] if rest else []) or None
     blocks += _safe(own_title, "rl hypothesis list", stage_blocks)
+
+    def idle() -> list[str] | None:  # the stages are all done and the route has no verdict: what to do is told, not left to chance
+        found = [h["id"] for h in hyps if h.get("kind") != STAGE and route_idle(tx, h["id"])]
+        return [x[:1].upper() + x[1:] for x in (IDLE_NEXT.format(route=r) for r in found)] or None
+    blocks += _safe(own_title, "rl guide extend-route", idle, KEEP)
 
     def shape() -> list[str]:
         mark = {}
@@ -1152,6 +1171,25 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                 for f in open_findings(o) if finding_target(o, f) == d["id"]]
         return _earlier_findings(left, "this draft", '[{"ref": "RV-x#Fn", "status": "fixed|withdrawn"}]')
 
+    def plan_core() -> list[str]:
+        d = tx.require(lp.get("target") or r["target_id"], "Decision")
+        targets = [e["id"] for e in tx.out(d["id"], "decides") if e["label"] == "Hypothesis"]
+        out = [f"draft route decision {d['id']} ({d['state']}) by {d.get('author')}, on {', '.join(targets) or '-'}: "
+               "the stages it proposes are in the analysis below; they are not in the tree yet",
+               f"rationale: {_clip(d['rationale'], 400, f'rl show {d['id']}')}"]
+        return out + ["rests on " + brief(tx.require(e["id"]))[:200] for e in tx.out(d["id"], "based_on")]
+
+    def plan_analysis() -> list[Block]:
+        d = tx.require(lp.get("target") or r["target_id"], "Decision")
+        lines = _doc_text(store, tx, d.get("rationale_ref"), 4500)
+        return [Block(mat, lines, KEEP, f"rl show {d.get('rationale_ref')}")] if lines else []
+
+    def plan_evidence() -> list[Block]:
+        from . import evidence_view
+        d = tx.require(lp.get("target") or r["target_id"], "Decision")
+        found = evidence_view.views(tx, [e["id"] for e in tx.out(d["id"], "decides") if e["label"] == "Hypothesis"])
+        return _route_blocks(mat, found, "rl hypothesis evidence " + " ".join(v.route for v in found))
+
     def findings() -> list[Block]:
         every = r.get("findings") or []
         mark = lambda f: (f"{r['id']}#F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:200]}"  # noqa: E731
@@ -1183,6 +1221,9 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
         blocks += [*_safe(mat, ref, conclusion_core, KEEP), *_safe(mat, ref, conclusion_experiments),
                    *_safe(mat, ref, basis),
                    *_safe(mat, where, earlier_conclusion), *_safe(mat, ref, conclusion_useful)]
+    elif kind == "plan":  # a scientist's proposal of stages for its route, from the evidence (design 2026-12-07, 5)
+        ref = f"rl show {lp.get('target') or r.get('target_id')}"
+        blocks += [*_safe(mat, ref, plan_core, KEEP), *_safe(mat, ref, plan_analysis), *_safe(mat, ref, plan_evidence)]
     elif kind == "tree":  # older records only
         blocks += _safe(mat, "rl tree", lambda: tree_lines(tx))
     blocks += _safe("Findings so far", where, findings)
@@ -1194,14 +1235,39 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
 # -- advisor --------------------------------------------------------------------------------------------------
 
 
+def _route_blocks(title: str, found: list, fetch: str) -> list[Block]:
+    """The routes of an evidence view as blocks (the advisor's and a plan review's pack): each route's and stage's line and
+    what stands for it are kept, cut short when there is no room, after the claims and gates have gone; the evidence rows
+    and the experiments go before any of it, each cut naming its id (design 2026-12-07, 3.2)."""
+    lines = [x for v in found for x in v.core]
+    short = [_short_form(x) if head else None for v in found for x, head in zip(v.core, v.heads)]
+    return [Block(title, lines, KEEP, fetch, from_end=True, fold=True, short=short),
+            Block(title, [x for v in found for x in v.evidence], USEFUL, f"{fetch} · rl show EV-x", from_end=True),
+            Block(title, [x for v in found for x in v.experiments], USEFUL, f"{fetch} · rl show E-x", from_end=True)]
+
+
 def _advisor(store: Store, tx: Tx, actor: Actor) -> list[Block]:
-    """The consultation (the question) must stay; the material is useful."""
+    """The consultation (the question) must stay; so must the routes it is about with their stages and what stands for
+    each (the standing of each route, as evidence_view gives it). Useful: the task's material, the evidence rows and the
+    experiments, which go first when there is no room, each cut naming its ids."""
     a = tx.require(actor.subject, "Ticket")
 
     def card_lines() -> list[str]:
         out = [f"{a['id']} {a.get('advice_kind')} · {a['status']} · asked by {a.get('requested_by')}",
                f"question: {str(a.get('question'))[:1500]}"]
-        return out + (["project-level consultation"] if a.get("advice_kind") != "ruling" and not a.get("task_id") else [])
+        if a.get("routes"):
+            out.append("routes: " + ", ".join(a["routes"]))
+        return out + (["project-level consultation"] if a.get("advice_kind") != "ruling" and not a.get("task_id")
+                      and not a.get("routes") else [])
+
+    def routes_blocks() -> list[Block] | None:
+        from . import evidence_view
+        if not a.get("routes"):
+            return None
+        found = evidence_view.views(tx, a["routes"])
+        fetch = "rl hypothesis evidence " + " ".join(v.route for v in found)
+        title = "Routes: stages, standing, evidence"
+        return _route_blocks(title, found, fetch)
 
     def material() -> list[str]:
         out: list[str] = []
@@ -1221,6 +1287,7 @@ def _advisor(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                 out.append(usage_line(tx, task))
         return out
     return [*_safe("Advice card", f"rl show {a['id']}", card_lines, KEEP),
+            *_safe("Routes: stages, standing, evidence", "rl hypothesis evidence H-x", routes_blocks),
             *_safe("Material", "rl show H-x|D-x", material),
             Block("Fetch by id", ["rl show H-x|EV-x|D-x · rl paper search ..", "Not in this pack: task flow, code."],
                   KEEP)]

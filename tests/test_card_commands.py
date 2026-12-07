@@ -1,4 +1,4 @@
-"""The commands the role cards, the skills and the host notes tell agents to run exist (design 12-01, G4): each single-line
+"""The commands the role cards, the guides, the skills and the host notes tell agents to run exist (design 12-01, G4): each single-line
 `rl ...` command is read by this version's parser, so its subcommand, its options and its choices are known. A command
 that is written as a pattern (T-x|D-y, <commit>, [--optional ..]) is read with the first alternative, the placeholder
 as a word and the brackets taken off; a command that leaves out a required argument on purpose (a fragment) is
@@ -13,7 +13,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 
 
-from smooth_research import cards
+from smooth_research import cards, guides
 from smooth_research.cli import build_parser
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +25,7 @@ SKIP = ("setup", "--help", "-h")  # setup is the launcher's, and --help ends in 
 def sources() -> list[tuple[str, str]]:
     out = [(f"cards.{name}", getattr(cards, name)) for name in dir(cards)
            if name.isupper() and isinstance(getattr(cards, name), str)]
+    out += [(f"guides.{g.topic}", "\n".join([g.text, *g.host.values()])) for g in guides.GUIDES]
     for path in sorted([*(ROOT / "plugin" / "skills").rglob("*.md"), *(ROOT / "hosts").rglob("*.md")]):
         out.append((str(path.relative_to(ROOT)), path.read_text(encoding="utf-8")))
     return out

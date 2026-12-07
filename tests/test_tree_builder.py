@@ -74,7 +74,7 @@ def test_rl_start_opens_the_coordinator_and_the_coordinator_opens_the_tree_build
     assert "also report the variance" in prompt
     pack = ok(rl("pack", who=B))
     for text in ("Role: tree builder", "tree request 1: open", "Focus on small samples.", "not written yet",
-                 "the tree builder about the tree draft"):
+                 "The user talks to you in this pane"):
         assert text in pack, text
 
 

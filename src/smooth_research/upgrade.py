@@ -181,6 +181,8 @@ MIGRATIONS: list[Migration] = [
                  "attempt names and deliveries", _v9),
     Migration(10, "tasks can record an explicit dispatch wait; existing tasks have none", lambda tx: []),
     Migration(11, "tree approval handoffs and prompt deliveries are recorded from this version on", lambda tx: []),
+    Migration(12, "a consultation can name the routes it is about; a plan review is a review kind; existing records "
+                  "have neither", lambda tx: []),
 ]
 
 

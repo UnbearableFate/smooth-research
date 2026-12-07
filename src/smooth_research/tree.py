@@ -505,6 +505,35 @@ def tier_warnings(project: Project, d: Draft) -> None:
                               f"'- {h['tier']}: <ceiling>' in its Resource ceiling section)")
 
 
+def running_route_warnings(tx: Tx, d: Draft, parents: dict) -> None:
+    """A stage of the draft that hangs under a route being tested is that route's scientist's (design 2026-12-07, 4.3):
+    recording it tells the scientist nothing, so the check names the scientist. A warning; the draft is recorded all the
+    same. The route a stage belongs to is the recorded node its chain of stage entries ends at; a chain that ends in a
+    route of the draft is a new route, whose scientist there is none yet."""
+    from .evidence_view import route_scientists
+    from .research import route_of
+    by_key = {h["key"]: h for h in d.hypotheses}
+    for h in d.hypotheses:
+        if h.get("kind") != "stage" or dropped(h):
+            continue
+        cur, seen = parents.get(h["key"]), set()
+        while cur and cur[0] == "draft" and cur[1] not in seen:
+            seen.add(cur[1])
+            above = by_key.get(cur[1])
+            cur = parents.get(cur[1]) if above and above.get("kind") == "stage" else None
+        if not cur or cur[0] != "record":
+            continue
+        route = route_of(tx, cur[1])
+        who = route_scientists(tx, [route]) if route else {}
+        if who:
+            name = ", ".join(who)
+            d.warnings.append(
+                f"hypothesis {h['key']!r}: a stage of route {route}, which {name} is testing. A stage of a route being "
+                f"tested is its scientist's: recording it here tells {name} nothing. Pass the user's words on (rl "
+                f"question --to {next(iter(who))} --on {route} --text \"the user: ..\") and leave the entry out; "
+                "recorded as it is if you keep it")
+
+
 def entry_line(h: dict) -> str:
     """One line per entry for the user (3): key, kind, title, tier, cost, parent; and the doubt's decision. A stage has
     no tier: the route's budget covers it."""
@@ -551,7 +580,7 @@ def check(store: Store) -> dict:
         if owner := consumed_draft(tx, digest_bytes(d.data)):
             return {"id": owner, "summary": f"retained draft completed by route {owner}"}
         if d.parsed:
-            resolve(tx, d)
+            running_route_warnings(tx, d, resolve(tx, d))
     if d.parsed:
         tier_warnings(store.project, d)
     cons = constraints_draft(store.project)
@@ -1274,6 +1303,11 @@ then large", gets the route alone: do not split it. Its scientist plans the test
 branches and retires the stages itself while testing; the coordinator schedules routes only. Tiers and doubts go on
 routes: a stage takes no tier (the route's budget covers all its stages), and a doubt on a stage is kept as written
 (the stage stays active; the user is asked only about routes).
+
+A stage of a route that is being tested now is its scientist's, not the draft's: do not write it. When the user asks
+for one, pass their words to that scientist (rl question --to scientist-Hx --on H-x --text "the user: .."; rl tree
+check names the scientist when a draft holds such a stage). A stage under a route that is not being tested yet, or is
+decided, goes in the draft as the user wants it.
 
 ## Shared preparation: the root
 

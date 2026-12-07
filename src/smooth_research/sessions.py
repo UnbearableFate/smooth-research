@@ -120,6 +120,9 @@ def untold(tx: Tx, config: dict, name: str, s: dict | None, work_only: bool = Tr
             if not i.told_in(told)]
 
 
+# what every "could not notify" says after the cause (design 2026-12-07, 6.1): the sender's work is done and kept
+SAVED = "your record is saved, and {name} finds the item in rl inbox"
+
 NOTICE_BUDGET_S = 90.0  # how long the writes that note what a notice did may wait for the store, in all (2.3)
 _HANDOFF: contextvars.ContextVar = contextvars.ContextVar("handoff_deadline", default=None)
 
@@ -834,8 +837,9 @@ def _wake(store: Store, name: str, open_it: bool, closures: frozenset[str]) -> s
                 waiting = inbox.for_recipient(tx, store.project.config, name)
             if not waiting:
                 return f"{name}: nothing waits on it"
-            return (f"could not notify {name}: {problem}; remedy: rl session open {name} (in a herdr pane), rl session "
-                    f"open {name} --print for the command that starts it by hand in a terminal, or rl resume")
+            return (f"could not notify {name}: {problem}; {SAVED.format(name=name)}; remedy: rl session open {name} (in a "
+                    f"herdr pane), rl session open {name} --print for the command that starts it by hand in a terminal, "
+                    "or rl resume")
         s, pane, info = live(store, name)
         if s is not None and tree_is_closing(store.project, s):
             return f"{name}: its previous session is closing; the new request remains open"
@@ -876,9 +880,10 @@ def _wake(store: Store, name: str, open_it: bool, closures: frozenset[str]) -> s
         why = delivery.issue
         if why is None:
             return f"{name}: told " + ", ".join(f"{i.type} {i.subject}" for i in delivery.shown)
-        return f"{name}: {why}" if delivered(why) else f"could not notify {name}: {why}; it sees the items in rl inbox"
+        return f"{name}: {why}" if delivered(why) else f"could not notify {name}: {why}; {SAVED.format(name=name)}"
     except RLError as exc:
-        return f"could not notify {name}: {exc.message[:300]}; remedy: rl session open {name} or rl resume"
+        return (f"could not notify {name}: {exc.message[:300]}; {SAVED.format(name=name)}; remedy: rl session open "
+                f"{name} or rl resume")
 
 
 def wake_all(store: Store, names: list[str], closures: list[inbox.Item] | None = None) -> list[str]:
@@ -948,7 +953,8 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
         items = items if items is not None else inbox.work(inbox.for_recipient(tx, store.project.config, name))
     entry = choose_entry(store, actor.role)
     if entry is None:
-        return f"could not open {name}: no usable model entry for the {actor.role} (models.{actor.role})"
+        return (f"could not open {name}: no usable model entry for the {actor.role} (models.{actor.role}); "
+                f"{SAVED.format(name=name)}")
     with store.write() as tx:
         if open_record(tx, name):  # opened meanwhile by another command: that one runs
             return f"{name}: being started by another command"
@@ -985,8 +991,9 @@ def _open_session(store: Store, name: str, items: list[inbox.Item] | None = None
                 alive = {}
             return (f"could not open {name}: an agent with its herdr name is alive" +
                     (f" in {alive['pane_id']}" if alive.get("pane_id") else "") + ", in a tab rl did not make for it, so "
-                    f"rl closes nothing there; close that pane in herdr (or let it finish), then rl session open {name}")
-        return f"could not open {name}: {exc.message[:300]}; remedy: rl session open {name}"
+                    f"rl closes nothing there; close that pane in herdr (or let it finish), then rl session open {name}; "
+                    f"{SAVED.format(name=name)}")
+        return f"could not open {name}: {exc.message[:300]}; {SAVED.format(name=name)}; remedy: rl session open {name}"
     # a new fresh budget for what is written now: the agent's start (up to 90 s) is not part of the time the writes after it
     # may wait for the store (design 2026-12-01, B6)
     _HANDOFF.set(time.monotonic() + NOTICE_BUDGET_S)

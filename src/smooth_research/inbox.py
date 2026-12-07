@@ -229,7 +229,8 @@ class Rules:
         if with_researchers:
             return f"tasks with researchers: {', '.join(with_researchers)}"
         rounds = self.waiting_rounds(mine) + [t for t in self.tickets if t["kind"] == "review"
-                                              and t["status"] == "waiting" and t.get("review_kind") == "conclusion"
+                                              and t["status"] == "waiting"
+                                              and t.get("review_kind") in ("conclusion", "plan")
                                               and t.get("task_id") == task["id"]]
         if rounds:
             return f"review {rounds[0]['id']} with its reviewer"
@@ -668,10 +669,10 @@ class Rules:
                          since=p.get("retargeted_at") or p.get("requested_at") or r["created_at"],
                          frm=p.get("requested_by"), note=self.with_flags(r, note), extra={"pass": pass_key(r)})
                 continue
-            if r.get("review_kind") not in ("design", "conclusion") or r["status"] == "escalated":
+            if r.get("review_kind") not in ("design", "conclusion", "plan") or r["status"] == "escalated":
                 self.resting.add(r["id"])  # older records: tree rounds, escalated rounds
                 continue
-            d = decisions.get(p.get("target") or r.get("target_id") or "") if r["review_kind"] == "conclusion" else None
+            d = decisions.get(p.get("target") or r.get("target_id") or "") if r["review_kind"] != "design" else None
             if self.superseded(r, d, decisions):
                 self.resting.add(r["id"])  # a newer round on the same work says what comes next
                 continue
@@ -719,11 +720,15 @@ class Rules:
                              cmd="rl pack", note=self.with_flags(r, listed(left) if dispatch_wait(self.tx, task) else None),
                              extra={"pass": f"{r['id']}.{pass_key(r)}"})
                 continue
+            kinds = ("route",) if r["review_kind"] == "plan" else ("verdict", "stop")
             newer = [x for x in self.decisions if r.get("task_id") and x.get("task_id") == r["task_id"] and d
-                     and x["id"] != d["id"] and x["kind"] in ("verdict", "stop") and x["created_at"] > since
+                     and x["id"] != d["id"] and x["kind"] in kinds and x["created_at"] > since
                      and same_hypotheses(self.draft_targets(x["id"]), self.draft_targets(d["id"]))]
             if not d or d["state"] != "draft" or newer or (task and task["state"] not in ("active", "blocked")):
                 self.resting.add(r["id"])  # finalized, superseded by a newer draft, or its task delivered
+                continue
+            if r["review_kind"] == "plan":
+                self.plan_verdict(r, d, task, author, reviewer, since, left, notes, over, how, listed)
                 continue
             if not over:
                 self.task_action(task, type="review-verdict", to=author, subject=r["id"], frm=reviewer, since=since,
@@ -742,6 +747,34 @@ class Rules:
                          cmd=f"rl decide --final {d['id']}", note=self.with_flags(r, None),
                          extra={"pass": f"{r['id']}.{pass_key(r)}"})
 
+    def plan_verdict(self, r: dict, d: dict, task: dict | None, author: str, reviewer: str, since: str, left: list[dict],
+                     notes: list[dict], over: bool, how: str, listed) -> None:
+        """The author's item on a plan review (design 2026-12-07, 5.2): when it passed, finalize the route decision and
+        add its stages; when it did not, revise the proposal and ask again, or add no stage and report to the user that
+        the route has nothing left to do (rl guide extend-route)."""
+        route = next(iter(sorted(self.draft_targets(d["id"]))), "H-x")
+        report = "add no stage and report: rl request --stuck .. --options .. --recommend .. (rl guide extend-route)"
+        if r["status"] == "passed":  # (the last review of a round passes it with findings still open: flagged)
+            self.task_action(task, type="review-verdict", to=author, subject=d["id"], frm=reviewer, since=since,
+                     ask=f"{how}: rl decide --final {d['id']}" + (" (the flags go with it)" if left else "")
+                         + f", then add its stages: rl hypothesis add --kind stage --parent {route} .. "
+                           f"--motivated-by {d['id']}",
+                     cmd=f"rl decide --final {d['id']}", note=self.with_flags(r, listed(left) if left else None),
+                     extra={"pass": f"{r['id']}.{pass_key(r)}"})
+        elif not over:
+            what = f"{len(left)} finding(s) open" if left else "no finding, but it did not pass"
+            self.task_action(task, type="review-verdict", to=author, subject=r["id"], frm=reviewer, since=since,
+                     ask=f"the plan review did not pass ({what}): write the revised draft (rl decide --kind route "
+                         f"--draft ..) and ask for the recheck, or {report}",
+                     cmd=f"rl review request D-y --recheck-of {r['id']}",
+                     note=self.with_flags(r, listed(left)), extra={"pass": pass_key(r)})
+        else:
+            self.task_action(task, type="review-verdict", to=author, subject=d["id"], frm=reviewer, since=since,
+                     ask=f"{how}: the stages are not accepted as proposed. {report[0].upper() + report[1:]}; or "
+                         f"finalize {d['id']} (the flags go with it) and add them all the same",
+                     cmd="rl request --stuck .. --options .. --recommend ..",
+                     note=self.with_flags(r, listed(left)), extra={"pass": f"{r['id']}.{pass_key(r)}"})
+
     def draft_targets(self, decision_id: str) -> set[str]:
         """The hypotheses a draft decides (its decides edges), read once for a pass."""
         if decision_id not in self._decided:
@@ -754,7 +787,7 @@ class Rules:
         nothing of another's (review point 1, finding 1)."""
         same_task = self.rounds.get((r.get("task_id"), r.get("review_kind")), [])
         later = same_task[[x["id"] for x in same_task].index(r["id"]) + 1:] if r.get("task_id") else []
-        if r["review_kind"] != "conclusion":
+        if r["review_kind"] not in ("conclusion", "plan"):
             return bool(later)
         if not d:
             return False
@@ -832,14 +865,46 @@ class Rules:
                          and d["created_at"] > (t.get("answered_at") or "")]
                 task = self.by_id.get(t.get("task_id") or "")
                 if task is None and not t.get("task_id"):
-                    pending = not any(self.tx.require(e["id"], "Decision").get("author") == t["requested_by"]
-                                      for e in self.tx.inc(t["id"], "based_on"))
+                    pending = not self.based_on(t, t["requested_by"]) and not self.taken_forward(t)
                 else:
                     pending = not later and task and task["state"] not in TASK_DONE + ("delivered",)
                 if pending:
                     self.add(type="advice", to=t["requested_by"], subject=t["id"], ask="read the advice and decide "
                              "(a short route decision)", cmd=f"rl show {t['answer_ref']}",
                              since=t.get("answered_at") or now_utc(), frm=session_name("advisor", t["id"]))
+                if t.get("routes"):
+                    self.route_advice(t)
+
+    def based_on(self, t: dict, who: str) -> bool:
+        """Whether a decision of this session rests on the advice (rl decide --based-on AD-x)."""
+        return any(self.tx.require(e["id"], "Decision").get("author") == who for e in self.tx.inc(t["id"], "based_on"))
+
+    def taken_forward(self, t: dict) -> bool:
+        """Whether the advisor's answer went to the tree builder: a tree request names its document (rl tree open
+        --from <the answer>), which is what the user taking it forward comes to."""
+        from . import documents, tree
+        try:
+            path = documents.resolve(self.tx, t["answer_ref"])["source_path"]
+        except (RLError, KeyError):
+            return False
+        return any(path in (r.get("documents") or []) for r in tree.requests(self.tx))
+
+    def route_advice(self, t: dict) -> None:
+        """Advice on routes reaches the scientist of each route still being tested (design 2026-12-07, 3.4): the stages it
+        proposes for that route are theirs to adopt or decline. Their item stays until they record a decision that rests
+        on the advice (a route decision, --based-on), or their task is over. The asker, when it is one of them, has its
+        item above."""
+        from . import evidence_view
+        for who, routes in evidence_view.route_scientists(self.tx, t["routes"]).items():
+            if who == t["requested_by"] or self.based_on(t, who):
+                continue
+            first = routes[0]
+            self.add(type="advice", to=who, subject=t["id"], frm=session_name("advisor", t["id"]),
+                     ask=f"advice on your route {', '.join(routes)}: decide which of its stage proposals you adopt, "
+                         f"and why: rl decide --kind route --targets {first} --based-on {t['id']} --rationale .., then "
+                         "rl hypothesis add --kind stage .. --motivated-by D-x for each one adopted",
+                     cmd=f"rl show {t['answer_ref']}", since=t.get("answered_at") or now_utc(),
+                     note=f"asked by {t['requested_by']}: {' '.join(str(t.get('question') or '').split())[:120]}")
 
     def jobs(self) -> None:
         for a in self.attempts:
