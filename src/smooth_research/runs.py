@@ -119,7 +119,8 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
             config, split = manifest.effective(exp["manifest"], arm, config, split)
             # what this run is checked against later, whatever the experiment becomes: its sealed revision and arm
             design = {"experiment": exp["id"], "revision": exp["revision"], "manifest_digest": exp["manifest_digest"],
-                      "design_commit": exp["design_commit"], "arm": manifest.arm(exp["manifest"], arm),
+                      "design_commit": exp["design_commit"], "question": exp.get("question"),  # (the question it was sealed with)
+                      "arm": manifest.arm(exp["manifest"], arm),
                       "allowed": list(exp["manifest"].get("allowed") or [])}
     # a test job is bound to the command it runs (tasks.test --record)
     tested = None
@@ -301,7 +302,10 @@ def _comparable(spec: dict, other: dict) -> str:
     """A retry repeats its run's spec, including the design it was sealed against: a run of another revision is a
     new run. Only a run registered before runs kept their design (it has none) is compared without it."""
     keep_design = "design" in spec and "design" in other
-    return digest_json({k: v for k, v in spec.items() if keep_design or k != "design"})
+    out = {k: v for k, v in spec.items() if keep_design or k != "design"}
+    if isinstance(out.get("design"), dict):  # the question it was sealed with is kept for readers, not part of what repeats
+        out["design"] = {k: v for k, v in out["design"].items() if k != "question"}
+    return digest_json(out)
 
 
 def _to_tell(store: Store, attempts: list[str]) -> dict:

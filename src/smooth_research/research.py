@@ -641,7 +641,10 @@ def design_key(exp: dict | None) -> str | None:
 
 
 def design_id(tx: Tx, task_id: str) -> str | None:
-    """The key of the experiment as it stands now for a task (design_key)."""
+    """The key of the experiment as it stands now for a task (design_key). A preparation task has none: its tests are
+    recorded under no design (tasks.test_target), whatever experiment it names."""
+    if tx.require(task_id, "Task")["kind"] == "prep":
+        return None
     return design_key(task_experiment(tx, task_id))
 
 

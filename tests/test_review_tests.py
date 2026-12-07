@@ -424,3 +424,67 @@ def test_a_review_asked_after_a_changed_design_counts_the_command_of_that_design
     tests = material(rl, who="reviewer-RV-0002")
     assert "semantic tests: echo VALIDATE_V2" in tests
     assert "test pass: echo VALIDATE_V2" in tests and "another command" not in tests
+
+
+# -- the final recheck -------------------------------------------------------------------------------------------------
+
+
+def test_a_log_that_did_not_resolve_is_never_opened_even_when_its_name_names_another_job_by_then(project, rl, monkeypatch):
+    """`current` points to a 003 that is not there at resolution; by the time the log would be read it points to 002, which
+    has a log. The record keeps the path as written and is unreadable: no text of the other job."""
+    flow.designed(project, rl)
+    job_mode(project)
+    base = project.project.root / "scratch"
+    (base / "002").mkdir(parents=True)
+    (base / "002" / "job.log").write_text("002 results\n")
+    os.symlink("003", base / "current")  # dangling: strict resolution fails
+    monkeypatch.chdir(base)
+    real = tasks.source_check
+
+    def swapping(*args, **kwargs):  # a call that comes between the resolution and the sampling
+        if (base / "current").is_symlink() and os.readlink(base / "current") == "003":
+            os.unlink(base / "current")
+            os.symlink("002", base / "current")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(tasks, "source_check", swapping)
+    att = job(rl, "t1", "current/job.log")
+    assert os.readlink(base / "current") == "002"  # the swap happened
+    monkeypatch.chdir(project.project.root)
+    with project.read() as tx:
+        [record] = [t for t in tx.require("T-0002")["tests"] if t.get("attempt") == att]
+    assert record["detail"] == f"job {att}, log {base}/current/job.log"  # as written, from the working directory
+    assert record["log_state"] == "unreadable" and "log_tail" not in record and record["outcome"] == "pass"
+    ok(rl("review", "request", "T-0002", who=S))
+    assert "002 results" not in material(rl) and "not readable when the result was recorded" in material(rl)
+
+
+def test_a_preparation_task_that_names_an_experiment_is_counted_by_its_done_check_not_the_experiments_tests(project, rl):
+    """T-0003 is a preparation task with --experiment E-0001: its tests are recorded under its done check and no design key.
+    The review counted the experiment's command, so a changed done check at one commit did not move the waiting review."""
+    flow.designed(project, rl)  # T-0002 executes E-0001: `cd src/avg && python3 test_sim.py`
+    ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", "echo PREP_DONE",
+          "--experiment", "E-0001", who=S))
+    wt = flow.worktree(project, "T-0003")
+    (wt / "f.txt").write_text("x\n")
+    flow.git(wt, "add", "-A")
+    flow.git(wt, "commit", "-qm", "work")
+    ok(rl("task", "test", "T-0003", who=S))  # ran `echo PREP_DONE`
+    code, out, err = rl("--json", "review", "request", "T-0003", who=S)
+    assert code == 0, err
+    assert not [w for w in json.loads(out)["warnings"] if "no test is recorded" in w]  # its own test counts
+    with project.read() as tx:
+        asked = tx.require("RV-0001")["passes"][-1]
+    assert asked["command"] == "echo PREP_DONE" and "design" not in asked  # the done check, and no design key
+    assert asked["design_snapshot"]["id"] == "E-0001"  # the experiment is still what the reviewer reads
+    tests = material(rl, who="reviewer-RV-0001")
+    assert "test pass: echo PREP_DONE" in tests and "another command" not in tests
+    ok(rl("task", "set", "T-0003", "--done-check", "echo PREP_DONE_V2", who=S))  # the code did not change
+    code, out, err = rl("--json", "review", "request", "T-0003", "--recheck-of", "RV-0001", who=S)
+    assert code == 0, err
+    asked = json.loads(out)
+    assert "already waits" not in asked["summary"] and any("no test is recorded" in w for w in asked["warnings"])
+    with project.read() as tx:
+        assert tx.require("RV-0001")["passes"][-1]["command"] == "echo PREP_DONE_V2"  # moved to the new done check
+    ok(rl("task", "test", "T-0003", who=S))
+    tests = material(rl, who="reviewer-RV-0001")
+    assert "test pass: echo PREP_DONE_V2" in tests

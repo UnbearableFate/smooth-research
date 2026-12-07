@@ -461,12 +461,17 @@ def _design_target(store: Store, tx: Tx, target: str, warnings: list[str], seen:
     from .research import design_key, sealed_copy, task_experiment
     exp = task_experiment(tx, target)  # what the reviewer is shown and what the verdict clears
     entry = {"commit": commit, "target": target}
-    if exp:
-        entry.update(design=design_key(exp), design_snapshot=sealed_copy(exp))
     from .tasks import classify_tests, test_record_lines, test_target
-    # what the pass counts as its test: from the same snapshot as the design key (the semantic tests of the design under
-    # review: the task's last dispatch may be of an older revision), or a preparation task's done check
-    entry["command"] = exp.get("semantic_tests") if exp else test_target(tx, task)[0]
+    if task["kind"] == "prep":
+        # a preparation task is tested by its done check and has no design key, even when it names an experiment (what its
+        # tests are recorded under, test_target); the experiment's snapshot is only what the reviewer reads
+        entry["command"] = test_target(tx, task)[0]
+        if exp:
+            entry["design_snapshot"] = sealed_copy(exp)
+    else:
+        if exp:  # the design key and the command come from the one snapshot under review (the task's last dispatch may be
+            entry.update(design=design_key(exp), design_snapshot=sealed_copy(exp))  # of an older revision)
+        entry["command"] = exp.get("semantic_tests") if exp else test_target(tx, task)[0]
     classified = classify_tests(task, commit, entry.get("design"), entry["command"])
     same, other, unknown = classified
     if not same:  # the reviewer's pack shows what was tested at this commit: say so when that is nothing of this design

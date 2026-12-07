@@ -865,14 +865,16 @@ def test_cited_evidence_is_shown_with_the_design_it_ran_under_not_the_one_the_ta
     ok(rl("review", "request", "D-0003", who=S))
     material = section(ok(rl("pack", who="reviewer-RV-0003")), "Material")
     ev_line = next(x for x in material.splitlines() if "run RUN-" in x and "EV-0001" in x)
-    assert ev_line.startswith(f"sealed design E-0001@1 at {first['design_commit'][:12]} (run ")
+    assert ev_line.startswith(f"EV-0001 ran under sealed design E-0001@1 at {first['design_commit'][:12]} (run ")
     assert "Does the second revision hold" not in ev_line  # revision 2's question is not hung on revision 1's evidence
-    assert "is mean3 better?" in ev_line  # revision 1's own, which the review of it was shown, is
-    with project.write() as tx:  # when no copy of that revision's text is kept anywhere, the line says so and names the run
-        for rv in ("RV-0001", "RV-0002"):
-            tx.update(rv, {"passes": [{**p, "design_snapshot": None} for p in tx.require(rv)["passes"]]})
+    assert "is mean3 better?" in ev_line  # the question the runs were sealed with (kept in the run), is
+    with project.write() as tx:  # a run registered before runs kept it: no copy of that design is left to confirm the text
+        for run in tx.all("Run"):
+            spec = run["spec"]
+            if spec.get("design"):
+                tx.update(run["id"], {"spec": {**spec, "design": {k: v for k, v in spec["design"].items() if k != "question"}}})
     gone = next(x for x in section(ok(rl("pack", who="reviewer-RV-0003")), "Material").splitlines() if "run RUN-" in x)
-    assert "question is no longer kept" in gone and "is mean3 better?" not in gone and "Does the second" not in gone
+    assert "cannot be confirmed" in gone and "is mean3 better?" not in gone and "Does the second" not in gone
     second = next(x for x in material.splitlines() if x.startswith("sealed design E-0001@2 at "))
     assert "Does the second revision hold" in second and "run " not in second  # the task's other design: background
     assert material.index(ev_line) < material.index(second)
@@ -964,3 +966,142 @@ def test_the_gate_section_is_one_short_line_per_stage_when_the_pack_is_tight_and
     short = [x for x in tight.splitlines() if x.startswith("tests the stage ")]
     assert short and all("; gate: " in x and "its gate" not in x for x in short)  # shortened: the id and a cut gate
     assert all(re.search(r"\(H-\d{4}\)", x) for x in short)
+
+
+# -- the final recheck -------------------------------------------------------------------------------------------------
+
+
+def edited_then_sealed(project, rl, redispatch: bool) -> str:
+    """RV-0001 reviews the training-data question at E-0001@1; the question is edited to held-out within the same revision;
+    RV-0002 passes it and the task is dispatched; EV-0001 is drawn from two runs; with redispatch the task is dispatched
+    again at revision 2. The scientist then drafts the verdict on EV-0001 and asks for its review; returns that review's id."""
+    r = "researcher-T-0002"
+    flow.designed(project, rl)
+    ok(rl("experiment", "set", "E-0001", "--question", "Does it work on training data?", who=S))
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", flow.head(project, "T-0002")[:12], who="reviewer-RV-0001"))
+    ok(rl("experiment", "set", "E-0001", "--question", "Does it work on held-out data?", who=S))  # still revision 1
+    with project.read() as tx:
+        assert tx.require("E-0001")["revision"] == 1
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", flow.head(project, "T-0002")[:12], who="reviewer-RV-0002"))
+    ok(rl("task", "dispatch", "T-0002", "--note", "both arms", who=S))
+    res = [flow.run_arm(project, rl, "single"), flow.run_arm(project, rl, "mean3")]
+    ok(rl("evidence", "add", "--task", "T-0002", "--summary", "mean3 error lower", "--level", "diagnostic",
+          "--results", ",".join(res), who=r))
+    wt = flow.worktree(project, "T-0002")
+    flow.git(wt, "add", "research/work/T-0002")
+    flow.git(wt, "commit", "-qm", "results")
+    if redispatch:
+        ok(rl("experiment", "set", "E-0001", "--question", "Does it generalise to a new split?", "--reason", "another question",
+              who=S))
+        ok(rl("task", "test", "T-0002", who=r))
+        ok(rl("review", "request", "T-0002", who=S))
+        ok(rl("review", "answer", "RV-0003", "--verdict", "pass", "--at", flow.head(project, "T-0002")[:12],
+              who="reviewer-RV-0003"))
+        ok(rl("task", "dispatch", "T-0002", "--note", "again, revision 2", who=S))
+    ok(rl("task", "test", "T-0002", who=r))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "mean3 lowers the error (EV-0001)", "--limitations", "one seed", who=r))
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "simulated both arms", "--means", "averaging helps here", who=S))
+    return json.loads(ok(rl("--json", "review", "request", "D-0003", who=S)))["id"]
+
+
+def strip_saved_questions(project) -> None:
+    with project.write() as tx:  # runs registered before they kept the question they were sealed with
+        for run in tx.all("Run"):
+            spec = run["spec"]
+            if spec.get("design"):
+                tx.update(run["id"], {"spec": {**spec, "design": {k: v for k, v in spec["design"].items() if k != "question"}}})
+
+
+def test_a_question_edited_within_a_revision_is_the_one_the_run_was_sealed_with_not_the_one_a_review_saw(project, rl):
+    review = edited_then_sealed(project, rl, redispatch=True)
+    line = next(x for x in section(ok(rl("pack", who=f"reviewer-{review}")), "Material").splitlines()
+                if x.startswith("EV-0001 ran under"))
+    assert "Does it work on held-out data?" in line and "training data" not in line  # the sealed question, not RV-0001's
+    strip_saved_questions(project)  # an older run: nothing sealed at revision 1 is kept any more (the task is at revision 2)
+    older = next(x for x in section(ok(rl("pack", who=f"reviewer-{review}")), "Material").splitlines()
+                 if x.startswith("EV-0001 ran under"))
+    assert "training data" not in older and "held-out" not in older and "cannot be confirmed" in older
+    assert "E-0001@1 at " in older and "(run RUN-" in older  # the version, the commit and the run are still there
+
+
+def test_an_older_run_takes_its_question_from_a_copy_that_matches_its_design_commit(project, rl):
+    review = edited_then_sealed(project, rl, redispatch=False)
+    strip_saved_questions(project)
+    line = next(x for x in section(ok(rl("pack", who=f"reviewer-{review}")), "Material").splitlines()
+                if x.startswith("EV-0001 ran under"))
+    assert "Does it work on held-out data?" in line and "training data" not in line  # the task's sealed copy matches its commit
+
+
+def run_once(project, rl, arm: str, seed: int, tag: str) -> str:
+    """flow.run_arm with request ids that carry a tag: the same arm and seed run again under another revision."""
+    r = "researcher-T-0002"
+    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", f"r-{tag}-{arm}-{seed}", "--arm", arm,
+                           "--seed", seed, "--config", json.dumps({"k": 3 if arm == "mean3" else 1}), "--minutes", 1,
+                           who=r)))["attempt"]
+    wt = flow.worktree(project, "T-0002")
+    out = wt / "research" / "work" / "T-0002" / f"{tag}-{arm}-{seed}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    import subprocess
+    subprocess.run(["python3", "sim.py", "--arm", arm, "--seed", str(seed), "--out", str(out)], cwd=wt / "src" / "avg", check=True)
+    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who=r))
+    return json.loads(ok(rl("--json", "run", "import-result", "--attempt", att, "--request-id", f"i-{tag}-{arm}-{seed}",
+                            "--manifest", out.read_text(), who=r)))["result"]
+
+
+def test_each_cited_evidence_names_its_own_design_when_one_design_holds_four_of_eight(project, rl):
+    """Two revisions, two arms and two seeds each: eight runs, eight evidence with interleaved ids. Before, each design line
+    listed three ids and a "+1 more", and the evidence lines named no design."""
+    r = "researcher-T-0002"
+    flow.dispatched(project, rl)
+    first = [run_once(project, rl, arm, seed, "a") for arm in ("single", "mean3") for seed in (0, 1)]
+    wt = flow.worktree(project, "T-0002")
+    flow.git(wt, "add", "research/work/T-0002")
+    flow.git(wt, "commit", "-qm", "revision 1 results")
+    ok(rl("experiment", "set", "E-0001", "--question", "Does the second revision hold on the other split?",
+          "--semantic-tests", "cd src/avg && python3 test_sim.py", "--reason", "another question", who=S))
+    ok(rl("task", "test", "T-0002", who=r))
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", flow.head(project, "T-0002")[:12], who="reviewer-RV-0002"))
+    ok(rl("task", "dispatch", "T-0002", "--note", "again, revision 2", who=S))
+    second = [run_once(project, rl, arm, seed, "b") for arm in ("single", "mean3") for seed in (0, 1)]
+    flow.git(wt, "add", "research/work/T-0002")
+    flow.git(wt, "commit", "-qm", "revision 2 results")
+    for one, two in zip(first, second):  # EV-0001 (revision 1), EV-0002 (revision 2), EV-0003 (revision 1), ...
+        for result in (one, two):
+            ok(rl("evidence", "add", "--task", "T-0002", "--summary", f"{result} error lower", "--level", "diagnostic",
+                  "--results", result, who=r))
+    ok(rl("task", "test", "T-0002", who=r))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "both revisions", "--limitations", "one seed", who=r))
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", ",".join(f"EV-{n:04d}" for n in range(1, 9)), "--did", "ran both revisions", "--means", "it holds",
+          who=S))
+    review = json.loads(ok(rl("--json", "review", "request", "D-0003", who=S)))["id"]
+    material = section(ok(rl("pack", who=f"reviewer-{review}")), "Material")
+    lines = {x.split(" ran under")[0]: x for x in material.splitlines() if " ran under sealed design " in x}
+    assert sorted(lines) == [f"EV-{n:04d}" for n in range(1, 9)]  # a line for each evidence, none behind a "+N more"
+    assert "more" not in "\n".join(lines.values()).replace("(+", "")
+    for n in range(1, 9):
+        revision = 1 if n % 2 else 2  # interleaved: odd evidence is revision 1's, even is revision 2's
+        line = lines[f"EV-{n:04d}"]
+        assert f"sealed design E-0001@{revision} at " in line, line
+        assert ("Does the second revision hold" in line) == (revision == 2)  # and the question that revision was sealed with
+        assert re.search(r"\(run RUN-\d+; task T-0002\)", line)  # the evidence's own run
+    with project.read() as tx:  # the run each evidence is drawn from is the one its own line names
+        for n in range(1, 9):
+            [res] = [e["id"] for e in tx.out(f"EV-{n:04d}", "from_result")]
+            run = tx.require(tx.require(tx.require(res)["attempt_id"])["run_id"])["id"]
+            assert f"(run {run}; task T-0002)" in lines[f"EV-{n:04d}"]
+
+
+def test_a_new_runs_saved_question_does_not_make_a_retry_of_an_older_run_a_different_run():
+    from smooth_research import runs
+    old = {"arm": "a", "design": {"experiment": "E-0001", "revision": 1, "design_commit": "c" * 40}}
+    new = {"arm": "a", "design": {**old["design"], "question": "Does it work on held-out data?"}}
+    assert runs._comparable(old, new) == runs._comparable(new, old)  # (what repeats is the design, not its saved text)
+    other = {"arm": "a", "design": {**new["design"], "revision": 2}}
+    assert runs._comparable(new, new) != runs._comparable(other, other)  # a run of another revision is still a new run

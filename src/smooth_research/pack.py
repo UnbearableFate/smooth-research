@@ -1033,68 +1033,76 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
         return out
 
     def conclusion_experiments() -> list[Block]:
-        """The designs behind the draft, a block that gives way, its last lines first, when the pack has no room. First the
-        design each cited evidence (supports and challenges, then based_on) ran under: found through its results or
-        attempts to the run, and the experiment, revision and design commit that run saved; a task that was dispatched again
-        since has another revision now, which is not what the evidence ran under. Then the other sealed designs of the
-        task, then those not dispatched yet, said to be drafts (a design that was never sealed is no sealed design)."""
+        """The designs behind the draft, a block that gives way, its last lines first, when the pack has no room. First a
+        line for each cited evidence (supports and challenges, then based_on): the evidence, the run or runs it is drawn from
+        and the design those runs were under (the experiment, revision and design commit a run saved), with the question
+        that design was sealed with. Then the designs no evidence cites: the other sealed ones of the task, then those not
+        dispatched yet, said to be drafts (a design that was never sealed is no sealed design)."""
         d = tx.require(r["target_id"], "Decision")
         task = tx.get(d.get("task_id") or "")
-        found: dict[tuple, dict] = {}  # (experiment, revision) -> what is known of that design, in the order found
         cited = list(d.get("supports") or []) + list(d.get("challenges") or []) + [
             e["id"] for e in tx.out(d["id"], "based_on") if e["label"] == "Evidence"]
-        pool: list[dict] = []  # designs whose text is kept: sealed on a task of the work, or the experiment as it stands
+        pool: list[dict] = []  # copies of designs that may hold the text of the design a run was under
 
         def run_of(att_id: str | None) -> dict | None:
             att = tx.get(att_id, "Attempt") if att_id else None
             return tx.get(att["run_id"], "Run") if att and att.get("run_id") else None
 
+        def question(exp_id: str, rev, commit: str | None, saved: str | None) -> str | None:
+            """The question the design was sealed with: kept in the run (a run registered since runs saved it), else from a
+            copy of the same experiment, revision and design commit. A review snapshot taken before the design was sealed
+            has no design commit and never matches: the question can be edited again within a revision until it is sealed."""
+            if saved:
+                return saved
+            for design in pool:
+                if (commit and design.get("id") == exp_id and design.get("revision") == rev
+                        and design.get("design_commit") == commit and design.get("question")):
+                    return design["question"]
+            return None
+
+        def listed(values: list[str]) -> str:
+            return ", ".join(values)
+
+        lines, short, tasks_, shown = [], [], [], set()
         for ev_id in dict.fromkeys(cited):
             if not tx.get(ev_id, "Evidence"):
                 continue
             attempts = [e["id"] for e in tx.out(ev_id, "from_attempt")] + [
                 (tx.get(e["id"], "Result") or {}).get("attempt_id") for e in tx.out(ev_id, "from_result")]
             runs = {x["id"]: x for x in (run_of(a) for a in dict.fromkeys(attempts)) if x}
+            under: dict[tuple, dict] = {}  # (experiment, revision, design commit) -> the runs of this evidence under it
             for run in runs.values():
                 ran = (run.get("spec") or {}).get("design") or {}
                 if not ran.get("experiment"):
                     continue
-                entry = found.setdefault((ran["experiment"], ran.get("revision")), {
-                    "rank": 0, "commit": ran.get("design_commit"), "task": run["task_id"], "runs": [], "evidence": []})
-                entry["runs"] = list(dict.fromkeys(entry["runs"] + [run["id"]]))
-                entry["evidence"] = list(dict.fromkeys(entry["evidence"] + [ev_id]))
-                pool.append((tx.get(run["task_id"], "Task") or {}).get("sealed_design") or {})
-                pool += [p.get("design_snapshot") or {} for rv in task_rounds(tx, run["task_id"])  # what a review was shown
-                         for p in rv.get("passes") or []]
+                one = under.setdefault((ran["experiment"], ran.get("revision"), ran.get("design_commit")),
+                                       {"runs": [], "task": run["task_id"], "saved": None})
+                one["runs"].append(run["id"])
+                one["saved"] = one["saved"] or ran.get("question")
+                held = tx.get(run["task_id"], "Task") or {}
+                pool += [held.get("sealed_design") or {}] + [p.get("design_snapshot") or {} for rv in task_rounds(
+                    tx, run["task_id"]) for p in rv.get("passes") or []]
+                pool.append(tx.get(ran["experiment"], "Experiment") or {})
+            for (exp_id, rev, commit), one in under.items():
+                shown.add((exp_id, rev))
+                name = (f"{ev_id} ran under sealed design {exp_id}@{rev} at {(commit or '-')[:12]} (run "
+                        f"{listed(one['runs'])}; task {one['task']})")
+                text = question(exp_id, rev, commit, one["saved"])
+                lines.append(f"{name}: " + (_clip(text, 160, "rl show " + one["task"]) if text else
+                                             "(the question of that design cannot be confirmed: read the design at the "
+                                             "commit above)"))
+                short.append(name)
+                tasks_.append(one["task"])
+        rest = []  # the designs of the task that no evidence cites: sealed ones, then those not dispatched
         for e in tx.inc(task["id"], "part_of") if task else []:
             exp = task_design(tx, e["id"])
-            if exp:
-                pool.append(exp)
-                found.setdefault((exp["id"], exp["revision"]), {
-                    "rank": 1 if exp.get("design_commit") else 2, "commit": exp.get("design_commit"), "task": e["id"],
-                    "runs": [], "evidence": []})
-
-        def question(exp_id: str, rev) -> str | None:  # that revision's text, when it is still kept anywhere
-            for design in pool:
-                if design.get("id") == exp_id and design.get("revision") == rev and design.get("question"):
-                    return design["question"]
-            live = tx.get(exp_id, "Experiment")
-            return live["question"] if live and live.get("revision") == rev and live.get("question") else None
-
-        def listed(values: list[str], n: int = 3) -> str:
-            return ", ".join(values[:n]) + (f" +{len(values) - n} more" if len(values) > n else "")
-
-        lines, short, tasks_ = [], [], []
-        for (exp_id, rev), entry in sorted(found.items(), key=lambda kv: kv[1]["rank"]):
-            commit = (entry["commit"] or "-")[:12]
-            via = entry["task"]
-            name = (f"sealed design {exp_id}@{rev} at {commit} (run {listed(entry['runs'])} of "
-                    f"{listed(entry['evidence'])}; task {via})" if entry["rank"] == 0 else
-                    f"sealed design {exp_id}@{rev} at {commit} (task {via})" if entry["rank"] == 1 else
-                    f"design (not dispatched) {exp_id}@{rev} (task {via})")
-            text = question(exp_id, rev)
-            lines.append(f"{name}: " + (_clip(text, 160, "rl show " + via) if text else
-                                         "(that revision's question is no longer kept: read the design at the commit above)"))
+            if exp and (exp["id"], exp["revision"]) not in shown:
+                shown.add((exp["id"], exp["revision"]))
+                rest.append((0 if exp.get("design_commit") else 1, exp, e["id"]))
+        for _, exp, via in sorted(rest, key=lambda x: x[0]):
+            name = (f"sealed design {exp['id']}@{exp['revision']} at {exp['design_commit'][:12]} (task {via})"
+                    if exp.get("design_commit") else f"design (not dispatched) {exp['id']}@{exp['revision']} (task {via})")
+            lines.append(f"{name}: {_clip(exp['question'], 160, 'rl show ' + via)}")
             short.append(name)
             tasks_.append(via)
         fetch = "rl show " + "|".join(list(dict.fromkeys(tasks_))[:3]) + ("…" if len(set(tasks_)) > 3 else "")

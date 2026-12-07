@@ -495,7 +495,8 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
                                  f"job: rl run register --task {tid} --request-id <new id> --purpose design-test "
                                  f"--commit {commit} --minutes N [--resource R]; rl compute steps --attempt ATT "
                                  f"stages that commit; then rl task test {tid} --record pass|fail --attempt ATT")
-    resolved = absolute_log(log) if record else None  # resolved once: the record and the sampling below use this string
+    located = absolute_log(log) if record else None  # resolved once: (the path, whether the file system resolved it)
+    resolved = located[0] if located else None  # the record and the sampling below use this one string
     if record:
         command, at, design, ok, detail, checked, when = _tested_by_job(store, tid, record, attempt, commit, resolved)
     else:
@@ -525,7 +526,9 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             if checked == "unverified":
                 fl.add("source-unverified", f"{attempt} ran in {tid}'s worktree and its source check files were not "
                                             "readable when its result was recorded", {"attempt": attempt})
-            seen = log_seen(resolved) if resolved else {}  # the end of the file the detail names, as it is at this moment
+            # the end of the file the detail names, as it is at this moment; a path the file system could not resolve is not
+            # opened (a name that resolved to nothing may name another job's file by the time it is read): unreadable
+            seen = ({} if not located else log_seen(resolved) if located[1] else {"log_state": "unreadable"})
             tests = list(task.get("tests") or []) + [{"commit": at, "command": command, "outcome": outcome,
                                                       "at": when, "by": actor.name, "detail": detail,
                                                       "design": design, **({"attempt": attempt} if attempt else {}),
@@ -699,22 +702,22 @@ class TestState:
 LOG_TAIL = 240  # characters of a test job's log (and of a test's output) a reviewer's pack shows
 
 
-def absolute_log(log: str | None) -> str | None:
-    """A log location resolved once, the way the file system reads it, from the caller's working directory: a relative name
+def absolute_log(log: str | None) -> tuple[str, bool] | None:
+    """(the path, whether the file system resolved it) of a log location, resolved once, the way the file system reads it, from the caller's working directory: a relative name
     is that directory's file, not the project's, and a directory that is a link is followed before a `..` after it (an
     absolute path with the links resolved). Resolution is strict: a path the file system cannot resolve (a directory that
     is not there before a `..`, a file that is not there) is kept as the caller wrote it, made absolute from the working
-    directory and not normalized (`002/missing/../job.log` is not `002/job.log`); reading it then fails and the record
-    says the log was not readable. None for no log, a blank one too. The record's path and the sampling use this one
-    string."""
+    directory and not normalized (`002/missing/../job.log` is not `002/job.log`), and the answer says it did not resolve:
+    the caller does not open it (it is recorded unreadable). None for no log, a blank one too. The record's path and the
+    sampling use this one string."""
     if not log or not log.strip():
         return None
     import os
     path = os.path.expanduser(log.strip())
     try:
-        return os.path.realpath(path, strict=True)
+        return os.path.realpath(path, strict=True), True
     except (OSError, ValueError):
-        return os.path.join(os.getcwd(), path)
+        return os.path.join(os.getcwd(), path), False
 
 
 def log_tail(project, path: str) -> str | None:
