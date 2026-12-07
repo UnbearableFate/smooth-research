@@ -91,12 +91,15 @@ compute:
 
 ### 假设树
 
-假设只写研究判断；为检验一个假设做的准备、工程、校准和复核，都是它的假设任务下面的任务。树的形状按计划来（设计 2026-11-29 tree stages）：
+假设只写研究判断；为检验一个假设做的准备、工程、校准和复核，都是它的假设任务下面的任务。树里有两种节点（设计 2026-12-07 第 2 节，改写了 2026-11-29 tree stages 的“每个阶段一个假设、按节点分档”）：
 
-- 计划给一个方向分了阶段、阶段之间有进阶门槛、各阶段回答不同的问题时，每个阶段一个节点，后一阶段挂在前一阶段下面，连成一条线；后一阶段在前一阶段被支持后才开始。
-- 多个假设共用的准备阶段（公共框架、数据管线、基线移植）作这些线的根，写成 `kind: main`，命题写验收清单和受挑战时的处理。
-- 计划没有分阶段时只建一个节点；科学家执行时从低成本到高成本推进，下一步有自己的门槛、回答不同的问题、资源跨到更高一档时，用 `rl hypothesis add --parent H-x --tier .. --reason ..` 把它加成子节点（候选，协调者排期）。
-- 每个节点一个档位 `tier`：`low`、`mid`、`high` 或 `undecided`。档位是上限，`cost` 只是估算（可以写“未实测”）。档位的值写在约束文档的资源上限一节（第 2 节）。协调者建假设任务时不给 `--envelope`，envelope 就取该假设档位的上限；超出只按 `limits.envelope_lines` 打标记。档位未定的假设可以开始检验时（根节点，或前一阶段已被支持），协调者的待办有一项 `tier-undecided`：问用户，再 `rl hypothesis revise H-x --tier .. --reason "<用户原话>"`。没有档位的旧记录按未定处理。
+- **路线**（`kind: main` 或 `competing`，科学家以前加的旧节点没有 kind）是一个研究判断：一条路线一份假设任务、一位科学家（`scientist-<路线标签>`）、一份预算（任务的 envelope，默认取档位的上限）。协调者排的是路线。
+- **阶段**（`kind: stage`）是路线里的一步，挂在路线或同一路线的另一个阶段下面，命题写这一步的过关标准。阶段属于路线的科学家：他随时添加、分支、撤下阶段，在路线自己的假设任务下检验它（实验用 `--hypotheses <阶段>`），结果是阶段上的裁决，裁决不要求评审（`unreviewed` 旗标不记），进入更贵的阶段之前由科学家请评审。阶段没有档位和疑问，只写预计花费 `cost`；协调者不排它（给阶段建假设任务只给一条警告）；上级没通过也不拦、不记 `parent-not-supported`，只在排程表里作说明。
+- 计划给一个方向分了阶段、阶段之间有进阶门槛、各阶段回答不同的问题时，建一个路线条目（命题写这个方向最终要证明的判断和计划的判定规则），各阶段作为它下面的 `kind: stage` 条目，各挂在路线或前一阶段下面。计划没有分阶段时只建路线；科学家执行时从低成本到高成本推进，用 `rl hypothesis add --kind stage --parent H-x --title .. --statement ".." --purpose .. --cost ..` 添加阶段（直接生效，不通知任何人）。换的是判断本身（新的研究问题、另一种解释）时用不带 `--kind stage` 的 `rl hypothesis add`：候选，由协调者安排，另有预算和科学家。
+- 多个假设共用的准备阶段（公共框架、数据管线、基线移植）作这些路线的根，写成 `kind: main`，命题写验收清单和受挑战时的处理。
+- 每条路线一个档位 `tier`：`low`、`mid`、`high` 或 `undecided`。档位是上限，`cost` 只是估算（可以写“未实测”）。档位的值写在约束文档的资源上限一节（第 2 节）。协调者建假设任务时不给 `--envelope`，envelope 就取该路线档位的上限；超出只按 `limits.envelope_lines` 打标记。追加预算：科学家 `rl request`，协调者在项目总预算以内答复并 `rl task set T-x --envelope ..`；超出总预算或没有总预算时由用户决定。档位未定的路线，排程表里写明“tier undecided”：问用户，再 `rl hypothesis revise H-x --tier .. --reason "<用户原话>"`。没有档位的旧记录按未定处理。
+- 旧记录里按 11-29 规则记成 main 节点的阶段，各算一条路线，协调者照旧逐个排；排程表写明上级是否通过，放行不再记旗标。
+- 协调者排程看的是一张排程表（`tree.schedule_rows`，一行一条未检验、未撤下的路线：任务、暂缓或暂停、待用户决定的疑问、候选、修订未获批准、tier 未定、上级未通过，否则“现在可排”），它出现在协调者的 pack、`rl tree receive` 的输出、假设任务验收的下一步和 `rl status` 里，不是待办事项：不叫醒任何会话。
 - 草稿里的 doubt 可以带用户的决定 `decision: {choice: go ahead | narrow | test another way | drop, words: "<原话>"}`：继续、收窄或换一种检验的，记录时直接是 active（竞争解释仍是候选），决定和原话记在假设的 `flag` 里；放弃的不记这一项（它的子节点要一起放弃或改挂别处，否则 `rl tree check` 报错）；没有决定的照旧停在候选，之后 `rl hypothesis keep|drop H-x --answer "<原话>"`。
 
 建树不是任务，也不占角色：
@@ -104,8 +107,8 @@ compute:
 1. 还没有假设时，协调者的待办有一项 `build-tree`：运行 `rl tree open [--from <文档>...] [--note "<用户的话>"]`，在新的 herdr 标签页里打开建树者（`tree-builder`，`models.tree` 的模型），并把它的标签页切到前面。用户在 `rl start --plan plan.md --prompt "<要求>"` 里写的要求，已经记在建树请求里（记录在 Meta 的 `tree_requests`），建树者原话照读。不在 herdr 里时照样记下，`rl session open tree-builder --print` 打印手动启动的命令。
 2. 建树者运行 `rl tree prompt`（要读的文档依次取 `--from`、请求里的文档、`docs/plan.md`，带着用户的原话），写 `research/tree-draft/tree.yaml` 和 `constraints.md`，用 `rl tree check` 检查格式（只报告，不记录；每个节点一行：key、kind、标题、档位、cost、parent；档位在约束草稿里没有上限时给警告）。已经有草稿时，它的待办改为 `tree-draft`：和用户过草稿。
 3. 建树者运行 `rl view`，研究页把草稿画出来（标明是草稿），用户在页面上看全文，在建树者的窗格里直接和它对话；要改就告诉它，草稿改多少次都行。用户在建树者窗格里刚说过话时，命令和观察者不往里打字（和协调者一样，见 `agents.user_quiet_minutes`）。
-4. 用户批准后，建树者用 `rl tree record --approval "<用户原话>"` 登记假设、存疑标记、路线和批准。原位修订可用 `rl tree complete --request N --route D-x --approval RQ-x --constraints DOC-x@N` 结清已有记录。协调者收到 `tree-approval` 后执行 `rl tree receive D-x` 接手，建树者空闲时关闭对应会话。协调者按 inbox 中具体假设的派发建议安排任务。未获批准的草稿可以登记为 `unapproved`，待用户核对。旧草稿的 `prep` 随草稿封存。
-5. 批准建树就是批准检验这些假设，放行它们的假设任务不再另要批准。以后科学家加的新假设（裁决引出的问题，或带门槛、档位更高的下一阶段），协调者直接排期、放行；只有累计用量加上已分配的档位会超出 `docs/constraints.md` 里的项目总预算时，才先问用户；没有总预算时，新节点的档位按未定处理，开始前由用户给定（`rl request --kind approval --task T-x ..`，答复用 `rl request answer RQ-x --by user --approve|--change --text "<原话>"`）。
+4. 用户批准后，建树者用 `rl tree record --approval "<用户原话>"` 登记假设、存疑标记、路线和批准。原位修订可用 `rl tree complete --request N --route D-x --approval RQ-x --constraints DOC-x@N` 结清已有记录。协调者收到 `tree-approval` 后执行 `rl tree receive D-x` 接手（输出列出这次批准覆盖的路线和各自的状态，以及 `rl compute repo` 是否还没做），建树者空闲时关闭对应会话。协调者按排程表安排任务。未获批准的草稿可以登记为 `unapproved`，待用户核对。旧草稿的 `prep` 随草稿封存。
+5. 批准建树就是批准检验这些假设，放行它们的假设任务不再另要批准。以后科学家加的新假设（裁决引出的新问题，候选），协调者直接排期、放行；路线追加预算同理：只有累计用量加上已分配的档位会超出 `docs/constraints.md` 里的项目总预算时，才先问用户；没有总预算时，新路线的档位按未定处理，开始前由用户给定（`rl request --kind approval --task T-x ..`，答复用 `rl request answer RQ-x --by user --approve|--change --text "<原话>"`）。
 
 ### 会话
 
@@ -160,7 +163,7 @@ compute:
 | `rl run usage` | 用量越过一条包络线时，假设任务的持有者；越过最后一条时也通知协调者 |
 | `rl decide --final` | 依赖这个假设的其他假设的任务的持有者 |
 
-通知的内容是对方现在的待办里还没告诉过它的事项（`src/smooth_research/inbox.py` 的规则表，从记录现算）。按对方会话的状态：
+通知的内容是对方现在的待办里还没告诉过它的事项（`src/smooth_research/inbox.py` 的规则表，从记录现算）。什么会叫醒会话，只由同一个文件里的 `DELIVERY` 表规定：每种事项类型归入交接（Stop hook 拦一次、空闲时打进 pane、没有会话时打开一个、超期提醒一次）、停手（只告知一次，不算有活）或列出（只出现在 `rl inbox`、pack 和 `rl status`）；表里没有的类型按交接处理，新增的类型有测试逼着补进表。逐条路线的排程建议不是事项（见“假设树”的排程表）；用户说话时只附带交接。研究员自己排队的作业不改变任务卡的身份，不会让同一张卡再递一次。按对方会话的状态：
 
 1. 开着、空闲：往它的 pane 里每条打一行（一次最多 4 条，多的写 “+N more: rl inbox”），记进会话记录的 `told`。
 2. 开着、在忙：不打字。它结束回合时，Stop hook 把还没告诉它的事项交给它（`decision: block` 加一行原因），记进 `told`，同一件事不会再拦第二次。只对 rl 打开的会话生效。
@@ -298,7 +301,7 @@ compute:
 - `rl compute steps [<资源>] [--attempt ATT] [--commit <sha>]` 给出一次运行的全部步骤。带 `--attempt` 时用 attempt 记录的资源和它 RunSpec 里的提交；不带时用 `--commit`，再不带就用 checkout 的 HEAD。步骤依次是：推送分支（code 为 git），在主机上 fetch 并取出那个提交（code 为 archive 时是打包、传输、解开），启动方式和要设的环境变量（`SR_ATTEMPT_ID`、`SR_SPEC_DIGEST`），以及取回 `manifest.json` 和 `rl run import-result`。
 - `rl run register ... --resource <名字>` 把资源的设置和计划中的位置（`layout`：`checkout`、`worktree`、`task-worktree` 或 `snapshot`，代码所在 `source`，`runs/<attempt>/`）记到 attempt 上。名字不在配置里时报 NOT_FOUND。之后 `rl compute steps --attempt` 按记下的位置给步骤；资源改名或删掉了也照记下的值打印，并说明。
 - 作业结束。执行器的完成通知配置成命令投递，在项目里运行 `rl run ended`（通知的 JSON 从标准输入读）：CLI 按绑定在 attempt 上的作业号找到 attempt，按每个作业自己的状态行记下结束；还在运行或状态未知的作业不记。提交者随后得到一条 `job-ended` 事项，`rl run ended` 当场通知它的会话（见“交接和通知”）。作业超过预计结束时间还没有结束记录时，提交者得到一条 `job-overdue` 事项（观察者在跑时补送给它），去执行器那里核对。
-- 项目的 GitHub 仓库。`rl compute repo` 由协调者在用户同意建树之后运行一次（事项 `tree-recorded` 里写着，`compute.repository` 是 `github-private` 时；它的结果记一条 `compute.repository` 事件，有这条事件就不再提醒）：本地 remote 已经有（`git_remote`，没有 `code: git` 的资源时是 `origin`）就不动；没有，而项目自己是一个有提交的 git 仓库（不是更大仓库里的一个目录）、没有写 `git_url`，就用 `gh repo create <项目目录名> --private --source <项目> --remote <remote>` 建仓库，再用 `git push -u` 推送当前分支。做不成的（`gh` 不在 PATH 上、没有登录、重名、还没有提交、项目在更大的仓库里、写了 `git_url`）作为警告输出，退出码照样是 0：协调者把它告诉用户，由用户自己处理（装 gh 并 `gh auth login` 后再运行 `rl compute repo`，或自己建一个仓库、`git remote add origin <URL>`），研究不等它。`compute.repository: none` 不建。
+- 项目的 GitHub 仓库。`rl compute repo` 由协调者在用户同意建树之后运行一次（`rl tree receive` 的输出和协调者的 pack 里写着，`compute.repository` 是 `github-private` 时；它的结果记一条 `compute.repository` 事件，有这条事件就不再提醒）：本地 remote 已经有（`git_remote`，没有 `code: git` 的资源时是 `origin`）就不动；没有，而项目自己是一个有提交的 git 仓库（不是更大仓库里的一个目录）、没有写 `git_url`，就用 `gh repo create <项目目录名> --private --source <项目> --remote <remote>` 建仓库，再用 `git push -u` 推送当前分支。做不成的（`gh` 不在 PATH 上、没有登录、重名、还没有提交、项目在更大的仓库里、写了 `git_url`）作为警告输出，退出码照样是 0：协调者把它告诉用户，由用户自己处理（装 gh 并 `gh auth login` 后再运行 `rl compute repo`，或自己建一个仓库、`git remote add origin <URL>`），研究不等它。`compute.repository: none` 不建。
 - 同步（code 为 git）。`rl compute sync [<资源>]` 由协调者在仓库建好之后运行（`rl resume` 不运行它），researcher 在远程运行前用它推送自己的任务分支。对每个 `code: git` 的资源用到的 git remote：
   1. remote 不存在、`compute.repository` 是 `github-private`、项目自己就是一个 git 仓库（不是更大仓库里的一个目录）、也没有写 `git_url` 时，用 `gh repo create <项目目录名> --private --source <项目> --remote <git_remote>` 建仓库，记一条 `compute.repository` 事件。gh 不在、没有登录或重名时说明原因和手工的做法。
   2. 用 `git push`（没有 upstream 时加 `-u`）推送当前分支，记一条 `compute.push` 事件。不强推；失败时说明原因。还没有提交、HEAD 是 detached 时只说明，不推送。没有提交的修改不会过去，它也会提醒。

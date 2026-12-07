@@ -53,6 +53,18 @@ def types(store: Store, who: str, reports: bool = False) -> list[str]:
     return [i.type for i in items(store, who, reports)]
 
 
+def rows(store: Store) -> dict[str, str]:
+    """The schedule table (tree.schedule_rows) as {hypothesis id: state}: the first thing that holds each route back."""
+    with store.read() as tx:
+        return {r.id: r.kind for r in tree_draft.schedule_rows(tx, store.project)}
+
+
+def row(store: Store, hid: str):
+    """One row of the schedule table (tree.schedule_rows)."""
+    with store.read() as tx:
+        return next(r for r in tree_draft.schedule_rows(tx, store.project) if r.id == hid)
+
+
 def worktree(store: Store, tid: str) -> Path:
     return gitops.worktree_path(store.project, tid)
 
@@ -100,9 +112,9 @@ def tree(store, rl, draft: str = DRAFT, constraints: str | None = CONSTRAINTS) -
     ok(rl("tree", "record", "--approval", "approve", who="coordinator"))
 
 
-def approved(store, rl) -> None:
+def approved(store, rl, draft: str = DRAFT) -> None:
     """The coordinator queues the hypothesis task T-0001 in a phase and releases it: scientist-H1 holds it."""
-    tree(store, rl)
+    tree(store, rl, draft=draft)
     c = "coordinator"
     ok(rl("tree", "receive", "D-0001", who=c))
     ok(rl("phase", "create", "--title", "Phase 1", who=c))
@@ -111,12 +123,12 @@ def approved(store, rl) -> None:
     ok(rl("task", "release", "T-0001", who=c))
 
 
-def designed(store, rl) -> None:
+def designed(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001") -> None:
     """The scientist designs an experiment and its execute task T-0002 (held at once), commits code, tests."""
-    approved(store, rl)
+    approved(store, rl, draft)
     s = "scientist-H1"
     ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--rationale", "simulate", who=s))
-    ok(rl("experiment", "add", "--title", "Sim", "--question", "is mean3 better?", "--hypotheses", "H-0001",
+    ok(rl("experiment", "add", "--title", "Sim", "--question", "is mean3 better?", "--hypotheses", hypotheses,
           "--motivated-by", "D-0002", who=s))
     ok(rl("task", "create", "--kind", "execute", "--title", "Run sim", "--experiment", "E-0001", "--estimate",
           "0.01 cpu·h", who=s))

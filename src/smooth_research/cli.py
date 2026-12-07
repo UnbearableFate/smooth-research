@@ -281,7 +281,7 @@ def compute_lines(tx, store_project=None) -> list[str]:
         out.append("  envelopes of open hypothesis tasks: " + "; ".join(given))
     tiers = constraint_tiers(store_project) if store_project else {}
     waiting = [h for h in tx.all("Hypothesis") if h.get("disposition") in ("active", "candidate")
-               and h.get("evidence_status") in (None, "untested")
+               and h.get("evidence_status") in (None, "untested") and h.get("kind") != "stage"  # routes only
                and not any(label_of(e["id"]) == "Task" and tx.require(e["id"])["state"] != "cancelled"
                            for e in tx.inc(h["id"], "targets"))]
     if waiting:
@@ -326,6 +326,10 @@ def status_lines(store: Store) -> list[str]:
                                                       if who else ""))
         if not work:
             lines.append("  nothing at work")
+        from .tree import schedule_rows
+        ready = [r.id for r in schedule_rows(tx, store.project) if r.ready]
+        if ready:
+            lines.append(f"can start now (the coordinator decides): {', '.join(ready)}")
         mine = [i for i in items if i.to == "user"]
         lines.append(f"waiting on you ({len(mine)}):")
         lines += [f"  {i.type} {i.subject}: {i.ask}" + (f" — {i.note}" if i.note else "") for i in mine]
@@ -593,7 +597,7 @@ def cmd_hypothesis(args):
         return research.add_hypothesis(store, actor, args.title, args.statement, args.purpose, scope=args.scope,
                                        source=args.source, parent=args.parent, assumes=L(args.assumes),
                                        cost=args.cost, motivated_by=L(args.motivated_by), tier=args.tier,
-                                       reason=args.reason)
+                                       reason=args.reason, kind=args.kind)
     if a == "revise":
         return research.revise_hypothesis(store, actor, args.id, args.reason, args.statement, args.scope, args.title,
                                           args.purpose, args.source, args.cost, args.tier)
@@ -1052,10 +1056,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--assumes", help="hypotheses it takes as premises")
     s.add_argument("--cost", help="rough cost, e.g. 'about 2 GPU·h' (an estimate)")
     s.add_argument("--tier", choices=ENUMS["tier"], help="its resource ceiling: the tiers' values are in "
-                   "docs/constraints.md (Resource ceiling); none counts as undecided")
+                   "docs/constraints.md (Resource ceiling); none counts as undecided (a stage takes none)")
+    s.add_argument("--kind", choices=["main", "competing", "stage"], help="stage: a step of the route its --parent "
+                   "belongs to: its statement is the gate, it is active at once and your route's budget covers it; "
+                   "the default is today's: a proposal the coordinator schedules")
     s.add_argument("--motivated-by", help="the decisions or papers it follows from (D-x,P-y)")
-    s.add_argument("--reason", help="why it is a hypothesis of its own (e.g. the next stage: its own gate, another "
-                   "question, a higher tier); kept in its event")
+    s.add_argument("--reason", help="why it is a hypothesis of its own (e.g. another question than your route's); kept "
+                   "in its event")
     s = ss.add_parser("revise")
     s.add_argument("id")
     s.add_argument("--reason", required=True)

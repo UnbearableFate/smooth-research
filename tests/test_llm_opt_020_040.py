@@ -1,6 +1,7 @@
 """Replay field reports through the CLI and the fake host without touching the live project."""
 
 import json
+from datetime import timedelta
 
 import pytest
 import yaml
@@ -11,6 +12,7 @@ from test_watch import fake, opened  # noqa: F401
 
 from smooth_research import documents, herdr, hooks, sessions, tree, watch
 from smooth_research.roles import ENV_SESSION, ENV_SESSION_INSTANCE
+from smooth_research.util import parse_time
 
 C, B = "coordinator", "tree-builder"
 
@@ -32,11 +34,7 @@ def approval(project, rl, monkeypatch, nodes):
     return builder, result
 
 
-def scheduling(project):
-    return {i.subject: i for i in flow.items(project, C) if i.type == "tree-recorded"}
-
-
-def test_a_second_tree_schedules_per_node_and_wakes_for_parent_gate(project, rl, fake, monkeypatch):
+def test_a_second_tree_is_one_approval_and_a_row_per_route(project, rl, fake, monkeypatch):
     flow.approved(project, rl)
     ok(rl("session", "open", C))
     _, result = approval(project, rl, monkeypatch, [{"key": "independent"}, {"key": "next", "parent": "H-0001"},
@@ -44,25 +42,30 @@ def test_a_second_tree_schedules_per_node_and_wakes_for_parent_gate(project, rl,
     independent, child, deferred = result["hypotheses"]
     ok(rl("hypothesis", "defer", deferred, "--reason", "later", who=C))
     ok(rl("tree", "open", "--note", "another request", who=C))
-    assert set(scheduling(project)) == {independent}
-    assert f"rl tree receive {result['id']}" in ok(rl("pack", "--for", C))
-    assert f"{child}@1 waits on H-0001" in ok(rl("pack", "--for", C))
+    assert flow.rows(project) == {"H-0001": "task", independent: "ready", child: "parent", deferred: "deferred"}
+    assert flow.types(project, C) == ["tree-approval"]  # one item for the whole approval, none per route
+    pack = ok(rl("pack", "--for", C))
+    assert f"rl tree receive {result['id']}" in pack
+    assert f"{child} {child}" not in pack and "parent H-0001 is untested, not supported (information only)" in pack
+    assert flow.row(project, independent).line() in pack  # the one that can start now is not cut from the pack
+    out = ok(rl("tree", "receive", result["id"], who=C))
+    assert f"routes {result['id']} covers: 3 (1 deferred, 1 under a parent not supported, 1 can start now)" in out
+    assert "parent H-0001 is untested" in out and "not now: later" in out
 
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", independent, "--priority", "1", "--reason",
           "our choice", who=C))
-    assert not scheduling(project)
+    assert flow.rows(project)[independent] == "task"
     ok(rl("task", "cancel", "T-0002", "--reason", "reschedule", who=C))
-    first = scheduling(project)[independent].key()
+    assert flow.rows(project)[independent] == "ready"  # a task that ended is history
     ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--did", "tested",
           "--means", "supported", "--rationale", "parent passed", who="scientist-H1"))
     n = len(fake.prompts)
     ok(rl("decide", "--final", "D-0003", who="scientist-H1"))
-    found = scheduling(project)
-    assert set(found) == {independent, child} and found[independent].key() == first
-    assert any(child in text for _, text in fake.prompts[n:])
-    assert f"{child}@1" in found[child].note
+    assert flow.rows(project) == {independent: "ready", child: "ready", deferred: "deferred"}  # the parent passed
+    assert not any(child in text for _, text in fake.prompts[n:])  # nobody is woken for it: it is a row
+    assert f"{child}@1" in flow.row(project, child).text
     ok(rl("hypothesis", "defer", deferred, "--clear", who=C))
-    assert set(scheduling(project)) == {independent, child, deferred}
+    assert flow.rows(project) == {independent: "ready", child: "ready", deferred: "ready"}
 
 
 def test_approval_without_eligible_nodes_recovers_and_closes_after_quiet(project, rl, fake, monkeypatch):
@@ -78,7 +81,7 @@ def test_approval_without_eligible_nodes_recovers_and_closes_after_quiet(project
     with monkeypatch.context() as interrupt:
         interrupt.setattr(sessions, "wake_all", without_wake)
         ok(rl("tree", "record", "--approval", "Yes, keep the gate", who=B))
-    assert not scheduling(project)
+    assert flow.rows(project)["H-0002"] == "parent"  # H-0001 is untested: a row, which is no reason to open anyone
     watch.beat(project)
     new = opened(project)[C]
     assert new["id"] != coord["id"]
@@ -143,11 +146,11 @@ def test_only_latest_approval_without_a_request_can_close_this_instance(project,
 def test_complete_binds_the_revised_route_and_preserves_the_original_tree(project, rl, fake, monkeypatch):
     flow.approved(project, rl)
     ok(rl("task", "cancel", "T-0001", "--reason", "configure the revised claim", who=C))
-    assert "RQ-0001" in scheduling(project)["H-0001"].note
+    assert "RQ-0001" in flow.row(project, "H-0001").text
     ok(rl("hypothesis", "revise", "H-0001", "--title", "Improves accuracy", "--reason", "rename", who=C))
-    assert "RQ-0001" in scheduling(project)["H-0001"].note
+    assert "RQ-0001" in flow.row(project, "H-0001").text
     ok(rl("hypothesis", "revise", "H-0001", "--statement", "mean of 5 beats 1", "--reason", "new claim", who=C))
-    assert not scheduling(project)
+    assert flow.row(project, "H-0001").kind == "approval" and "revision 2 is not covered" in flow.row(project, "H-0001").text
     ok(rl("tree", "open", who=C))
     builder = opened(project)[B]
     monkeypatch.setenv(ENV_SESSION_INSTANCE, builder["id"])
@@ -164,7 +167,7 @@ def test_complete_binds_the_revised_route_and_preserves_the_original_tree(projec
     args = ("tree", "complete", "--request", 1, "--route", "D-0002", "--approval", "RQ-0002", "--constraints", cons)
     out = ok(rl(*args, who=B))
     assert "H-0001@2" in out and "RQ-0002" in out
-    assert "D-0002, RQ-0002 covers H-0001@2" in scheduling(project)["H-0001"].note
+    assert "D-0002, RQ-0002 covers H-0001@2" in flow.row(project, "H-0001").text
     ok(rl(*args, who=B))
     assert path.read_bytes() == original and "tree-draft" not in flow.types(project, B)
     assert "retained draft" in ok(rl("tree"))
@@ -279,7 +282,7 @@ def test_queued_attempt_uses_its_actual_state_and_leaves_an_independent_arm(
     if with_duration:
         with project.write() as tx:
             tx.update(att, {"expected_end": _ago(120)})
-    ok(rl("run", "record", "--attempt", att, "--state", "queued", who=R))
+    ok(rl("run", "record", "--attempt", att, "--state", "queued", "--observed-at", _ago(30), who=R))
     pack = ok(rl("pack", who=R))
     assert f"{att} queued" in pack and "expected end" not in pack
     items = flow.items(project, R)
@@ -289,14 +292,15 @@ def test_queued_attempt_uses_its_actual_state_and_leaves_an_independent_arm(
     expanded = ok(rl("inbox", "--item", index, who=R))
     assert f"observe the queued attempts: {att}" in expanded
     ok(rl("session", "open", R))
-    assert att in fake.prompts[-1][1] and "check rl inbox" in fake.prompts[-1][1]
-    started = "2026-12-03T23:55:00+00:00"
+    assert "check rl inbox" in fake.prompts[-1][1] and "as queued" not in fake.prompts[-1][1]  # the card says it, not the notice
+    started = _ago(20)  # times relative to now: the queued observation above is recorded at the current time
     ok(rl("run", "record", "--attempt", att, "--state", "running", "--observed-at", started, who=R))
     if with_duration:
-        assert "running (expected end 2026-12-04 00:05 UTC)" in ok(rl("pack", who=R))
+        end = (parse_time(started) + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M")
+        assert f"running (expected end {end} UTC)" in ok(rl("pack", who=R))
     else:
         assert f"{att} running" in ok(rl("pack", who=R))
-    ok(rl("run", "record", "--attempt", att, "--state", "unknown", "--observed-at", "2026-12-04T00:09:00Z", who=R))
+    ok(rl("run", "record", "--attempt", att, "--state", "unknown", "--observed-at", _ago(1), who=R))
     assert f"{att} status unknown" in ok(rl("pack", who=R))
 
 
@@ -348,7 +352,7 @@ def test_recovery_rechecks_that_the_approval_still_waits_before_opening_coordina
 
     monkeypatch.setattr(sessions, "open_session", receive_before_open)
     watch.beat(project)
-    assert C not in opened(project) and "tree-recorded" in flow.types(project, C)
+    assert C not in opened(project) and flow.types(project, C) == [] and flow.rows(project) == {"H-0001": "ready"}
 
 
 def test_an_old_prompt_receipt_settles_its_item_after_a_retry(project, rl, fake, monkeypatch):

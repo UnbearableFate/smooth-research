@@ -192,8 +192,8 @@ def stop(host: str, raw: str) -> dict:
 
 
 def user_prompt(host: str, raw: str) -> dict:
-    """UserPromptSubmit (the coordinator, the tree builder): note that the user speaks, and add what is new (3.2,
-    case 5). The note comes first: working out what is new can take long, and a hook the host kills after 30 s must
+    """UserPromptSubmit (the coordinator, the tree builder): note that the user speaks, and add the handoffs that are new
+    (3.2, case 5; design 2026-12-07, 3.4). The note comes first: working out what is new can take long, and a hook the host kills after 30 s must
     not leave the user's word unrecorded (design 2026-12-01, B3). A prompt that is one of rl's own notices (the
     observer's, a command's) is not the user's: it notes nothing."""
     event = _event(raw)
@@ -216,7 +216,7 @@ def user_prompt(host: str, raw: str) -> dict:
         with store.write(timeout=_left(deadline)) as tx:
             tx.update(s["id"], {"last_user_at": now_utc()})
         with gitops.within(deadline):
-            found = _untold(event, work_only=False, deadline=deadline)  # the user hears of reports too (2.5)
+            found = _untold(event, work_only=True, deadline=deadline)  # handoffs only: what is listed waits in rl inbox (3.4)
         if not found:
             return {}
         store, s, items = found

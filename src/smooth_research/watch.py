@@ -315,7 +315,7 @@ def _deliver(store: Store, s: dict, pane: str, name: str, new: list[inbox.Item],
             return f"{name}: not told ({why})"
     if late:
         delivery = sessions.type_items(store, s, pane, late, reminder="reminder",
-                                       tail=" — waiting a while: handle these, or say in rl inbox why not.")
+                                       tail=" — waiting a while: handle these, or end your turn if you decide not to now: they stay in rl inbox.")
         why = delivery.issue
         if why is None:
             return f"{name}: reminded of " + ", ".join(i.key() for i in delivery.shown)

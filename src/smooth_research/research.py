@@ -32,6 +32,8 @@ from .util import RLError, atomic_write, digest_file, now_utc
 DEFAULT_PYTHON = "3.13"  # of the project's environment; bin/rl makes it before init (rl init --python)
 VERDICTS = ("supported", "challenged", "inconclusive")
 STOPS = ("paused", "retired")
+STAGE = "stage"  # Hypothesis.kind of a step of a route (design 2026-12-07, 2); a route is any other kind (main, competing, none)
+HYPOTHESIS_KINDS = ("main", "competing", STAGE)
 GITIGNORE = ("# the database and raw run artifacts stay out of git; sealed documents are kept\nstate/\n"
              "artifacts/\n")
 
@@ -232,18 +234,30 @@ def _task_of(tx: Tx, actor: Actor) -> dict | None:
 def add_hypothesis(store: Store, actor: Actor, title: str, statement: str, purpose: str, scope: str | None = None,
                    source: str | None = None, parent: str | None = None, assumes: list[str] = (),
                    cost: str | None = None, candidate: bool = False, motivated_by: list[str] = (),
-                   tier: str | None = None, reason: str | None = None) -> dict:
+                   tier: str | None = None, reason: str | None = None, kind: str | None = None) -> dict:
     """One hypothesis: the coordinator adds one (the initial tree comes through rl tree record, 7.2), or a scientist
-    proposes one: a question a verdict raised (7.3), or the next step of its test that has its own gate, answers
-    another question and takes a higher tier (a child of its hypothesis; tree stages design 2.3). Either is a
-    candidate the coordinator schedules. No task is needed. The primary parent edge places it in the tree; ASSUMES
-    edges name its premises (4.7). The reason goes into the event. Composite hypotheses are no longer made (the
-    field stays for older records)."""
+    proposes one: a question a verdict raised (7.3). Either is a candidate the coordinator schedules as a route of its
+    own. No task is needed. The primary parent edge places it in the tree; ASSUMES edges name its premises (4.7). The
+    reason goes into the event. Composite hypotheses are no longer made (the field stays for older records).
+
+    kind stage (design 2026-12-07, 2): a step of the route its parent belongs to, added by that route's scientist (or
+    the coordinator) while it tests the route. Its statement is the step's gate; it is active at once, whoever adds
+    it, takes no tier (the route's budget covers it) and tells nobody; it hangs under the route or under another stage
+    of the same route, so --parent is needed."""
     fl = _flags(actor, "coordinator", "scientist", what="adding a hypothesis")
     if not (purpose or "").strip():
         raise RLError("INVALID", "a hypothesis needs --purpose: one sentence on what testing it answers (the "
                                  "research page shows it)")
+    if kind is not None and kind not in HYPOTHESIS_KINDS:
+        raise RLError("INVALID", f"--kind is one of {', '.join(HYPOTHESIS_KINDS)}, not {kind!r}")
+    stage = kind == STAGE
+    if stage and not parent:
+        raise RLError("INVALID", "a stage hangs under its route or the stage it follows: --parent H-x")
     _tier(tier)
+    warnings = []
+    if stage and tier:
+        warnings.append("stages take no tier: the route's budget covers them (the tier was not recorded)")
+        tier = None
     with store.write() as tx:
         task = _task_of(tx, actor)
         if parent:
@@ -254,23 +268,26 @@ def add_hypothesis(store: Store, actor: Actor, title: str, statement: str, purpo
             tx.require(ref, "Paper", "Decision")
         label = labels.for_hypothesis(tx, [parent] if parent else [], parent)
         hid = tx.next_id("Hypothesis")
-        # the coordinator's (and an old tree task's) hypotheses are to be tested; a scientist's is a proposal
-        active = not candidate and (actor.role == "coordinator" or (task or {}).get("kind") == "tree")
+        # the coordinator's (and an old tree task's) hypotheses are to be tested; a scientist's is a proposal; a stage
+        # is its route's own step, tested at once
+        active = stage or (not candidate and (actor.role == "coordinator" or (task or {}).get("kind") == "tree"))
         tx.create("Hypothesis", {"id": hid, "label": label, "title": title, "statement": statement, "scope": scope,
                                  "source": source, "purpose": purpose.strip(), "evidence_status": "untested",
                                  "disposition": "active" if active else "candidate", "revision": 1, "cost": cost,
-                                 "tier": tier, "origin": task["id"] if task else None})
+                                 "tier": tier, "origin": task["id"] if task else None, "kind": kind})
         if parent:
             tx.link("derived_from", hid, parent, primary=True)
         for premise in assumes:
             tx.link("assumes", hid, premise)
         for m in motivated_by:
             tx.link("motivated_by", hid, m)
+        route = route_of(tx, hid) if stage else None
+        of = f"stage of route {labels.name(tx.require(route))} ({route})" if route else "stage"
         fl.write(tx, hid)
-        tx.event("hypothesis.added", hid, f"{label}: {title}" + (f" (tier {tier})" if tier else "")
-                 + (f"; why: {reason.strip()}" if (reason or "").strip() else ""))
+        tx.event("hypothesis.added", hid, f"{label}: {title}" + (f" ({of})" if stage else "")
+                 + (f" (tier {tier})" if tier else "") + (f"; why: {reason.strip()}" if (reason or "").strip() else ""))
     return _result(hid, f"{label} ({hid}) {'active' if active else 'candidate'}: {title}"
-                   + f" · tier {tier or 'undecided'}", fl, label=label)
+                   + (f" · {of}" if stage else f" · tier {tier or 'undecided'}"), fl, label=label, warnings=warnings)
 
 
 def _tier(tier: str | None) -> None:
@@ -744,8 +761,10 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
                                      "draft for the revised hypothesis (rl decide ..)")
         judged = conclusion_judgement(tx, dec)  # the flags below and the based_on edge read this one judgement
         review = judged["round"]
+        staged = bool(hyps) and all(h.get("kind") == STAGE for h in hyps)  # a stage's verdict is its scientist's own step
         for code, text in conclusion_flags(tx, dec, judged):
-            fl.add(code, f"finalized: {text}")
+            if not (staged and code == "unreviewed"):  # (a review is asked before a costlier stage, not required)
+                fl.add(code, f"finalized: {text}")
         broken = broken_basis(tx, d)
         if broken:  # recorded and not refused: the decision rests on something that no longer holds
             fl.add("basis-broken", f"finalized while it rests on what no longer holds: {'; '.join(broken)}")
@@ -776,14 +795,9 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
         fl.write(tx, dec)
         tx.event("decision", dec, f"{d['kind']} final: {', '.join(h['id'] for h in hyps)} "
                                   f"{d.get('evidence_status_set') or d.get('disposition_set')}")
-    from .inbox import all_items, recipients
+    from .inbox import recipients
     with store.read() as tx:  # the holders of tasks on hypotheses that assume these (3.2: upstream changed)
         tell = recipients(tx, store.project.config, ("upstream-changed",))
-        # a next stage this verdict lets start, its tier undecided: the coordinator asks the user (tree stages 2.4)
-        kids = {k["id"] for h in hyps for k in children(tx, h["id"])}
-        if any(i.type in ("tree-recorded", "tier-undecided", "candidate-ready") and i.subject in kids
-               for i in all_items(tx, store.project.config)):
-            tell = list(dict.fromkeys([*tell, "coordinator"]))
     return _result(dec, f"{dec} final; {', '.join(h['id'] for h in hyps)} -> "
                         f"{d.get('evidence_status_set') or d.get('disposition_set')}", fl, wake=tell)
 
@@ -799,6 +813,38 @@ def children(tx: Tx, hid: str) -> list[dict]:
 def parent_of(tx: Tx, hid: str) -> str | None:
     found = [e["id"] for e in tx.out(hid, "derived_from") if e.get("primary")]
     return found[0] if found else None
+
+
+def route_of(tx: Tx, hid: str) -> str | None:
+    """The route a hypothesis belongs to (design 2026-12-07, 2): itself when it is no stage, else the first node that is
+    none on the way up its primary parents. None for a stage with no route above it."""
+    seen: set[str] = set()
+    cur: str | None = hid
+    while cur and cur not in seen:
+        seen.add(cur)
+        if tx.require(cur, "Hypothesis").get("kind") != STAGE:
+            return cur
+        cur = parent_of(tx, cur)
+    return None
+
+
+def stages_of(tx: Tx, route: str) -> list[tuple[int, dict]]:
+    """The stages of a route in tree order, each with its depth (1 under the route): its stage children, theirs in turn.
+    A route that hangs under a stage is a route of its own: its stages are its own."""
+    out: list[tuple[int, dict]] = []
+
+    def walk(node: str, depth: int) -> None:
+        for k in sorted(children(tx, node), key=lambda h: _sort_key(h["label"])):
+            if k.get("kind") == STAGE:
+                out.append((depth, k))
+                walk(k["id"], depth + 1)
+    walk(route, 1)
+    return out
+
+
+def open_stages(tx: Tx, route: str) -> list[dict]:
+    """The stages of a route not tested and not retired: what its scientist has still to judge or retire."""
+    return [k for _, k in stages_of(tx, route) if k["evidence_status"] == "untested" and k["disposition"] != "retired"]
 
 
 def link(store: Store, source: str, rel: str, target: str, note: str | None = None, locator: str | None = None,
@@ -829,7 +875,7 @@ def brief(rec: dict) -> str:
     label = rec["_label"]
     if label == "Hypothesis":
         flag = " FLAGGED" if rec.get("flag") and not rec["flag"].get("settled") else ""
-        kind = " competing" if rec.get("kind") == "competing" else ""
+        kind = " competing" if rec.get("kind") == "competing" else " stage" if rec.get("kind") == STAGE else ""
         return f"{labels.name(rec)} [{rec['disposition']}/{rec['evidence_status']}{kind}{flag}] {rec['title']}"
     if label == "Experiment":
         sealed = f"sealed {rec['design_commit'][:10]}" if rec.get("design_commit") else "draft"
@@ -908,22 +954,39 @@ def history(store: Store, entity_id: str | None = None, limit: int = 30) -> dict
                                                    for e in events)}
 
 
-def tree_lines(tx: Tx, mark: dict[str, str] | None = None) -> list[str]:
-    """The hypothesis tree, one line each, indented by the primary parent edges (mark: id -> a note at the end)."""
+def tree_lines(tx: Tx, mark: dict[str, str] | None = None, fold_stages: bool = False) -> list[str]:
+    """The hypothesis tree, one line each, indented by the primary parent edges (mark: id -> a note at the end). With
+    fold_stages the stages of a route are one note on the route's line ("+3 stages"): its scientist reads them apart."""
     hyps = {h["id"]: h for h in tx.all("Hypothesis")}
     parent = {hid: parent_of(tx, hid) for hid in hyps}
     kids: dict[str | None, list[str]] = {}
     for hid, p in parent.items():
         kids.setdefault(p, []).append(hid)
+    folded: dict[str, int] = {}
+    if fold_stages:
+        for hid, h in hyps.items():
+            if h.get("kind") != STAGE:
+                continue
+            up, seen = hid, set()  # the route above it: route_of, from what is read already
+            while up and up not in seen and hyps[up].get("kind") == STAGE:
+                seen.add(up)
+                up = parent.get(up)
+            if up and up not in seen:
+                folded[up] = folded.get(up, 0) + 1
     out: list[str] = []
 
     def walk(node: str | None, depth: int) -> None:
         for hid in sorted(kids.get(node, []), key=lambda h: _sort_key(hyps[h]["label"])):
             h = hyps[hid]
+            if fold_stages and h.get("kind") == STAGE:
+                walk(hid, depth)  # a route under it stays in sight, at the stage's depth
+                continue
             status = h["evidence_status"] if h["evidence_status"] != "untested" else h["disposition"]
             m = (mark or {}).get(hid)
             out.append(f"{'  ' * depth}{h['label']} {hid} [{status}] {h['title']}"
-                       + (f" · tier {h['tier']}" if h.get("tier") else "") + (f"  <- {m}" if m else ""))
+                       + (f" · tier {h['tier']}" if h.get("tier") else "") + (" · stage" if h.get("kind") == STAGE else "")
+                       + (f" · +{folded[hid]} stage{'s' if folded[hid] > 1 else ''}" if folded.get(hid) else "")
+                       + (f"  <- {m}" if m else ""))
             walk(hid, depth + 1)
     walk(None, 0)
     return out

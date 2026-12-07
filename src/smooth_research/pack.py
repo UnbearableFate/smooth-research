@@ -11,11 +11,11 @@ import shlex
 
 from pathlib import Path
 
-from . import documents, gitops, inbox, refs
+from . import documents, gitops, inbox, labels, refs
 from .cards import bug_reports_line, card
 from .flags import line as flagline, open_flags
 from .project import constraint_tiers
-from .research import brief, parent_of, task_design, task_experiment, tree_lines
+from .research import STAGE, brief, parent_of, route_of, stages_of, task_design, task_experiment, tree_lines
 from .reviews import blocking, open_issues, open_notes, per_round, round_ended, target_text, task_rounds
 from .roles import Actor, parse, task_of
 from .runs import attempt_status, executing
@@ -144,7 +144,7 @@ def _coordinator(store: Store, tx: Tx) -> list[tuple[str, list[str], bool]]:
         done = len([t for t in ts if t["state"] in TASK_DONE])
         phases.append(f"{ph['id']} {ph['title']} · {done}/{len(ts)} done"
                       + (f" · budget (shown only) {ph['budget']}" if ph.get("budget") else ""))
-    from .tree import approval_for, current_request, draft_digest, recorded_draft
+    from .tree import current_request, draft_digest, recorded_draft, repository_due, schedule_rows
     req = current_request(tx)
     other = [f"tree request {req['n']}: {req['state']}" + (f" ({req['recorded']})" if req.get("recorded") else
                                                            " (the tree builder works on it with the user)"
@@ -154,31 +154,25 @@ def _coordinator(store: Store, tx: Tx) -> list[tuple[str, list[str], bool]]:
             other.append(f"retained tree draft: recorded by {owner}")
         else:
             other.append("tree draft: research/tree-draft/tree.yaml (awaiting approval; rl view draws it)")
-    asks = tx.all("Ask")
-    for hyp in tx.all("Hypothesis"):
-        route, approval = approval_for(tx, hyp, asks)
-        if not route:
-            continue
-        parent = parent_of(tx, hyp["id"])
-        if parent and tx.require(parent)["evidence_status"] != "supported":
-            approval_text = approval["id"] if approval else "this revision awaits approval"
-            other.append(f"{route}, {approval_text}: {hyp['id']}@{hyp['revision']} waits on {parent}")
+    if tx.events("tree.recorded") and repository_due(tx, store.project.config):
+        other.append("rl compute repo is not done yet: once, before the first task (a warning from it is the user's; "
+                     "the research does not wait)")
     other += [f"{t['id']} tree/{t['state']} (an older tree task)" for t in tx.all("Task", kind="tree")
               if t["state"] not in TASK_DONE]
     other += [f"{t['id']} {t['kind']}/{t['state']} {t['title']}" for t in tx.all("Task")
               if t["kind"] in ("phase", "prep") and t["creator"] == "coordinator" and t["state"] not in TASK_DONE]
-    cands = [brief(h) + (f" (not now: {h['defer_reason']})" if h.get("defer_reason") else "")
-             for h in tx.all("Hypothesis")
-             if h["evidence_status"] == "untested" and (h["disposition"] in ("candidate", "paused")
-                                                         or h.get("defer_reason"))]
+    rows = schedule_rows(tx, store.project)  # one row per route: what holds it back (stages are their scientists')
+    ready = [r.line() for r in rows if r.ready]
+    waiting = [r.line() for r in rows if not r.ready]
+    waiting += schedule_lines(tx, skip={r.task for r in rows if r.task})  # tasks of routes decided or not shown above
     recent = sorted([t for t in tx.all("Task", kind="hypothesis") if t["state"] == "accepted"],
                     key=lambda t: t.get("updated_at") or "")[-2:]
     received = [x for t in recent for x in [f"{t['id']}: {t.get('conclusion') or ''}"] + hypothesis_lines(tx, t)]
     return [("Project: goal and constraints", project, False),
             ("Phases", phases, True),
-            ("Schedule: hypothesis tasks", schedule_lines(tx) or ["no hypothesis task yet"], True),
+            ("Schedule: routes that can start now (yours to schedule)", ready, False),
+            ("Schedule: the other routes and the hypothesis tasks", waiting, True),
             ("Tree, phase and public tasks", other, True),
-            ("Candidate and paused hypotheses", cands, True),
             ("Last received hypothesis tasks", received, True),
             ("Fetch by id", ["rl show T-x|H-x|D-x|RQ-x · rl tree · rl inbox --item N · rl status",
                              "Not in this pack: the plan's full text (read it once at the start), code, logs, diffs. "
@@ -281,6 +275,50 @@ def _compute(store: Store) -> list[str]:
     return pack_text(store.project).splitlines()
 
 
+STAGES_SHOWN = 30
+
+
+def _stages(tx: Tx, routes: list[str]) -> tuple[list[str], list[str]]:
+    """The stages of these routes in tree order, one line each (label, id, state, title, cost, the experiments that test it,
+    its gate), and every stage's id (design 2026-12-07, 2.5)."""
+    rows, ids = [], []
+    for r in routes:
+        for depth, k in stages_of(tx, r):
+            ids.append(k["id"])
+            status = k["evidence_status"] if k["evidence_status"] != "untested" else k["disposition"]
+            tests = [labels.name(tx.require(e["id"])) for e in tx.inc(k["id"], "tests")]
+            rows.append(f"{'  ' * (depth - 1)}{k['label']} {k['id']} [{status}] {k['title']} · cost {k.get('cost') or '-'}"
+                        + (f" · tested by {', '.join(tests)}" if tests else "") + f" — gate: {k['statement'][:160]}")
+    if len(rows) > STAGES_SHOWN:
+        rows = rows[:STAGES_SHOWN] + [f"(+{len(rows) - STAGES_SHOWN} more: rl hypothesis list)"]
+    return rows, ids
+
+
+def _gate_lines(tx: Tx, exp_id: str) -> list[str]:
+    """For a design review: the stage an experiment tests, with its gate, and the nearest stage before it that has a
+    verdict (its state and decision), where one does (design 2026-12-07, 2.5)."""
+    out = []
+    for e in tx.out(exp_id, "tests"):
+        k = tx.get(e["id"], "Hypothesis")
+        if not k or k.get("kind") != STAGE:
+            continue
+        out.append(f"tests the stage {labels.name(k)} ({k['id']}); its gate: {k['statement']}")
+        before, found = parent_of(tx, k["id"]), None
+        while before and (a := tx.require(before, "Hypothesis")).get("kind") == STAGE:
+            if a["evidence_status"] != "untested":
+                found = a
+                break
+            before = parent_of(tx, before)
+        if found:
+            verdicts = [d for x in tx.inc(found["id"], "decides") if (d := tx.require(x["id"], "Decision"))["kind"]
+                        == "verdict" and d["state"] == "final"]
+            out.append(f"the nearest stage before it with a verdict: {labels.name(found)} ({found['id']}) "
+                       f"{found['evidence_status']}" + (f", {verdicts[-1]['id']}" if verdicts else ""))
+        else:
+            out.append("no stage before it has a verdict")
+    return out
+
+
 def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], bool]]:
     t = task_of(tx, actor)
     if t is None:
@@ -341,8 +379,9 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
         while cur:
             chain.append(cur)
             cur = next((e["id"] for e in tx.out(cur, "derived_from") if e.get("primary")), None)
+    stage_rows, stage_ids = _stages(tx, [r for r in dict.fromkeys(route_of(tx, h["id"]) or h["id"] for h in hyps)])
     decs, listed = [], set()
-    for hid in dict.fromkeys(chain):
+    for hid in dict.fromkeys(chain + stage_ids):  # the stages' decisions are the route's too
         for e in tx.inc(hid, "decides"):
             if e["id"] not in listed:  # one decision, one line, however many hypotheses of the chain it decides
                 listed.add(e["id"])
@@ -364,11 +403,13 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str],
         exp = task_experiment(tx, k["id"]) if k["kind"] == "execute" else None
         if exp:
             work.append("  " + brief(exp))
-    exps = [brief(tx.require(e["id"])) for hid in mine for e in tx.inc(hid, "tests")]
+    exps = [brief(tx.require(i)) for i in dict.fromkeys(e["id"] for hid in [*sorted(mine), *stage_ids]
+                                                      for e in tx.inc(hid, "tests"))]
     reusable = [f"{o['path']} — {o['reusable']} ({k['id']})" for k in tx.all("Task") if k["state"] == "accepted"
                 for o in k.get("outputs") or [] if isinstance(o, dict) and o.get("reusable")]
     return [("Hypothesis task card", cardl, False),
-            ("Hypothesis tree (one line each)", tree_lines(tx, mark), True),
+            *([("Stages of your route (yours to add, test and retire)", stage_rows, False)] if stage_rows else []),
+            ("Hypothesis tree (one line each)", tree_lines(tx, mark, fold_stages=True), True),
             ("Decisions on this hypothesis and its ancestors", decs, True),
             ("Experiments and tasks under it", exps + work, True),
             ("Reusable outputs", reusable, True),
@@ -453,6 +494,7 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[tuple[str, list[str], 
             material += [f"experiment {exp['id']}@{exp['revision']}: {exp['question']}",
                          f"manifest: {exp.get('manifest_path')}", f"protected: {', '.join(exp.get('protected') or [])}",
                          f"semantic tests: {exp.get('semantic_tests')}"]
+            material += _gate_lines(tx, exp["id"])
             material += _doc_text(store, tx, exp.get("brief_ref"), 2500)
         if len(r.get("passes") or []) > 1:
             prev = r["passes"][-2].get("commit")

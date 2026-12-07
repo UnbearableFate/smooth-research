@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 
 from . import gitops
 from .project import limit, reviews_per_round
-from .research import task_design, parent_of
+from .research import task_design
 from .reviews import ended, open_issues, open_notes, pass_key, round_author, round_ended, target_text
 from .roles import scientist_of, session_name, task_of
 from .runs import attempt_status, executing, hears, settled
@@ -62,7 +62,6 @@ class Item:
         base += "" if not came else "+prerequisites" if came == "in" else f"+prerequisites:{came}"
         base += f"+gone:{self.extra['gone']}" if self.extra.get("gone") else ""  # one cancelled: news too
         base += f"+retry:{self.extra['retry']}" if self.extra.get("retry") else ""
-        base += f"+queued:{self.extra['queued']}" if self.extra.get("queued") else ""
         return base + resumed + (f"!{self.extra['msg']}" if self.extra.get("msg") else "")  # each message its own item
 
     def told_in(self, told: dict) -> bool:
@@ -500,7 +499,7 @@ class Rules:
     def cleanup_worktree(self, t: dict) -> None:
         """An accepted task's worktree that the records need nothing from any more (design 2026-11-30 bugfix
         010-012, 5.3): reported to its acceptor (to the coordinator when the acceptor's session is closed); it
-        leaves once the directory is gone or a reason to keep it appears. It only reports (REPORT_TYPES)."""
+        leaves once the directory is gone or a reason to keep it appears. It is only listed (DELIVERY)."""
         from . import gitops
         from .tasks import _results_in, cleanup_waits, decider, removal_text
         if self.project is None or not t.get("worktree"):
@@ -557,8 +556,7 @@ class Rules:
                             + (f" · {note}" if note else ""))
                     extra = {**extra, "gone": ",".join(gone)}
                 queued, free = self.queued_work(t)
-                if queued:
-                    extra["queued"] = ",".join(a["id"] for a in self.task_jobs(t["id"]) if a["execution_state"] == "queued")
+                if queued:  # told in the ask and the note, not in the key: the researcher's own queue does not renew the card
                     note = " · ".join(filter(None, [queued, note]))
                     ask = queued + (f"; continue independent work on {', '.join(free)}" if free else "")
                 else:
@@ -1085,7 +1083,8 @@ class Rules:
         return [d for d in (self.by_id.get(e["id"]) for e in self.tx.out(task["id"], "depends_on")) if d]
 
     def tree_item(self) -> None:
-        """Show current drafting work, durable approval handoffs and each eligible hypothesis."""
+        """Show current drafting work and durable approval handoffs (one item per approval, whatever it covers: the
+        routes are in the schedule table, not items)."""
         from . import tree
         from .roles import TREE_BUILDER
         req = tree.current_request(self.tx)
@@ -1130,78 +1129,14 @@ class Rules:
                          cmd=f"rl tree receive {d['id']}", since=ask["answered_at"] or d["created_at"],
                          frm=TREE_BUILDER, note=f"{ask.get('answer') or ''} · {revisions or 'no hypotheses retained'}")
 
-        if self.repository_due() and not any(t["kind"] == "hypothesis" for t in self.tasks) and any(
-                tree.approved_ask(a) and a.get("decision_id") in
-                                         {e["entity_id"] for e in registered} for a in self.asks):
-            self.add(type="tree-repository", to="coordinator", subject="tree",
-                     ask="prepare the project's GitHub repository before dispatch", cmd="rl compute repo",
-                     frm="cli", since=registered[0]["created_at"])
-        for h in hypotheses:
-            if h["disposition"] == "active":
-                self.tree_dispatch(h)
-        if not any(t["kind"] == "hypothesis" and t["state"] not in TASK_DONE for t in self.tasks) and not any(
-                h["disposition"] == "active" and h["evidence_status"] == "untested" and not h.get("defer_reason")
-                for h in hypotheses):
-            self.candidates(hypotheses)
-
-    def tree_dispatch(self, h: dict, candidate: bool = False) -> None:
-        from .tree import approval_for
-        hid = h["id"]
-        if h["evidence_status"] != "untested" or h.get("defer_reason"):
-            return
-        tasks = self.hyp_tasks(hid)
-        if any(t["state"] not in TASK_DONE for t in tasks):
-            return  # coordinator's schedule already lists queued tasks, including their current command
-        parent = parent_of(self.tx, hid)
-        if parent and self.tx.require(parent)["evidence_status"] != "supported":
-            return
-        route, approval = approval_for(self.tx, h, self.asks)
-        if route and not approval:
-            self.add(type="tree-revision-pending" if h["revision"] > 1 else "tree-unapproved",
-                     to="coordinator", subject=hid, frm="cli", extra={"rev": h["revision"]},
-                     ask=f"check approval for {hid} revision {h['revision']} from {route}",
-                     cmd=f"rl show {route}", since=h.get("updated_at") or h["created_at"])
-            return
-        events = [e for t in tasks for e in self.tx.events(f"task.{t['state']}", t["id"])]
-        events += self.tx.events("hypothesis.undeferred", hid) + self.tx.events("hypothesis.flag_settled", hid)
-        if parent:
-            events += self.tx.events("hypothesis.gate_opened", parent)
-        source = max(events, key=lambda e: e["seq"], default=None)
-        rev = ".".join(map(str, (h["revision"], (approval or {}).get("id") or "-", (source or {}).get("seq") or 0)))
-        extra = {"rev": rev}
-        since = max(filter(None, [h.get("created_at"), (source or {}).get("created_at"),
-                                  (approval or {}).get("answered_at")]))
-        note = f"{h.get('label')} {h['title']}; tier {h.get('tier') or 'undecided'}"
-        if route:
-            note += f" · {route}, {approval['id']} covers {hid}@{h['revision']}"
-        if (h.get("tier") or "undecided") == "undecided":
-            self.add(type="tier-undecided", to="coordinator", subject=hid, extra=extra, since=since, frm="cli",
-                     ask="its tier is undecided: ask the user for one before its test starts",
-                     cmd=f"rl hypothesis revise {hid} --tier low|mid|high --reason \"<the user's words>\"",
-                     note=note)
-            return
-        self.add(type="candidate-ready" if candidate else "tree-recorded", to="coordinator", subject=hid,
-                 frm="cli", extra=extra, since=since, note=note,
-                 ask=f"{hid} is eligible and no hypothesis task is open: choose whether to create and release one",
-                 cmd=f"rl task create --kind hypothesis --targets {hid} --priority 1 --reason .. ; rl task release T-x"
-                     + (f" | rl hypothesis defer {hid} --reason .." if candidate else ""))
-
-    def repository_due(self) -> bool:
-        """The coordinator still makes the project's GitHub repository once the user has approved the tree (rl compute
-        repo, design 2026-12-01, 18.17): compute.repository is github-private and no compute.repository event says
-        that it was made or tried, whatever came of it."""
-        from .project import compute_repository
-        return compute_repository(self.config) == "github-private" \
-            and not self.tx.all("Event", type="compute.repository")
+        self.candidates(hypotheses)
 
     def candidates(self, hypotheses: list[dict]) -> None:
-        """A tree is recorded, no hypothesis task is open (one that ended, accepted or cancelled, is history) and no
-        hypothesis is active: nothing would start, and the builder was told the coordinator schedules (design 2026-12-01,
-        C3). Each candidate is the item of whoever handles it:
-        the user for a doubt of novelty or feasibility that is still open (the coordinator records what they say with
-        rl hypothesis keep|drop, which only settles a doubt), the coordinator for a candidate nobody doubts (a competing
-        explanation): make and release a task for the one to test, or defer the ones not now. A candidate deferred, or
-        left out, is nobody's."""
+        """A candidate whose novelty or feasibility doubt the user has not decided is the user's item, whenever there is one
+        (the coordinator records what they say with rl hypothesis keep|drop, which only settles a doubt). Every other
+        route, a candidate nobody doubts too, is a row of the schedule table (tree.schedule_rows): that is where the
+        coordinator schedules from, and no item wakes it (design 2026-12-07, 3.2). A candidate deferred, or left out, is
+        nobody's."""
         for h in hypotheses:
             if h["disposition"] != "candidate" or h["evidence_status"] != "untested" or h.get("defer_reason"):
                 continue
@@ -1212,8 +1147,6 @@ class Rules:
                              "or leave it out", since=self.since([h["id"]], h.get("created_at")),
                          cmd=f"tell the coordinator (it records your words: rl hypothesis keep|drop {h['id']} "
                              "--answer \"<your words>\")", note=f"{doubt.get('basis')} · options: {doubt.get('options')}")
-            else:
-                self.tree_dispatch(h, candidate=True)
 
     def stopped(self) -> None:
         """A session still open on a task cancelled, or taken from it (3.2): told once to stop working on it; the
@@ -1320,14 +1253,31 @@ class Rules:
 
 
 
-# Items that only report (design 2026-11-30 bugfix 010-012, 2.5): listed in rl inbox, the pack and rl status, but
-# they open no session, are not typed into a pane and do not stop a turn; the rest are work.
-REPORT_TYPES = frozenset({"cleanup-worktree", "dispatch-wait", "close-session"})
-
-
-# Items that tell a session to stop (design 2026-12-01, C4): handed to a session that lives, once (its Stop hook, a notice),
-# but no work: they open no session, are not "work but no open session", and a session that has only them has finished.
-STOP_TYPES = frozenset({"task-cancelled", "task-taken"})
+# What each to-do item does to the session it is for (design 2026-12-07, 3.1): the one place that says what wakes a
+# model.
+#   handoff  work given to a session: its Stop hook hands it over once, an idle session is typed it (by a command or the
+#            observer), a session that is not open gets opened, and the observer reminds once when it waits long. The
+#            user's own items (approval, phase-report, candidate-doubt) belong to no session: they wake nobody and are
+#            listed in rl status and rl inbox.
+#   stop     told once to a session that lives, no work: it opens nothing, and a session with only these has finished.
+#   listed   only in rl inbox, the pack and rl status (close-session is handed to its owner by the observer when its
+#            target is idle).
+# A type missing here counts as handoff, so the inbox never breaks on one; tests/test_delivery.py fails until it is added.
+DELIVERY = {
+    **dict.fromkeys((
+        "hypothesis-task", "tree-task", "phase-task", "prep-task", "task-card", "returned", "merge-conflict",
+        "prerequisites-accepted", "dispatch-resumed", "design-block", "mandate-block", "question-block",
+        "prep-to-scientist", "task-conclusion", "hypothesis-conclusion", "tree", "phase-conclusion",
+        "acceptance-unfinished", "merge-check", "merge-failed", "review-request", "review-verdict", "question",
+        "answer", "review-discussion", "consultation", "advice", "decision-request", "request-answered",
+        "upstream-changed", "usage-line", "job-ended", "test-job-ended", "job-overdue", "session-needs-decision",
+        "build-tree", "tree-build", "tree-draft", "tree-approval", "phase-ended", "children-settled",
+        "old-tree-task", "approval", "phase-report", "candidate-doubt"), "handoff"),  # the last three are the user's
+    **dict.fromkeys(("task-cancelled", "task-taken"), "stop"),
+    **dict.fromkeys(("cleanup-worktree", "dispatch-wait", "close-session"), "listed"),
+}
+REPORT_TYPES = frozenset(t for t, how in DELIVERY.items() if how == "listed")
+STOP_TYPES = frozenset(t for t, how in DELIVERY.items() if how == "stop")
 # Items that wait on the user, not on the session they are for: the observer does not remind that session of them (C7).
 WAIT_ON_USER = frozenset({"tree-draft"})
 

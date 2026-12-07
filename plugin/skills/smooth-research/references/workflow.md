@@ -125,8 +125,8 @@ move or delete it), `src/<commit>` with its `.ready`/`.staging` markers and `.us
 may share a workspace: what an attempt has there (its run directory, its use of a stage, its request key) carries its
 project's id, and a source stage is shared by commit.
 
-The project's GitHub repository: once the user has approved the tree, the coordinator runs `{{rl}} compute repo` (it
-is in the item `tree-repository`). With `compute.repository: github-private` (what `{{rl}} init` writes) and no git
+The project's GitHub repository: once the user has approved the tree, the coordinator runs `{{rl}} compute repo` (the
+output of `{{rl}} tree receive` and the coordinator's pack say so while it is due). With `compute.repository: github-private` (what `{{rl}} init` writes) and no git
 remote yet, it uses `gh repo create --private` to make a private repository named after the project directory, adds
 it as the git remote (`origin`, or the one the `code: git` resources name) and pushes the current branch. A remote
 that is there stays; `none` makes nothing. What it cannot do (no `gh` on PATH, gh not logged in, the name taken, no
@@ -344,9 +344,13 @@ id>" --quantity 0.17 --unit node_hours --resource-type compute --hardware "<node
 ATT-0001-1`. A shared job: one accounting ref, several `--attempts`, counted once; never split it into invented
 per-run numbers, and never read the runs' `--minutes` as its cost. Different units are never added, and unreported usage is not zero. When the recorded use of a
 hypothesis task crosses a line of its envelope (`limits.envelope_lines`), its holder is told; at the last line the
-coordinator too. Nothing is stopped for it. A hypothesis task's envelope is, unless given, its hypothesis's tier
+coordinator too. Nothing is stopped for it. A hypothesis task's envelope is the budget of its route (a route is the
+hypothesis the task tests; its stages, `kind: stage`, take no tier of their own): unless given, the route's tier
 ceiling (low, mid, high), read from the lines `- low: up to 10 node·h` of the Resource ceiling section of
-docs/constraints.md; the tier is a ceiling, the hypothesis's `cost` an estimate.
+docs/constraints.md; the tier is a ceiling, the `cost` an estimate. The route's scientist decides within it and adds,
+tests and retires the route's stages itself (`{{rl}} hypothesis add --kind stage --parent H-x ..`). For more, it asks
+(`{{rl}} request`): within the project's total in docs/constraints.md the coordinator answers and runs `{{rl}} task set
+T-x --envelope ..`; past the total, or with no total, the user decides.
 
 ## After a plugin update
 

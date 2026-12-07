@@ -136,27 +136,23 @@ def test_a_name_held_by_a_live_agent_is_said_and_the_remedy_is_not_the_command_t
     assert f"remedy: rl session open {S}" not in out and "close that pane in herdr" in out
 
 
-# -- the coordinator is told of a hypothesis that nothing tests ------------------------------------------------------------
+# -- a hypothesis that nothing tests is a row of the schedule, not an item ------------------------------------------------
 
 
-def test_an_active_untested_hypothesis_with_every_task_ended_is_the_coordinators(project, rl):
+def test_an_active_untested_hypothesis_with_every_task_ended_is_a_row_again(project, rl):
     flow.approved(project, rl)  # H-0001 active, T-0001 its hypothesis task, released
+    assert flow.rows(project) == {"H-0001": "task"}
     ok(rl("task", "cancel", "T-0001", "--reason", "the plan changed", who="coordinator"))
-    with project.read() as tx:
-        mine = [i for i in inbox.for_recipient(tx, project.project.config, "coordinator") if i.type == "tree-recorded"]
-    assert [i.subject for i in mine] == ["H-0001"] and "no hypothesis task is open" in mine[0].ask
-    first_key = mine[0].key()
+    assert flow.rows(project) == {"H-0001": "ready"}  # a task that ended is history: it can start now
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "again",
           who="coordinator"))
     ok(rl("task", "release", "T-0002", who="coordinator"))
-    with project.read() as tx:  # a task is open again: nothing to say
-        assert not [i for i in inbox.for_recipient(tx, project.project.config, "coordinator") if i.type == "tree-recorded"]
-    ok(rl("task", "cancel", "T-0002", "--reason", "no resource", who="coordinator"))  # nothing tests it a second time
-    with project.read() as tx:
-        [again] = [i for i in inbox.for_recipient(tx, project.project.config, "coordinator") if i.type == "tree-recorded"]
-    assert again.subject == "H-0001" and again.key() != first_key  # the second need is news, whatever was told of the first
-    assert not again.told_in({first_key: "2099-01-01T00:00:00+00:00"})
-    assert again.key() != first_key and again.subject == "H-0001"
+    assert flow.rows(project) == {"H-0001": "task"}  # a task is open again
+    ok(rl("task", "cancel", "T-0002", "--reason", "no resource", who="coordinator"))
+    assert flow.rows(project) == {"H-0001": "ready"}
+    with project.read() as tx:  # the coordinator is told no more than the cancellation it made itself: no item
+        assert not [i for i in inbox.for_recipient(tx, project.project.config, "coordinator")
+                    if i.type in ("tree-recorded", "candidate-ready", "tier-undecided")]
 
 
 # -- a notice told in the second the crossing began is not taken for a notice of it -----------------------------------------

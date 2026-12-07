@@ -157,22 +157,23 @@ def test_a_notice_to_stop_that_was_told_is_not_reminded_as_something_that_waits(
 # -- C3: candidates -----------------------------------------------------------------------------------------------------------
 
 
-def test_the_candidate_that_is_left_gets_its_owner_when_the_first_one_was_tried_and_cancelled(project, rl):
+def test_the_candidate_that_is_left_is_still_a_row_when_the_first_one_was_tried_and_cancelled(project, rl):
     flow.tree(project, rl, draft=flow.DRAFT.replace("hypotheses:\n  - key: main\n    kind: main\n    title: Averaging helps",
                                                     "hypotheses:\n  - key: main\n    kind: competing\n    title: Averaging helps")
              + "  - key: other\n    kind: competing\n    title: Median helps\n    statement: median of 3 beats 1\n"
                "    scope: N(5,1)\n    purpose: whether the median is worth it\n    source: docs/plan.md § Averaging\n"
                "    cost: about 0.01 cpu·h\n    tier: low\n")
     c = "coordinator"
-    assert {i.subject for i in flow.items(project, c) if i.type == "candidate-ready"} == {"H-0001", "H-0002"}
+    assert flow.rows(project) == {"H-0001": "candidate", "H-0002": "candidate"}
     ok(rl("phase", "create", "--title", "Phase 1", who=c))
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope", "about 1 cpu·h",
           "--reason", "the first one", "--phase", "PH-0001", who=c))
     ok(rl("task", "release", "T-0001", who=c))
+    assert flow.rows(project)["H-0001"] == "task"
     ok(rl("task", "cancel", "T-0001", "--reason", "changed my mind", who=c))
     ok(rl("hypothesis", "defer", "H-0001", "--reason", "not now", who=c))
-    left = [i for i in flow.items(project, c) if i.type == "candidate-ready"]
-    assert [i.subject for i in left] == ["H-0002"]  # a task that ended is history: what is left still needs its owner
+    assert flow.rows(project) == {"H-0001": "deferred", "H-0002": "candidate"}  # a task that ended is history
+    assert not [i for i in flow.items(project, c) if i.type in ("candidate-ready", "tree-recorded")]  # a row, no item
 
 
 # -- the age of a cleanup report ------------------------------------------------------------------------------------------------

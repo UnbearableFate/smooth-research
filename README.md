@@ -49,11 +49,14 @@ and claims nothing, closes no session and finishes no merge; without it research
 The hypothesis tree holds research claims only: what it takes to test one (data, baselines, calibration, checks)
 is tasks under its hypothesis task, and one scientist owns the whole test. The coordinator has the tree drafted
 from the plan by the tree builder, a session the coordinator opens in its own tab (`rl tree open`); the user
-talks to it there, approves the draft on the research page, and it records the tree (`rl tree record`). A plan's
-stages with go/no-go gates become a line of hypotheses, one per stage; a preparation stage several hypotheses share
-becomes their root; each hypothesis has a resource tier (low, mid, high or undecided) whose ceiling, set in
-docs/constraints.md, is its task's envelope. New hypotheses come when a verdict raises a new question, or when a
-scientist's next step has its own gate and a higher tier.
+talks to it there, approves the draft on the research page, and it records the tree (`rl tree record`). A hypothesis
+of the tree is a route: one scientist, one budget, scheduled by the coordinator. A plan's stages with go/no-go
+gates become stage nodes (`kind: stage`) under their route; the route's scientist adds, branches and retires stages
+as it tests, and the coordinator never schedules one. A preparation stage several hypotheses share becomes the
+root of their routes; each route has a resource tier (low, mid, high or undecided) whose ceiling, set in
+docs/constraints.md, is its task's envelope (a stage takes no tier). New routes come when a verdict raises a new
+question. What the coordinator may schedule is a table (its pack, `rl tree receive`, a hypothesis task's
+acceptance, `rl status`), not a to-do item: only a handoff wakes a session.
 
 A task gets its holder, a branch `sr/T-x` and a worktree beside the project (`<project>-worktrees/T-x`) when it is
 released or made; one that depends on tasks not yet accepted waits until they are. Before delivering, the

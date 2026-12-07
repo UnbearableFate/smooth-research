@@ -102,9 +102,10 @@ def test_the_tree_builder_records_the_tree_and_the_coordinator_is_told(project, 
     assert "next: tell the user that the tree is recorded" in out and "flag:" not in out
     r = request(project)
     assert r["state"] == "recorded" and r["recorded"] == "D-0001"
-    assert "tree-recorded" in types(project, C) and not types(project, B)
+    assert types(project, C) == ["tree-approval"] and not types(project, B)  # the routes come with receive, not as items
     assert "rl tree receive D-0001" in ok(rl("session", "list"))
-    assert "tree-builder: closed" in ok(rl("tree", "receive", "D-0001", who=C))
+    out = ok(rl("tree", "receive", "D-0001", who=C))
+    assert "tree-builder: closed" in out and "routes D-0001 covers: " in out and "can start now" in out
     ok(rl("tree", "receive", "D-0001", who=C))
     assert fake.calls.count(("tab", "close", builder["herdr_tab"])) == 1
     assert B not in opened(project)
@@ -112,7 +113,7 @@ def test_the_tree_builder_records_the_tree_and_the_coordinator_is_told(project, 
         assert sessions.finished(tx, B)
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope",
           "about 0.1 cpu·h", "--reason", "the main claim", who=C))
-    assert "tree-recorded" not in types(project, C)
+    assert types(project, C) == []
 
 
 def test_without_a_request_the_coordinator_opens_the_tree_builder_and_an_older_draft_is_kept(project, rl):

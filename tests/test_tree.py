@@ -132,7 +132,7 @@ extra: 1
 """)
     code, _, err = rl("tree", "check", who=C)
     assert code == 1
-    for text in ("why: missing", "looks like a recorded hypothesis", "kind: main or competing", "statement: missing",
+    for text in ("why: missing", "looks like a recorded hypothesis", "kind: main, competing or stage", "statement: missing",
                  "'colour' is not a field", "doubt.lack: novelty or feasibility", "doubt.options: missing",
                  "'extra' is not a field",
                  "'nowhere' is neither"):
@@ -182,7 +182,8 @@ def test_record_writes_the_tree_its_decision_and_the_approval_in_one_go_and_no_t
     assert not tree.draft_dir(project.project).exists()
     assert "flag:" not in out
     assert "rl tree receive D-0001" in out and "preparation" not in out
-    assert "eligible to schedule" in out and "rl hypothesis keep|drop" in out
+    assert "rl tree receive D-0001: its output lists the routes and what each waits on" in out
+    assert "rl hypothesis keep|drop" in out
 
 
 def test_record_without_the_approval_records_all_the_same_flagged_unapproved(project, rl):

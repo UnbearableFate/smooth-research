@@ -100,8 +100,18 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
         raise RLError("INVALID", "a preparation task needs --requirement (what to produce) and --done-check (a "
                                  "command that passes when it is done)")
     prep = documents.prepare(store.project, mandate, "mandate") if mandate else None
+    warnings: list[str] = []
     with store.write() as tx:
         parent = None
+        if kind == "hypothesis":  # a stage is its route scientist's, tested under the route's task (design 2026-12-07, 2.5)
+            from .research import route_of
+            for t in targets:
+                h = tx.require(t, "Hypothesis")
+                if h.get("kind") == "stage":
+                    route = route_of(tx, h["id"])
+                    of = f"{tx.require(route)['label']}'s route ({route})" if route else "its route"
+                    warnings.append(f"{h['id']} is a stage of {of}: its scientist tests it under that route's task, "
+                                    "no task of its own is needed")
         if not coordinators:  # the hypothesis task of the caller's work: its own, or the one its task is part of
             found = task_of(tx, actor)
             if found and found["kind"] != "hypothesis":
@@ -153,8 +163,8 @@ def create(store: Store, actor: Actor, kind: str, title: str, targets: list[str]
         f"; it waits on {', '.join(waiting)}: rl task dispatch {tid} hands it to its researcher, whose session " \
         f"opens when they are accepted; rl task claim {tid} starts its branch now (merge the mainline later)"
     return _submodules(store, _result(tid, f"{tid} {kind} {task['state']}: {title}{where}{waits}"
-                       + (f"; envelope {envelope} ({tier_note})" if tier_note and kind == "hypothesis" else ""), fl),
-                       tid)
+                       + (f"; envelope {envelope} ({tier_note})" if tier_note and kind == "hypothesis" else ""), fl,
+                       warnings=warnings), tid)
 
 
 def tier_envelope(tx: Tx, project, target: str) -> tuple[str | None, str]:
@@ -285,13 +295,6 @@ def release(store: Store, actor: Actor, tid: str) -> dict:
         why = approval_problem(tx, tid)
         if why:
             fl.add("unapproved", f"released although {why}")
-        for e in tx.out(tid, "targets") if task["kind"] == "hypothesis" else ():
-            # a stage starts once the one before it is supported (tree stages design 2.1): recorded, not refused
-            parent = next((p["id"] for p in tx.out(e["id"], "derived_from") if p.get("primary")), None)
-            status = tx.require(parent)["evidence_status"] if parent else "supported"
-            if status != "supported":
-                fl.add("parent-not-supported", f"released while {e['id']}'s parent {parent} is {status}, not "
-                                               "supported")
         waiting = waits_on(tx, tid)
         who = claimant(task)
         changes = {"state": "open", "released_at": now_utc(), "revision": task["revision"] + 1}
@@ -843,6 +846,15 @@ def _after_accept(store: Store, tid: str) -> dict:
     if task["kind"] == "hypothesis":
         wake.append("coordinator")
         with store.read() as tx:
+            from .tree import schedule_rows
+            rows = schedule_rows(tx, store.project)
+            ready = [r for r in rows if r.ready]
+            if ready:  # what the coordinator may schedule next (a table, no to-do item: design 2026-12-07, 3.2)
+                nxt.append("can start now (yours to schedule): " + "; ".join(
+                    f"{r.label} {r.id} {r.title} (tier {r.tier})" for r in ready[:8])
+                    + (f"; +{len(ready) - 8} more" if len(ready) > 8 else ""))
+            if len(rows) > len(ready):
+                nxt.append(f"{len(rows) - len(ready)} other route(s) wait or need a decision: rl pack")
             for ph in [e["id"] for e in tx.out(tid, "in_phase")]:
                 if phase_ended(tx, ph):
                     nxt.append(f"{ph}'s hypothesis tasks have all ended: write its conclusion (rl decide --kind "
@@ -1382,11 +1394,17 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
                                    f"{', '.join(outside[:5])}" + (" …" if len(outside) > 5 else ""))
     if task["kind"] == "hypothesis" and not conclusion:
         raise RLError("INVALID", "a hypothesis task is delivered with --conclusion: one sentence, its direction only")
+    warn_stages = None
     with store.write() as tx:
         task = tx.require(tid, "Task")
         _still(task, seen, replaces)
         if task["kind"] == "hypothesis":
             targets = [e["id"] for e in tx.out(tid, "targets") if e["label"] == "Hypothesis"]
+            from .research import open_stages, route_of
+            left = [k for r in dict.fromkeys(route_of(tx, h) or h for h in targets) for k in open_stages(tx, r)]
+            if left:  # the route's own steps are the scientist's: not refused, said (design 2026-12-07, 2.5, 8)
+                warn_stages = (f"stages not tested or retired: {', '.join(f'{k['label']} {k['id']}' for k in left)}: "
+                               "retire them with a stop decision, or say why in the conclusion")
             finals = [d for d in tx.all("Decision", task_id=tid) if d["state"] == "final"
                       and d["kind"] in ("verdict", "stop")]
             decided = {e["id"] for d in finals for e in tx.out(d["id"], "decides")}
@@ -1425,8 +1443,8 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
                               "stuck": f"the phase report of {phase} is on the research page"})
         fl.write(tx, tid)
         tx.event("task.delivered", tid, conclusion or task["kind"])
-    return _result(tid, f"{tid} delivered; the coordinator receives it", fl, warnings=warnings,
-                   wake=[task["creator"]])
+    return _result(tid, f"{tid} delivered; the coordinator receives it", fl,
+                   warnings=warnings + ([warn_stages] if warn_stages else []), wake=[task["creator"]])
 
 
 # -- acceptance -----------------------------------------------------------------------------------------------
@@ -1773,10 +1791,11 @@ def answer_ask(store: Store, actor: Actor, rq: str, by: str, text: str, choice: 
                    wake=list(dict.fromkeys(wake)) or None)
 
 
-def schedule_lines(tx: Tx) -> list[str]:
-    """The schedule (7.1): hypothesis tasks queued or at work, by priority, each with its reason."""
+def schedule_lines(tx: Tx, skip: set[str] = frozenset()) -> list[str]:
+    """The schedule (7.1): hypothesis tasks queued or at work, by priority, each with its reason (skip: the ones a route
+    row of the schedule table shows already, tree.schedule_rows)."""
     from .usage_view import task_usage_short
-    rows = [t for t in tx.all("Task", kind="hypothesis") if t["state"] not in TASK_DONE]
+    rows = [t for t in tx.all("Task", kind="hypothesis") if t["state"] not in TASK_DONE and t["id"] not in skip]
     rows.sort(key=lambda t: (t["state"] != "queued", t.get("priority") or 99, t["id"]))
     out = []
     for t in rows:

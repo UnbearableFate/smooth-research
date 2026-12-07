@@ -1,5 +1,5 @@
-"""The project's GitHub repository once the user has approved the tree (design 12-01, 18.17): the coordinator's item
-names rl compute repo while it is due; the command makes a private repository with gh, adds it as origin and pushes
+"""The project's GitHub repository once the user has approved the tree (design 12-01, 18.17): rl tree receive and the
+coordinator's pack name rl compute repo while it is due (design 12-07, 3.2: no item any more); the command makes a private repository with gh, adds it as origin and pushes
 the branch; what it cannot do is a warning for the user, never an error, and the research goes on."""
 
 import json
@@ -14,8 +14,6 @@ from conftest import PLAN, git
 from flow import ok
 
 from smooth_research import research
-from smooth_research.project import find_project
-from smooth_research.store import Store
 
 C = "coordinator"
 
@@ -64,33 +62,28 @@ def repository(project, value: str) -> None:
     path.write_text(yaml.safe_dump(config, sort_keys=False))
 
 
-def coordinators_item(project):
-    store = Store(find_project(), "test")  # the configuration as it is now
-    [item] = [i for i in flow.items(store, C) if i.type == "tree-recorded"]
-    return item
-
-
 def events(project, kind: str) -> list[str]:
     with project.read() as tx:
         return [e["summary"] for e in tx.all("Event") if e["type"] == kind]
 
 
-def test_the_item_after_the_approval_names_the_repository_until_something_says_it_was_tried(project, rl, tmp_path,
-                                                                                            monkeypatch):
+def test_receive_and_the_pack_name_the_repository_until_something_says_it_was_tried(project, rl, tmp_path, monkeypatch):
     with_gh(tmp_path, monkeypatch)
     flow.tree(project, rl)
-    [repo] = [i for i in flow.items(project, C) if i.type == "tree-repository"]
-    assert repo.cmd == "rl compute repo" and "GitHub repository" in repo.ask
-    first = coordinators_item(project)
+    assert flow.types(project, C) == ["tree-approval"]  # the repository is no item of its own
+    assert "rl compute repo is not done yet" in ok(rl("pack", who=C))
+    assert "rl compute repo is not done yet" in ok(rl("tree", "receive", "D-0001", who=C))
     ok(rl("compute", "repo", who=C))
-    assert "tree-repository" not in flow.types(project, C)
-    assert coordinators_item(project).key() == first.key()
+    assert "rl compute repo is not done yet" not in ok(rl("pack", who=C))
+    assert "rl compute repo is not done yet" not in ok(rl("tree", "receive", "D-0001", who=C))  # tried: not named again
 
 
-def test_with_none_the_item_never_names_the_repository(project, rl):
+def test_with_none_nothing_names_the_repository(project, rl):
     repository(project, "none")
     flow.tree(project, rl)
-    assert coordinators_item(project).cmd.startswith("rl task create")
+    assert "compute repo" not in ok(rl("tree", "receive", "D-0001", who=C))
+    assert "rl compute repo is not done yet" not in ok(rl("pack", who=C))
+    assert flow.rows(project) == {"H-0001": "ready"}
 
 
 def test_the_repository_is_private_named_after_the_project_directory_and_the_branch_is_pushed(project, rl, tmp_path,
@@ -127,8 +120,8 @@ def test_no_gh_is_a_warning_for_the_user_and_the_research_goes_on(project, rl, m
     assert git(project.project.root, "remote") == ""  # nothing was made
     [event] = events(project, "compute.repository")
     assert "none created" in event and "gh is not on PATH" in event
-    # nothing is held back by it: the item asks no more for the repository, and the task can be made and released
-    assert coordinators_item(project).cmd.startswith("rl task create")
+    # nothing is held back by it: nothing names the repository any more, and the task can be made and released
+    assert "rl compute repo is not done yet" not in ok(rl("pack", who=C)) and flow.rows(project) == {"H-0001": "ready"}
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "the only one",
           who=C))
     ok(rl("task", "release", "T-0001", who=C))

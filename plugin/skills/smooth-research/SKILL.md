@@ -59,9 +59,10 @@ you (in herdr) or only prints its command (outside herdr), and you are not the c
 The coordinator's first step is the hypothesis tree: `{{rl}} tree open` opens the tree builder (`tree-builder`,
 on `models.tree`) in its own herdr tab. It drafts the tree and the constraints (`docs/constraints.md`: goal, data
 and compute, resource ceiling, what needs the user's decision) from the plan and the user's request
-(`{{rl}} tree prompt`). A plan's gated stages become a line of hypotheses, a preparation stage several
-hypotheses share becomes their root, and each hypothesis gets a resource tier (low, mid, high or undecided, valued
-in the constraints' resource ceiling) that becomes its task's envelope. The user reads both drafts on the research
+(`{{rl}} tree prompt`). A plan's gated stages become stage nodes (`kind: stage`) under their route, a
+preparation stage several hypotheses share becomes the root of their routes, and each route gets a resource tier
+(low, mid, high or undecided, valued in the constraints' resource ceiling) that becomes its task's envelope; the
+route's scientist adds and retires its stages as it tests. The user reads both drafts on the research
 page and talks to the tree builder in its tab until they are right, and approves them together; the tree builder
 records them (`{{rl}} tree record`), the coordinator is told and releases the first hypothesis task.
 

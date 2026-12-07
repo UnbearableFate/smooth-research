@@ -24,7 +24,7 @@ tree.yaml:
     why: why these hypotheses (the route decision's rationale)
     hypotheses:
       - key: a short name, unique in the draft (other entries' parent may name it)
-        kind: main | competing
+        kind: main | competing | stage     (a stage: a step of a route, its parent the route or the stage before)
         title, statement, scope, purpose: as `rl hypothesis add` takes them
         source: "<document path> § <section>"
         parent: empty, a recorded hypothesis (H-0003 or H1.2), or another entry's key
@@ -34,10 +34,11 @@ tree.yaml:
                 decision: {choice: go ahead | narrow | test another way | drop, words: the user's words}}
     questions: [what only the user can settle]
 
-A plan's stages with gates between them are a line of entries, each stage's parent the one before; a preparation
-stage several hypotheses share is their root (design 2026-11-29 tree stages, 2.1, 2.2). A doubt the user decided
-is recorded with the decision: go ahead, narrow or another test make the hypothesis active (a main one), drop
-leaves the entry out (2.5).
+A plan's stages with gates between them are `kind: stage` entries under their route (kind main), each stage's parent
+the route or the stage before it, its statement the stage's gate; the route is the one hypothesis the scientist
+tests and has the tier (design 2026-12-07, 2). A preparation stage several hypotheses share is their root (design
+2026-11-29 tree stages, 2.2). A doubt the user decided is recorded with the decision: go ahead, narrow or another
+test make the hypothesis active (a main one), drop leaves the entry out (2.5).
 """
 
 from __future__ import annotations
@@ -63,7 +64,7 @@ DRAFT_DIR = "research/tree-draft"
 DRAFT_FILE = "tree.yaml"
 CONSTRAINTS_FILE = "constraints.md"  # the draft of docs/constraints.md, approved with the tree (design 2026-11-28, 4)
 SECTION = "§"  # source: "<document path> § <section>"
-KINDS = ("main", "competing")
+KINDS = ("main", "competing", "stage")
 LACKS = ("novelty", "feasibility")
 TOP_KEYS = ("why", "hypotheses", "prep", "questions")  # prep: older drafts, read and sealed, no task made
 HYP_KEYS = ("key", "kind", "title", "statement", "scope", "purpose", "source", "parent", "cost", "tier", "doubt")
@@ -310,8 +311,9 @@ def decided(h: dict) -> bool:
 
 
 def starts_active(h: dict) -> bool:
-    """A main hypothesis starts active unless an undecided doubt holds it; a competing one starts a candidate."""
-    return h.get("kind") == "main" and (not h.get("doubt") or decided(h))
+    """A main hypothesis starts active unless an undecided doubt holds it; a competing one starts a candidate; a stage,
+    the route scientist's own step, is active."""
+    return h.get("kind") == "stage" or (h.get("kind") == "main" and (not h.get("doubt") or decided(h)))
 
 
 def read(project: Project) -> Draft:
@@ -361,15 +363,22 @@ def read(project: Project) -> Draft:
             seen.add(key)
         _unknown(raw, HYP_KEYS, where, p)
         h = {"key": key or f"#{i}"}
-        h["kind"] = _text(raw.get("kind"), f"{where}.kind", p, required=True, why="main or competing")
+        h["kind"] = _text(raw.get("kind"), f"{where}.kind", p, required=True, why="main, competing or stage")
         if h["kind"] and h["kind"] not in KINDS:
-            p.append(f"{where}.kind: main or competing, not {h['kind']!r}")
+            p.append(f"{where}.kind: main, competing or stage, not {h['kind']!r}")
+        stage = h["kind"] == "stage"
         for name, why in (("title", "a short title"), ("statement", "the testable claim with its decision rule"),
                           ("purpose", "one sentence on what testing it answers")):
             h[name] = _text(raw.get(name), f"{where}.{name}", p, required=True, why=why)
         for name in ("scope", "source", "parent", "cost", "tier"):
             h[name] = _text(raw.get(name), f"{where}.{name}", p)
-        if h["tier"]:
+        if stage:  # a stage is the route scientist's step: the route's tier is its budget
+            if h["tier"]:
+                d.warnings.append(f"{where}.tier: stages take no tier: the route's budget covers them (it is not used)")
+                h["tier"] = None
+            if not h["parent"]:
+                p.append(f"{where}.parent: a stage hangs under its route or the stage it follows")
+        elif h["tier"]:
             h["tier"] = h["tier"].lower()
             if h["tier"] not in TIERS:
                 p.append(f"{where}.tier: {' | '.join(TIERS)}, not {h['tier']!r}")
@@ -379,7 +388,7 @@ def read(project: Project) -> Draft:
         for name, why in (("scope", "where it is claimed to hold"),
                           ("source", f"which document and section: '<path> {SECTION} <section>'"),
                           ("cost", "the expected use of its whole test, for the budget")):
-            if not h[name]:
+            if not h[name] and not (stage and name == "scope"):
                 d.warnings.append(f"{where}: no {name} ({why})")
         if h["source"]:
             doc, sep, _ = h["source"].partition(SECTION)
@@ -390,7 +399,9 @@ def read(project: Project) -> Draft:
                 d.warnings.append(f"{where}.source: {doc.strip()!r} is not a file of the project")
         doubt = raw.get("doubt")
         if doubt not in (None, "", {}):
-            if not isinstance(doubt, dict):
+            if stage:
+                p.append(f"{where}.doubt: a doubt goes on the route, not on a stage")
+            elif not isinstance(doubt, dict):
                 p.append(f"{where}.doubt: a mapping with lack, basis and options")
             else:
                 _unknown(doubt, DOUBT_KEYS, f"{where}.doubt", p)
@@ -495,13 +506,36 @@ def tier_warnings(project: Project, d: Draft) -> None:
 
 
 def entry_line(h: dict) -> str:
-    """One line per entry for the user (3): key, kind, title, tier, cost, parent; and the doubt's decision."""
+    """One line per entry for the user (3): key, kind, title, tier, cost, parent; and the doubt's decision. A stage has
+    no tier: the route's budget covers it."""
     doubt = h.get("doubt") or {}
     decision = doubt.get("decision") or {}
-    return (f"{h['key']} · {h.get('kind') or '?'} · {h.get('title') or '?'} · tier {h.get('tier') or 'undecided'}"
+    tier = "" if h.get("kind") == "stage" else f" · tier {h.get('tier') or 'undecided'}"
+    return (f"{h['key']} · {h.get('kind') or '?'} · {h.get('title') or '?'}{tier}"
             f" · cost {h.get('cost') or '-'}" + (f" · parent {h['parent']}" if h.get("parent") else "")
             + (f" · {doubt.get('lack')} doubt" + (f", decided: {decision.get('choice')}" if decision else
                                                    ", undecided") if doubt else ""))
+
+
+def outline(d: Draft) -> list[tuple[int, dict]]:
+    """The entries for the check's lines, each with its depth: the draft's order, but every stage right under the entry
+    it hangs under (its route, or the stage before it)."""
+    keys = {h["key"] for h in d.hypotheses}
+    under: dict[str, list[dict]] = {}
+    for h in d.hypotheses:
+        if h.get("kind") == "stage" and h.get("parent") in keys:
+            under.setdefault(h["parent"], []).append(h)
+    out: list[tuple[int, dict]] = []
+
+    def put(h: dict, depth: int) -> None:
+        out.append((depth, h))
+        for k in under.get(h["key"], []):
+            put(k, depth + 1)
+    for h in d.hypotheses:
+        if not (h.get("kind") == "stage" and h.get("parent") in keys):
+            put(h, 0)
+    shown = {id(h) for _, h in out}
+    return out + [(0, h) for h in d.hypotheses if id(h) not in shown]  # stages that go round in a circle: still drawn
 
 
 def check(store: Store) -> dict:
@@ -531,12 +565,14 @@ def check(store: Store) -> dict:
                                                         if d.warnings else ""))
     doubts = sum(1 for h in d.hypotheses if h.get("doubt"))
     gone = [h["key"] for h in d.hypotheses if dropped(h)]
+    stages = sum(1 for h in d.hypotheses if h.get("kind") == "stage")
     return {"draft": rel, "warnings": d.warnings,
             "summary": f"{rel}: no problems. {len(d.hypotheses)} hypotheses ({doubts} with a doubt"
                        + (f", {len(gone)} dropped by the user's decision: {', '.join(gone)}" if gone else "")
-                       + f"), {len(d.questions)} questions for the user"
+                       + ")" + (f", {stages} of them stages" if stages else "")
+                       + f", {len(d.questions)} questions for the user"
                        + (f"; constraints draft {DRAFT_DIR}/{CONSTRAINTS_FILE}" if cons.is_file() else "")
-                       + "\n" + "\n".join(f"  {entry_line(h)}" for h in d.hypotheses),
+                       + "\n" + "\n".join(f"  {'  ' * depth}{entry_line(h)}" for depth, h in outline(d)),
             "next": ["go through it with the user as rl tree prompt says (rl view draws it)"]}
 
 
@@ -611,6 +647,105 @@ def approval_for(tx: Tx, hyp: dict, asks: list[dict]) -> tuple[str | None, dict 
         return origin, None
     ask, route = max(matched, key=lambda match: (match[0].get("answered_at") or "", match[0]["id"]))
     return route, ask
+
+
+# -- the schedule table -----------------------------------------------------------------------------------------
+
+
+@dataclass
+class Row:
+    """A route in the schedule table (design 2026-12-07, 3.2): what it is and the first thing that holds it back.
+    kind: task, deferred, paused, doubt, candidate, approval, tier, parent or ready."""
+    id: str
+    label: str
+    title: str
+    tier: str
+    kind: str
+    text: str
+    task: str = ""  # the hypothesis task on it, when there is one
+
+    @property
+    def ready(self) -> bool:
+        return self.kind == "ready"
+
+    def line(self) -> str:
+        return f"{self.label} {self.id} {self.title} · tier {self.tier} · {self.text}"
+
+
+def schedule_rows(tx: Tx, project: Project) -> list[Row]:
+    """One row per route not tested and not retired, in label order; stages are their scientist's and have none. The
+    state is the first of these that holds: a hypothesis task is open; deferred or paused; a candidate with a doubt
+    the user has not decided; a candidate; a revision the user's approval does not cover; a tier not given; a parent
+    not supported (information only: the coordinator may schedule it all the same); else it can start now. Pure: it
+    reads the records and decides nothing (nothing here is a to-do item: the table is shown where the coordinator
+    schedules)."""
+    from .research import STAGE, open_stages, parent_of, stages_of
+    from .schema import TASK_DONE
+    from .usage_view import task_usage_short
+    tiers, asks = constraint_tiers(project), tx.all("Ask")
+    open_tasks: dict[str, list[dict]] = {}
+    for t in tx.all("Task", kind="hypothesis"):
+        if t["state"] not in TASK_DONE:
+            for e in tx.out(t["id"], "targets"):
+                open_tasks.setdefault(e["id"], []).append(t)
+    rows = []
+    for h in labels.ordered(tx.all("Hypothesis")):
+        if h["evidence_status"] != "untested" or h["disposition"] == "retired" or h.get("kind") == STAGE:
+            continue
+        hid, tier = h["id"], h.get("tier") or "undecided"
+        flag = h.get("flag")
+        parent = parent_of(tx, hid)
+        parent_status = tx.require(parent)["evidence_status"] if parent else "supported"
+        route, approval = approval_for(tx, h, asks)
+        if hid in open_tasks:
+            t = open_tasks[hid][0]
+            stages = open_stages(tx, hid)
+            decided = sum(1 for _, k in stages_of(tx, hid) if k["evidence_status"] != "untested")
+            now = [k for k in stages if parent_of(tx, k["id"]) not in {x["id"] for x in stages}]
+            kind, text = "task", (f"{t['id']} {t['state']} P{t.get('priority')}, used {task_usage_short(tx, t)}"
+                                  + (f" · stages: {', '.join(k['label'] for k in now[:3])} now, {decided} decided"
+                                     if now or decided else "") + (f" · {t['reason'][:100]}" if t.get("reason") else ""))
+        elif h.get("defer_reason"):
+            kind, text = "deferred", f"not now: {h['defer_reason']}"
+        elif h["disposition"] == "paused":
+            stop = next((d for e in tx.inc(hid, "decides") if (d := tx.require(e["id"], "Decision"))["kind"] == "stop"
+                         and d["state"] == "final" and d.get("disposition_set") == "paused"), None)
+            kind, text = "paused", "paused" + (f" by {stop['id']}: {stop['rationale'][:80]}" if stop else "")
+        elif h["disposition"] == "candidate" and flag and not flag.get("settled"):
+            kind, text = "doubt", (f"a {flag.get('lack')} doubt the user decides: rl hypothesis keep|drop {hid} "
+                                   "--answer \"<their words>\"")
+        elif h["disposition"] == "candidate":
+            kind, text = "candidate", f"a candidate: schedule it, or rl hypothesis defer {hid} --reason .."
+        elif route and not approval:
+            kind, text = "approval", f"revision {h['revision']} is not covered by the user's approval (route {route})"
+        elif tier == "undecided":
+            kind, text = "tier", f"tier undecided: ask the user for one before it starts (rl hypothesis revise {hid} --tier ..)"
+        elif parent_status != "supported":
+            kind, text = "parent", f"parent {parent} is {parent_status}, not supported (information only)"
+        else:
+            kind, text = "ready", "can start now" + (f" · {route}, {approval['id']} covers {hid}@{h['revision']}"
+                                                      if route else "")
+        shown = f"{tier} ({tiers[tier]})" if tier in tiers else tier
+        rows.append(Row(hid, h.get("label") or hid, h["title"], shown, kind, text,
+                        open_tasks[hid][0]["id"] if kind == "task" else ""))
+    return rows
+
+
+def schedule_counts(rows: list[Row]) -> str:
+    """"10 can start now, 2 wait on a parent": the table's rows by state, for a line."""
+    names = {"task": "have a task", "deferred": "deferred", "paused": "paused", "doubt": "wait on a doubt",
+             "candidate": "candidates", "approval": "wait on approval", "tier": "need a tier",
+             "parent": "under a parent not supported", "ready": "can start now"}
+    return ", ".join(f"{n} {names[k]}" for k in names if (n := sum(1 for r in rows if r.kind == k)))
+
+
+def repository_due(tx: Tx, config: dict) -> bool:
+    """The coordinator still makes the project's GitHub repository once the user has approved the tree (rl compute
+    repo, design 2026-12-01, 18.17): compute.repository is github-private, no compute.repository event says that it was
+    made or tried, whatever came of it, and no hypothesis task has been made yet."""
+    from .project import compute_repository
+    return compute_repository(config) == "github-private" and not tx.all("Event", type="compute.repository") \
+        and not tx.all("Task", kind="hypothesis")
 
 
 def _builder_instance(tx: Tx, actor: Actor) -> dict | None:
@@ -765,12 +900,31 @@ def receive(store: Store, actor: Actor | None, route: str) -> dict:
             tx.update(route, {"tree_handoff": binding})
             tx.event("tree.received", route, f"received approval {binding['approval']}")
     out = _result_for_handoff(route, binding, duplicate)
+    with store.read() as tx:
+        out["summary"] += "\n" + "\n".join(received_schedule(tx, store.project, route))
     if sid := binding.get("session"):
         try:
             out["summary"] += "\n" + sessions.close(store, TREE_BUILDER, f"{route} received",
                                                         expect=sid, tree_route=route)
         except (OSError, RLError) as exc:
             out["warnings"] = [f"{TREE_BUILDER}: could not close ({exc}); retry rl tree receive {route}"]
+    return out
+
+
+def received_schedule(tx: Tx, project: Project, route: str) -> list[str]:
+    """The routes an approval covers, with where each stands, and whether rl compute repo is still due: the coordinator
+    schedules from this (it is no to-do item; design 2026-12-07, 3.2)."""
+    covered = {e["id"] for e in tx.out(route, "decides") if e["label"] == "Hypothesis"}
+    rows = [r for r in schedule_rows(tx, project) if r.id in covered]
+    out = [f"routes {route} covers: {len(rows)}" + (f" ({schedule_counts(rows)})" if rows else
+                                                   " (none is waiting to be scheduled)")]
+    if rows:
+        out.append("you schedule them: rl task create --kind hypothesis --targets H-x --priority N --reason ..; "
+                   "rl task release T-x")
+    out += [f"  {r.line()}" for r in rows]
+    if repository_due(tx, project.config):
+        out.append("rl compute repo is not done yet: run it once, before the first task (a warning from it is the "
+                   "user's to handle; the research does not wait for it)")
     return out
 
 
@@ -908,7 +1062,7 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
                 doubted.append((hid, doubt["lack"]))
             if h["kind"] == "competing":
                 competing.append(hid)
-            if active and h.get("tier") in (None, "undecided"):
+            if active and h["kind"] != "stage" and h.get("tier") in (None, "undecided"):  # a stage has no tier
                 undecided.append(hid)
         rq = None
         if words:
@@ -950,10 +1104,12 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
     for label, hid, h in made:
         state = "active" if starts_active(h) else "candidate"
         doubt = h.get("doubt")
-        lines.append(f"  {label} {hid} [{state}{', competing' if h['kind'] == 'competing' else ''}"
+        stage = h["kind"] == "stage"
+        lines.append(f"  {'  ' if stage else ''}{label} {hid} [{state}{', competing' if h['kind'] == 'competing' else ''}"
+                     + (", stage" if stage else "")
                      + (f", {doubt['lack']} doubt" + (f" decided: {doubt['decision']['choice']}" if decided(h) else "")
                         if doubt else "")
-                     + f"] {h['title']} · tier {h.get('tier') or 'undecided'}"
+                     + f"] {h['title']}" + ("" if stage else f" · tier {h.get('tier') or 'undecided'}")
                      + (f" · {h['cost']}" if h.get("cost") else ""))
     for h in gone:
         lines.append(f"  not recorded: {h['key']} ({h.get('title')}), dropped by the user's decision on its doubt: "
@@ -965,9 +1121,8 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
         lines.append(f"  questions for the user, kept in the draft sealed with {dec}: " + " | ".join(d.questions))
     lines.append(f"the recorded draft files in {DRAFT_DIR}/ are deleted unless a warning says otherwise (other files "
                  f"there stay): what they held is in the records, the draft itself is {dec}'s document")
-    nxt = ["the coordinator checks rl inbox for individual hypotheses eligible to schedule"]
-    if rq:
-        nxt.insert(0, f"the coordinator takes over the approval with rl tree receive {dec}")
+    nxt = ([f"the coordinator takes over the approval with rl tree receive {dec}: its output lists the routes and what "
+            "each waits on"] if rq else ["the coordinator reads the routes in the Schedule section of rl pack"])
     if doubted:
         nxt.append(f"{', '.join(f'{h} ({lack})' for h, lack in doubted)} stay candidates until the user decides on "
                    "the doubt: rl hypothesis keep|drop H-x --answer \"<their words>\"")
@@ -1012,8 +1167,8 @@ plans that work step by step and opens it as tasks when it is at hand; none of i
   verdict's interpretation. If one becomes the question after the verdict, it becomes a new hypothesis then.
 - Exploratory variants reported apart from the main decision (another gate, say): one more arm of the main
   experiment.
-- Going on to the next scale, when the plan sets no gate for it: the scientist's later step, or a route decision
-  after the verdict.
+- Going on to the next scale, when the plan sets no gate for it: the scientist's later step (a stage it adds), or a
+  route decision after the verdict.
 - Validity checks (was the baseline weakened by the port; recompute it by the paper's protocol): runs under the
   hypothesis whose evidence bounds the verdict's scope.
 - "The implementation is correct" is not a hypothesis, except as the root of shared preparation (below).
@@ -1026,42 +1181,38 @@ baselines, memory, budget levels, a gate and ablations, has one hypothesis, "M b
 plan's decision rule; the rest are tasks under it. Splitting it into sixteen hypotheses would hand each piece to a
 different scientist and leave nobody owning the test of the claim.
 
-## Stages with gates: a line of entries
+## Routes and stages
 
-When the plan divides a direction into stages, each with its own go/no-go gate, and the stages answer different
-questions (whether the mechanism exists at all, whether it pays off, whether it carries over to scale), e.g.
-P0 CPU mechanism -> P1 one-GPU small model -> P2 several seeds -> P3 scale confirmation:
-- one entry per stage, each stage's parent the stage before it;
-- its statement is the stage's gate (what counts as passed, what as failed), its source the stage's section;
-- a stage starts only once the one before it is supported; when one is challenged, the line stops there, or
-  goes on narrowed as the plan says.
-What is inside a stage (data, baselines, tuning, ablations, calibration, validity checks) stays work under its
-entry. The unit of a line is a stage with a gate, not a section of the document. A plan that only says "small
-first, then large", with no gates, gives one entry: its scientist plans the steps.
+A route is one hypothesis with its whole test: one scientist, one budget. When the plan divides a direction into
+stages, each with its own go/no-go gate, and the stages answer different questions (whether the mechanism exists at
+all, whether it pays off, whether it carries over to scale), e.g. P0 CPU mechanism -> P1 one-GPU small model -> P2
+several seeds -> P3 scale confirmation, write:
+- one route entry (kind: main) for the direction: its statement is the claim the whole direction is to prove, with
+  the plan's decision rule; its source the direction's section;
+- its stages as entries of kind: stage: each stage's parent is the route or the stage it follows, its statement is
+  the stage's gate (what counts as passed, what as failed), its source the stage's section, its `cost` an estimate.
+The unit of a stage is a gate, not a section of the document; what is inside it (data, baselines, tuning, ablations,
+calibration, validity checks) stays work under the route. A plan that gives no gates, or only says "small first,
+then large", gets the route alone: do not split it. Its scientist plans the test from cheap to costly and adds,
+branches and retires the stages itself while testing; the coordinator schedules routes only. Tiers and doubts go on
+routes only: a stage takes no tier (the route's budget covers all its stages) and no doubt.
 
 ## Shared preparation: the root
 
 When several hypotheses share a preparation stage (a common framework, a data pipeline, ported baselines), it is
-their root: their entries (or the first stages of their lines) hang under it. Write it as kind: main, its
-statement the acceptance checklist, and what happens when it is challenged (the blocking items are recorded and
-the user decides on an alternative). Preparation that serves one hypothesis only stays work under that one.
+their root: their routes hang under it. Write it as kind: main, its statement the acceptance checklist, and what
+happens when it is challenged (the blocking items are recorded and the user decides on an alternative). Preparation
+that serves one hypothesis only stays work under that one.
 
-## No stages in the plan: the scientist goes step by step
+## Tiers: each route's resource ceiling
 
-Do not split a direction into stages the plan does not have: one entry for it. Its scientist plans the test from
-cheap to costly (synthetic or CPU -> one-GPU small model -> several seeds -> larger scale) and adds a child of its
-own hypothesis for a next step that has its own gate, answers a different question and takes a higher tier; the
-cheaper steps are tasks.
-
-## Tiers: each entry's resource ceiling
-
-Give each entry a tier, low, mid or high, its ceiling in compute (node·h, GPU·h), apart from its `cost`, which
-is an estimate ("not measured" will do). The tiers' values are the project's: propose them in the constraints'
-Resource ceiling section from the compute at hand (say low up to 10, mid up to 100, high up to 1000 node·h) and
-the user changes them. Defaults: a preparation root mid; P0, synthetic or CPU low; P1 or one-GPU small model low
-or mid; P2 or several seeds on a mid-size model mid; P3 or scale confirmation high. A tier that cannot be set yet
-(often the high stages) is `undecided`: the user gives one before that test starts. The coordinator writes a
-hypothesis's tier into its task's envelope; going past it is flagged, never stopped.
+Give each route (not a stage) a tier, low, mid or high, its ceiling in compute (node·h, GPU·h) for the whole test
+with its stages, apart from its `cost`, which is an estimate ("not measured" will do). The tiers' values are the
+project's: propose them in the constraints' Resource ceiling section from the compute at hand (say low up to 10, mid
+up to 100, high up to 1000 node·h) and the user changes them. Defaults: a preparation root mid; a route that stays on
+CPU or one small GPU low or mid; one that goes on to several seeds on a mid-size model mid; one that ends in a scale
+confirmation high. A tier that cannot be set yet is `undecided`: the user gives one before that test starts. The
+coordinator writes a route's tier into its task's envelope; going past it is flagged, never stopped.
 
 ## Each hypothesis
 
@@ -1072,11 +1223,11 @@ hypothesis's tier into its task's envelope; going past it is flagged, never stop
 - source: which document and which section it comes from, as "<document path> § <section>". The scientist who
   tests it reads the document from there.
 - parent: empty for most; to hang it under a hypothesis, a recorded one (its id H-0003 or label H1.2) or another
-  entry of this draft (its key).
+  entry of this draft (its key). A stage's parent is its route or the stage before it (a stage needs one).
 - cost: the expected compute use of its whole test, in the units of docs/constraints.md ("about 40 GPU·h"); an
   estimate, and "not measured" when there is no measured throughput to base it on: do not make up exact numbers.
-- tier: low, mid, high or undecided (above).
-- kind: main, or competing (an alternative explanation of the same result).
+- tier: low, mid, high or undecided (above); routes only.
+- kind: main; competing (an alternative explanation of the same result); or stage (a step of a route, above).
 
 ## Doubts
 
@@ -1104,7 +1255,7 @@ why: >-
   decision recorded with the tree.
 hypotheses:
   - key: main                    # a short name, unique in the draft; other entries' parent may name it
-    kind: main                   # main | competing
+    kind: main                   # main | competing | stage
     title: M beats A and B under C
     statement: >-
       On C, M's accuracy exceeds both A's and B's by at least 1 point on the test split (mean of 3 seeds);
@@ -1114,16 +1265,24 @@ hypotheses:
     source: docs/plan.md § 2 Method          # <document path> § <section>
     parent:                      # empty; or H-0003 / H1.2 (recorded), or another entry's key
     cost: about 40 GPU·h         # an estimate of the whole test, in the units of docs/constraints.md
-    tier: mid                    # low | mid | high | undecided; the ceilings are in the constraints
-  - key: main-scale              # the plan's next stage, behind its own gate: a child of the stage before
-    kind: main
-    title: M's gain holds at 8B
+    tier: mid                    # routes only: low | mid | high | undecided; the ceilings are in the constraints
+  - key: main-p0                 # a stage the plan gates: its parent is the route, or the stage before it
+    kind: stage
+    title: P0, the gain shows on a 1.7B model
+    statement: >-
+      On 1.7B, M beats A by at least 1 point (3 seeds); passed if it does, failed if not.
+    purpose: whether the gain exists at all
+    source: docs/plan.md § 3 Stages (P0)
+    parent: main
+    cost: about 10 GPU·h         # a stage takes no tier and no doubt: the route's budget covers it
+  - key: main-p1
+    kind: stage
+    title: P1, the gain holds at 8B
     statement: ...
     purpose: ...
-    source: docs/plan.md § 3 Scale-up
-    parent: main
+    source: docs/plan.md § 3 Stages (P1)
+    parent: main-p0
     cost: not measured
-    tier: undecided              # the user gives it before this stage starts
   - key: shortcut
     kind: competing
     title: The gain comes from longer context, not from M
@@ -1177,8 +1336,8 @@ TALK = """\
 
 The user talks to you in your pane. When `rl tree check` reports no problems, run `rl view` (it draws both drafts
 in full on docs/research.html) and tell the user there, briefly and in plain words:
-- one line per hypothesis: key, kind, title, tier, cost, and its parent if it has one (`rl tree check` prints
-  them);
+- one line per route: key, kind, title, tier, cost, and its parent if it has one, its stages under it (`rl tree
+  check` prints them);
 - the doubts, one line each: the hypothesis, novelty or feasibility, the options, and the user's decision if
   they gave one;
 - the constraints: one line per section, "to be decided" where it is open;

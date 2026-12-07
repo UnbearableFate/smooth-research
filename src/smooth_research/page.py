@@ -133,22 +133,24 @@ def draft_panel(store: Store) -> str:
                 + "".join(f"<li>{esc(p)}</li>" for p in d.problems) + "</ul></div>") if d.problems else ""
     if not d.parsed:
         return head + problems + f"<pre class=\"gl\">{esc(d.raw)}</pre></section>"
-    kind = {"main": "主假设", "competing": "竞争解释"}
+    kind = {"main": "主假设", "competing": "竞争解释", "stage": "阶段"}
     lack = {"novelty": "新颖性", "feasibility": "可行性"}
     tier_name = {"low": "低", "mid": "中", "high": "高", "undecided": "未定（开始前由你给定）"}
     choice = {"go ahead": "照原样继续", "narrow": "收窄", "test another way": "换一种检验", "drop": "放弃"}
     hyps = []
-    for h in d.hypotheses:
+    for depth, h in tree.outline(d):  # a stage under its route, indented
         rows = "".join(f"<dt>{name}</dt><dd>{esc(h.get(key))}</dd>" for name, key in (
             ("命题", "statement"), ("范围", "scope"), ("目的", "purpose"), ("出处", "source"), ("挂在", "parent"),
             ("预计用量", "cost")) if h.get(key))
-        rows += f"<dt>档位</dt><dd>{esc(tier_name.get(h.get('tier') or 'undecided', h.get('tier')))}</dd>"
+        rows += ("<dt>档位</dt><dd>不分档（路线的预算管着它）</dd>" if h.get("kind") == "stage" else
+                 f"<dt>档位</dt><dd>{esc(tier_name.get(h.get('tier') or 'undecided', h.get('tier')))}</dd>")
         doubt = h.get("doubt")
         decision = (doubt or {}).get("decision")
         decided = (f"<br><span class=\"muted\">你的决定：</span>{esc(choice.get(decision.get('choice') or '', decision.get('choice')))}"
                    f"（“{esc(decision.get('words'))}”）" + ("，这一项不记录" if decision.get("choice") == "drop" else "")
                    if decision else "")
-        hyps.append(f"<article class=\"dh\"><h4><span class=\"mono\">{esc(h['key'])}</span> {esc(h.get('title'))} "
+        hyps.append(f"<article class=\"dh\"{f' style=\"margin-left:{1.5 * depth}rem\"' if depth else ''}>"
+                    f"<h4><span class=\"mono\">{esc(h['key'])}</span> {esc(h.get('title'))} "
                     f"<span class=\"tag\">{esc(kind.get(h.get('kind') or '', h.get('kind') or '?'))}</span></h4>"
                     f"<dl>{rows}</dl>" + (f"<p class=\"doubt\"><b>存疑（{esc(lack.get(doubt.get('lack') or '', doubt.get('lack')))}"
                                           f"不足）</b>：{esc(doubt.get('basis'))}<br><span class=\"muted\">选项：</span>"
@@ -213,7 +215,8 @@ def render(store: Store) -> str:
                     and d["kind"] in ("verdict", "stop")), None)
         cost = "; ".join(f"{c['usage'][t['id']]}" for t in tasks if t["kind"] == "hypothesis"
                          and hid in c["targets"][t["id"]])
-        nodes[hid] = {"kind": "H", "title": f"{h.get('label')} {h['title']}", "purpose": h.get("purpose") or "",
+        nodes[hid] = {"kind": "H", "title": f"{h.get('label')} {h['title']}" + ("（阶段）" if h.get("kind") == "stage" else ""),
+                      "purpose": h.get("purpose") or "",
                       "did": (dec or {}).get("did") or "还没有结论。",
                       "result": ((dec or {}).get("means") or "") + (
                           f"（{dec['id']}：{dec.get('evidence_status_set') or dec.get('disposition_set')}）" if dec

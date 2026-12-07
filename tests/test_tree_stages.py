@@ -1,6 +1,7 @@
-"""Lines of stages, a shared preparation root, tiers and the user's decisions on doubts (design 2026-11-29 tree
-stages): the tree builder's rules, the draft's tier and doubt decision, the tier in the records, the hypothesis
-task's envelope from it and the coordinator's item while it is undecided."""
+"""Routes and stages, a shared preparation root, tiers and the user's decisions on doubts (design 2026-12-07, 2, which
+rewrote 2026-11-29 tree stages): the tree builder's rules, the draft's tier and doubt decision, stage entries, the tier
+in the records, the hypothesis task's envelope from it and the schedule row while it is undecided. DRAFT keeps the
+older shape, stages as main nodes chained by parents: records made under the 11-29 rules go on working."""
 
 from __future__ import annotations
 
@@ -107,13 +108,17 @@ def hyps(store: Store) -> dict[str, dict]:
                 for h in tx.all("Hypothesis")}
 
 
-def test_the_prompt_gives_the_stage_root_and_tier_rules():
-    for text in ("## Stages with gates: a line of entries", "each stage's parent the stage before it",
-                 "## Shared preparation: the root", "acceptance checklist", "## No stages in the plan",
-                 "## Tiers: each entry's resource ceiling", "undecided", "decision: {choice: go ahead"):
+def test_the_prompt_gives_the_route_stage_root_and_tier_rules():
+    for text in ("## Routes and stages", "one route entry (kind: main)", "its stages as entries of kind: stage",
+                 "each stage's parent is the route or the stage it follows", "the coordinator schedules routes only",
+                 "Tiers and doubts go on", "routes only", "## Shared preparation: the root", "acceptance checklist",
+                 "## Tiers: each route's resource ceiling", "undecided", "decision: {choice: go ahead"):
         assert text in tree.RULES, text
+    for gone in ("Stages with gates: a line of entries", "No stages in the plan", "each stage's parent the stage before"):
+        assert gone not in tree.RULES, gone
     assert "tier: mid" in tree.FORMAT and "decision:" in tree.FORMAT and "- low: up to 10 node·h" in tree.CONSTRAINTS
-    assert "tier" in tree.TALK
+    assert "kind: stage" in tree.FORMAT and "parent: main-p0" in tree.FORMAT and "main-scale" not in tree.FORMAT
+    assert "tier" in tree.TALK and "its stages under it" in tree.TALK
 
 
 def test_tier_table_reads_the_resource_ceiling_section_only():
@@ -170,9 +175,8 @@ def test_record_keeps_tiers_and_decisions_and_leaves_out_a_dropped_entry(project
 def test_the_envelope_comes_from_the_tier_and_an_undecided_tier_is_asked_for(project, rl):
     write(project)
     ok(rl("tree", "record", "--approval", "approved", who=C))
-    with project.read() as tx:
-        items = [i for i in flow.items(project, C) if i.type == "tier-undecided"]
-    assert items == []  # H1's tier is mid; H1.1.1 is a later stage, its parent untested
+    assert flow.rows(project)["H-0001"] == "ready" and flow.rows(project)["H-0003"] == "tier"  # a row, no item
+    assert not [i for i in flow.items(project, C) if i.type in ("tier-undecided", "tree-recorded")]
     out = ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H1", "--priority", "1", "--reason", "first",
                 who=C))
     assert "envelope 1000 cpu·h (tier mid of H1" in out
@@ -185,26 +189,29 @@ def test_the_envelope_comes_from_the_tier_and_an_undecided_tier_is_asked_for(pro
     code, _, err = rl("task", "create", "--kind", "hypothesis", "--targets", "H1.1.1", "--priority", "2",
                       "--reason", "next", who=C)
     assert code == 1 and "tier is undecided" in err and "rl hypothesis revise H-0003 --tier" in err
-    # the stage before it is supported: the coordinator is asked for its tier
+    # the stage before it is supported: its row still says the tier is to be asked for, and nobody is woken for it
     ok(rl("decide", "--kind", "verdict", "--targets", "H1.1", "--status", "supported", "--rationale", "r", "--did",
           "d", "--means", "m", who="scientist-H1.1"))
     ok(rl("decide", "--final", "D-0002", who="scientist-H1.1"))
-    [item] = [i for i in flow.items(project, C) if i.type == "tier-undecided"]
-    assert item.subject == "H-0003" and "--tier low|mid|high" in item.cmd
+    item = flow.row(project, "H-0003")
+    assert item.kind == "tier" and "tier undecided: ask the user for one" in item.text and "--tier" in item.text
     ok(rl("hypothesis", "revise", "H1.1.1", "--tier", "low", "--reason", "the user: low is enough", who=C))
-    assert not [i for i in flow.items(project, C) if i.type == "tier-undecided"]
+    assert flow.row(project, "H-0003").kind == "ready"
     out = ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H1.1.1", "--priority", "2", "--reason", "next",
                 who=C))
     assert "envelope 0.2 cpu·h" in out
 
 
-def test_a_stage_released_before_its_parent_is_supported_is_flagged(project, rl):
+def test_a_node_released_before_its_parent_is_supported_records_no_flag_and_its_row_says_so(project, rl):
     write(project)
     ok(rl("tree", "record", "--approval", "approved", who=C))
+    row = flow.row(project, "H-0002")  # the 11-29 shape: P0 is a main node under the shared simulator, which is untested
+    assert row.kind == "parent" and "parent H-0001 is untested, not supported (information only)" in row.text
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H1.1", "--priority", "1", "--reason", "early",
           who=C))
     out = ok(rl("task", "release", "T-0001", who=C))
-    assert "flag: [parent-not-supported]" in out and "H-0001 is untested" in out
+    assert "parent-not-supported" not in out and "flag:" not in out and "released to scientist-H1.1" in out
+    assert flow.rows(project)["H-0002"] == "task"
 
 
 def test_dropping_every_entry_records_a_tree_and_asks_for_no_new_one(project, rl):
@@ -276,13 +283,13 @@ def test_a_ceiling_keeps_every_unit_and_a_phase_route_leaves_build_tree(project,
     assert "build-tree" in flow.types(project, C)
 
 
-def test_a_verdict_that_lets_an_undecided_stage_start_wakes_the_coordinator(project, rl):
+def test_a_verdict_that_lets_an_undecided_node_start_wakes_nobody_it_is_a_row(project, rl):
     write(project)
     ok(rl("tree", "record", "--approval", "approved", who=C))
     ok(rl("decide", "--kind", "verdict", "--targets", "H1.1", "--status", "supported", "--rationale", "r", "--did",
           "d", "--means", "m", who="scientist-H1.1"))
     out = ok(rl("decide", "--final", "D-0002", who="scientist-H1.1"))
-    assert "coordinator" in out  # told: H1.1.1 may start, its tier undecided
+    assert "coordinator" not in out and flow.row(project, "H-0003").kind == "tier"  # the schedule says it: no wake
 
 
 def test_status_shows_tiers_and_ignores_cancelled_tasks(project, rl):
@@ -291,12 +298,14 @@ def test_status_shows_tiers_and_ignores_cancelled_tasks(project, rl):
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H1", "--priority", "1", "--reason", "x", who=C))
     out = ok(rl("status"))
     assert "envelopes of open hypothesis tasks: T-0001 1000 cpu·h" in out and "H-0002 tier low (0.2 cpu·h)" in out
-    assert "H-0001 tier" not in out
+    assert "H-0001 tier" not in out and "can start now" not in out
     ok(rl("task", "cancel", "T-0001", "--reason", "later", who=C))
-    assert "H-0001 tier mid (1000 cpu·h)" in ok(rl("status"))
+    out = ok(rl("status"))
+    assert "H-0001 tier mid (1000 cpu·h)" in out
+    assert "can start now (the coordinator decides): H-0001\n" in out + "\n"
 
 
-def test_keep_quotes_the_users_words_and_a_scientist_adds_a_stage_with_its_tier(project, rl):
+def test_keep_quotes_the_users_words_and_a_scientist_proposes_a_hypothesis_with_its_tier(project, rl):
     write(project)
     ok(rl("tree", "record", "--approval", "approved", who=C))
     ok(rl("hypothesis", "keep", "H1.2", "--answer", "go ahead with medians", who=C))
@@ -308,12 +317,12 @@ def test_keep_quotes_the_users_words_and_a_scientist_adds_a_stage_with_its_tier(
     assert p0["flag"]["settled"] == "drop" and "decision" not in p0["flag"] and "answer" not in p0["flag"]
     assert p0["flag"]["previous"]["decision"] == "go ahead" and p0["flag"]["lack"] == "novelty"
     out = ok(rl("hypothesis", "add", "--title", "P2 at scale", "--statement", "s", "--purpose", "p", "--parent",
-                "H1.1.1", "--tier", "high", "--cost", "not measured", "--reason", "its own gate, a higher tier",
+                "H1.1.1", "--tier", "high", "--cost", "not measured", "--reason", "another question, a higher tier",
                 who="scientist-H1.1.1"))
     assert "candidate" in out and "tier high" in out
     with project.read() as tx:
         [ev] = [e for e in tx.all("Event") if e["type"] == "hypothesis.added" and "P2 at scale" in e["summary"]]
-    assert "why: its own gate, a higher tier" in ev["summary"] and "(tier high)" in ev["summary"]
+    assert "why: another question, a higher tier" in ev["summary"] and "(tier high)" in ev["summary"]
     assert "H1.1.1.1 H-0005 [candidate] P2 at scale · tier high" in ok(rl("hypothesis", "list"))
 
 
@@ -323,3 +332,100 @@ def test_the_page_draws_tiers_and_decisions_in_the_draft(project, rl):
     page = (project.project.root / "docs" / "research.html").read_text(encoding="utf-8")
     assert "档位" in page and "未定（开始前由你给定）" in page
     assert "你的决定" in page and "照原样继续" in page and "这一项不记录" in page
+
+
+# -- routes and stages (design 2026-12-07, 2) ---------------------------------------------------------------------------
+
+
+STAGED = """\
+why: One route with two gated stages, and a second route the plan does not divide.
+hypotheses:
+  - key: route
+    kind: main
+    title: M beats A
+    statement: M beats A by one point on average; supported if it does at scale, challenged if not.
+    purpose: whether M is worth adopting
+    source: docs/plan.md § Averaging
+    cost: about 0.1 cpu·h
+    tier: low
+    doubt: {lack: novelty, basis: known, options: drop | go ahead, decision: {choice: go ahead, words: go on}}
+  - key: p0
+    kind: stage
+    parent: route
+    title: P0 CPU mechanism
+    statement: Passed if the mean of 3 beats 1 over 300 draws; failed if not.
+    purpose: whether the mechanism exists
+    source: docs/plan.md § Averaging
+    cost: about 0.01 cpu·h
+  - key: p1
+    kind: stage
+    parent: p0
+    title: P1 many seeds
+    statement: Passed if it holds in 10 of 10 seeds.
+    purpose: whether the gain is robust
+    source: docs/plan.md § Averaging
+    cost: not measured
+  - key: medians
+    kind: main
+    title: Medians help
+    statement: The median of 3 beats 1.
+    purpose: which estimator
+    source: docs/plan.md § Averaging
+    cost: about 0.01 cpu·h
+"""
+
+
+def by_title(store: Store) -> dict[str, dict]:
+    with store.read() as tx:
+        return {h["title"]: h for h in tx.all("Hypothesis")}
+
+
+def test_check_shows_the_stages_under_their_route_without_a_tier(project, rl):
+    write(project, STAGED)
+    out = ok(rl("tree", "check", who=C))
+    assert "4 hypotheses (1 with a doubt), 2 of them stages" in out
+    assert "\n  route · main · M beats A · tier low · cost about 0.1 cpu·h" in out
+    assert "\n    p0 · stage · P0 CPU mechanism · cost about 0.01 cpu·h · parent route\n" in out  # under its route
+    assert "\n      p1 · stage · P1 many seeds · cost not measured · parent p0" in out
+    assert "tier undecided" in out and "medians" in out  # a route without a tier is undecided, a stage has none to be
+
+
+def test_a_tier_on_a_stage_is_a_warning_and_not_used_a_doubt_or_a_missing_parent_is_a_problem(project, rl):
+    write(project, STAGED.replace("    cost: about 0.01 cpu·h\n  - key: p1", "    cost: about 0.01 cpu·h\n    tier: high\n  - key: p1"))
+    out = ok(rl("tree", "check", who=C))
+    assert "p0" in out and "stages take no tier: the route's budget covers them" in out
+    assert "no ceiling for high" not in out  # it is not used, so the constraints are not asked for it
+    write(project, STAGED.replace("    kind: stage\n    parent: route\n", "    kind: stage\n").replace(
+        "    title: P1 many seeds\n", "    title: P1 many seeds\n    doubt: {lack: novelty, basis: b, options: o}\n"))
+    code, _, err = rl("tree", "check", who=C)
+    assert code == 1
+    assert "'p0'.parent: a stage hangs under its route or the stage it follows" in err
+    assert "'p1'.doubt: a doubt goes on the route, not on a stage" in err
+
+
+def test_record_makes_stages_active_without_a_tier_and_asks_for_no_tier_on_them(project, rl):
+    write(project, STAGED)
+    out = ok(rl("tree", "record", "--approval", "approved", who=C))
+    h = by_title(project)
+    route, p0, p1, med = h["M beats A"], h["P0 CPU mechanism"], h["P1 many seeds"], h["Medians help"]
+    assert (route["label"], p0["label"], p1["label"], med["label"]) == ("H1", "H1.1", "H1.1.1", "H2")
+    assert (p0["kind"], p1["kind"], route["kind"]) == ("stage", "stage", "main")
+    assert not p0.get("tier") and not p1.get("tier") and p0["disposition"] == p1["disposition"] == "active"
+    assert "H1.1 H-0002 [active, stage] P0 CPU mechanism · about 0.01 cpu·h" in out
+    assert "tier undecided: H-0004" in out and "H-0002" not in out.split("tier undecided:")[1]  # a route, not a stage
+    from smooth_research.research import route_of
+    with project.read() as tx:
+        assert route_of(tx, p1["id"]) == route["id"] == route_of(tx, route["id"])
+    assert flow.rows(project) == {"H-0001": "ready", "H-0004": "tier"}  # stages are no row: they are not scheduled
+    assert flow.types(project, C) == ["tree-approval"]  # and no item either
+
+
+def test_the_page_draws_a_stage_under_its_route_in_the_draft_and_in_the_tree(project, rl):
+    write(project, STAGED)
+    ok(rl("view"))
+    page = (project.project.root / "docs" / "research.html").read_text(encoding="utf-8")
+    assert "阶段" in page and "不分档（路线的预算管着它）" in page
+    ok(rl("tree", "record", "--approval", "approved", who=C))
+    ok(rl("view"))
+    page = (project.project.root / "docs" / "research.html").read_text(encoding="utf-8")
+    assert "H1.1 P0 CPU mechanism（阶段）" in page

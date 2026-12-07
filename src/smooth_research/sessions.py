@@ -89,11 +89,9 @@ def finished(tx: Tx, name: str) -> bool:
 
 def notice_line(item: inbox.Item) -> str:
     if item.to.startswith("researcher-") and item.type in ("task-card", "returned", "merge-conflict"):
-        queued = item.extra.get("queued")
-        attempts = f" Check whether {queued} still appears there as queued." if queued else ""
         return (f"{NOTICE} {item.type} {item.subject} (revision {item.extra.get('rev')}): "
-                "check rl inbox for the current task card and follow it if it still waits on you."
-                f"{attempts} If the card is gone, end this turn.")
+                "check rl inbox for the current task card and follow it if it still waits on you. "
+                "If the card is gone, end this turn.")
     note = f" — {' '.join(str(item.note).split())[:200]}" if item.note else ""
     # a dialog is answered for the instance the one told of saw: the command that names it goes with the notice
     cmd = f" — {item.cmd}" if item.type in ("session-needs-decision", "close-session", "tree-approval") and item.cmd else ""
