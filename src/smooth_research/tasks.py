@@ -1529,8 +1529,8 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
         _still(task, seen, replaces)
         if task["kind"] == "hypothesis":
             targets = [e["id"] for e in tx.out(tid, "targets") if e["label"] == "Hypothesis"]
-            from .research import open_stages, route_of
-            left = [k for r in dict.fromkeys(route_of(tx, h) or h for h in targets) for k in open_stages(tx, r)]
+            from .research import open_stages
+            left = [k for h in dict.fromkeys(targets) for k in open_stages(tx, h)]  # its own range: the stages under a target
             if left:  # the route's own steps are the scientist's: not refused, said (design 2026-12-07, 2.5, 8)
                 warn_stages = (f"stages not tested or retired: {', '.join(f'{k['label']} {k['id']}' for k in left)}: "
                                "retire them with a stop decision, or say why in the conclusion")

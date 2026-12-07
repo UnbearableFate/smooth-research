@@ -9,8 +9,8 @@ from pathlib import Path
 
 from . import gitops
 from .project import Project
-from .research import task_design, task_experiment
-from .reviews import blocking, open_issues, open_notes, task_rounds
+from .research import last_final, task_design, task_experiment
+from .reviews import blocking, conclusion_judgement, open_issues, open_notes, task_rounds
 from .store import Tx
 from .usage_view import usage_line
 from .util import RLError
@@ -241,16 +241,18 @@ def hypothesis_lines(tx: Tx, task: dict, project: Project | None = None) -> list
     wait = dispatch_wait(tx, task)
     lines = [f"dispatch wait: {wait.text}"] if wait else []
     for h in hyps:
-        d = next((x for x in reversed(decs) if any(e["id"] == h["id"] for e in tx.out(x["id"], "decides"))), None)
+        # what stands for the target among this task's decisions: the one finalized last (not the highest number); with
+        # none final yet, its newest draft
+        d = last_final(tx, h["id"], ("verdict", "stop"), lambda x: x.get("task_id") == task["id"]) or next(
+            (x for x in reversed(decs) if any(e["id"] == h["id"] for e in tx.out(x["id"], "decides"))), None)
         if d is None:
             lines.append(f"{h['id']} by {task.get('holder')} · no decision")
             continue
         what = (f"{d['evidence_status_set']}" if d["kind"] == "verdict"
                 else f"stopped, {h['id']} {d.get('disposition_set')}")
         lines.append(f"{h['id']} by {d.get('author')} · decision {d['id']} ({d['state']}): {what}")
-        reviews = [t for t in tx.all("Ticket", target_id=d["id"]) if t.get("review_kind") == "conclusion"]
-        if reviews:
-            r = reviews[-1]
+        r = conclusion_judgement(tx, d["id"])["round"]  # the review of the decision chosen, whichever round holds it
+        if r:
             ruled = f" after ruling {r['ruled'].get('by')}" if isinstance(r.get("ruled"), dict) else ""
             lines.append(f"review       conclusion review {r['id']} {r['status']}{ruled}")
         else:

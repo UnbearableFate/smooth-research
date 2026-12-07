@@ -668,6 +668,7 @@ class Row:
     text: str
     task: str = ""  # the hypothesis task on it, when there is one
     premises: str = ""  # the parent and premises that are not supported, with their states (also in the text)
+    budget: bool = False  # its tier has a ceiling in docs/constraints.md: rl task create can take the envelope from it
 
     @property
     def ready(self) -> bool:
@@ -747,7 +748,7 @@ def schedule_rows(tx: Tx, project: Project) -> list[Row]:
             if covering else "")
         shown = f"{tier} ({tiers[tier]})" if tier in tiers else tier
         rows.append(Row(hid, h.get("label") or hid, h["title"], shown, kind, text,
-                        open_tasks[hid][0]["id"] if kind == "task" else "", "; ".join(premises)))
+                        open_tasks[hid][0]["id"] if kind == "task" else "", "; ".join(premises), tier in tiers))
     return rows
 
 
@@ -982,7 +983,14 @@ def received_schedule(tx: Tx, project: Project, route: str) -> list[str]:
         lines.append(f"  {h.get('label') or h['id']} {h['id']}{at} {h['title']} · {where}")
     out = [f"routes {route} covers: {len(kinds)}" + (f" ({schedule_counts(kinds)})" if kinds else " (no route)")
            + (f"; {stages} stage(s)" if stages else "")]
-    if any(k in ("ready", "candidate", "tier", "parent") for k in kinds):  # one that can be scheduled now
+    listed = [table[h["id"]] for h, rev in edges if h["id"] in table and h.get("kind") != STAGE
+              and (rev is None or rev == h["revision"]) and table[h["id"]].kind in ("ready", "candidate", "tier", "parent")]
+    lacking = [r for r in listed if not r.budget]  # no tier with a ceiling: rl task create cannot take an envelope
+    if lacking:  # what is missing first
+        out.append(f"{', '.join(r.id for r in lacking)}: no tier with a ceiling in docs/constraints.md yet. The user gives "
+                   "one (rl hypothesis revise H-x --tier low|mid|high --reason \"<their words>\"), or you schedule it "
+                   "with an explicit envelope (rl task create ... --envelope \"about 4 MIG·h\")")
+    if any(r.budget for r in listed):  # one that rl task create can schedule as given
         out.append("you schedule them: rl task create --kind hypothesis --targets H-x --priority N --reason ..; "
                    "rl task release T-x")
     out += lines

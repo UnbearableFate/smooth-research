@@ -536,19 +536,26 @@ DECISIONS_KEPT = 8  # the latest decisions of a route that are never cut
 TASKS_DONE_KEPT = 6  # the latest ended tasks that are never cut (the unfinished ones always are kept)
 
 
-def _stages(tx: Tx, routes: list[str]) -> tuple[list[str], list[str]]:
-    """The stages of these routes in tree order, one line each (label, id, state, title, cost, the experiments that test it,
-    its gate), and every stage's id (design 2026-12-07, 2.5)."""
-    rows, ids = [], []
-    for r in routes:
-        for depth, k in stages_of(tx, r):
-            ids.append(k["id"])
-            status = k["evidence_status"] if k["evidence_status"] != "untested" else k["disposition"]
-            tests = [labels.name(tx.require(e["id"])) for e in tx.inc(k["id"], "tests")]
-            rows.append(f"{'  ' * (depth - 1)}{k['label']} {k['id']} [{status}] {k['title'][:100]} · cost "
-                        f"{k.get('cost') or '-'}" + (f" · tested by {', '.join(tests)}" if tests else "")
-                        + f" — gate: {k['statement'][:120]}")
-    return rows, ids
+def _stage_row(tx: Tx, depth: int, k: dict) -> str:
+    status = k["evidence_status"] if k["evidence_status"] != "untested" else k["disposition"]
+    tests = [labels.name(tx.require(e["id"])) for e in tx.inc(k["id"], "tests")]
+    return (f"{'  ' * (depth - 1)}{k['label']} {k['id']} [{status}] {k['title'][:100]} · cost {k.get('cost') or '-'}"
+            + (f" · tested by {', '.join(tests)}" if tests else "") + f" — gate: {k['statement'][:120]}")
+
+
+def _stages(tx: Tx, targets: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """The stages a task answers for, one line each (label, id, state, title, cost, the experiments that test it, its
+    gate), their ids, and the lines of the other stages of the same routes, which are context only. A route's task answers
+    for the route's stages; a task on a stage, for that stage and the stages under it (design 2026-12-07, 2.5)."""
+    own: dict[str, tuple[int, dict]] = {}
+    for hid in dict.fromkeys(targets):
+        h = tx.require(hid, "Hypothesis")
+        found = [(1, h)] + [(d + 1, k) for d, k in stages_of(tx, hid)] if h.get("kind") == STAGE else stages_of(tx, hid)
+        for depth, k in found:
+            own.setdefault(k["id"], (depth, k))
+    rest = [_stage_row(tx, depth, k) for r in dict.fromkeys(route_of(tx, h) or h for h in targets)
+            for depth, k in stages_of(tx, r) if k["id"] not in own]
+    return [_stage_row(tx, depth, k) for depth, k in own.values()], list(own), rest
 
 
 def _gate_lines(tx: Tx, exp_id: str) -> list[str]:
@@ -643,13 +650,17 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[Block]:
     blocks = _safe("Hypothesis task card", f"rl show {t['id']}", card_lines, KEEP)
     stages: dict[str, list[str]] = {"ids": []}  # the stages' ids, for the sections that read their decisions and tests
 
+    on_stage = any(h.get("kind") == STAGE for h in hyps)  # a task made on a stage: its range is that stage and below
+    own_title = ("Stages of your task (yours to add, test and retire)" if on_stage
+                 else "Stages of your route (yours to add, test and retire)")
+
     def stage_blocks() -> list[Block]:
-        routes = [r for r in dict.fromkeys(route_of(tx, h["id"]) or h["id"] for h in hyps)]
-        rows, stages["ids"] = _stages(tx, routes)
-        title = "Stages of your route (yours to add, test and retire)"
-        return [Block(title, rows[:STAGES_KEPT], KEEP, "rl hypothesis list", fold=True),
-                Block(title, rows[STAGES_KEPT:], USEFUL, "rl hypothesis list", from_end=True)] if rows else None
-    blocks += _safe("Stages of your route (yours to add, test and retire)", "rl hypothesis list", stage_blocks)
+        rows, stages["ids"], rest = _stages(tx, [h["id"] for h in hyps])
+        context = "Other stages of the route (context: another's, not yours)"
+        return ([Block(own_title, rows[:STAGES_KEPT], KEEP, "rl hypothesis list", fold=True),
+                 Block(own_title, rows[STAGES_KEPT:], USEFUL, "rl hypothesis list", from_end=True)] if rows else []) + \
+            ([Block(context, rest, DROP, "rl hypothesis list", from_end=True)] if rest else []) or None
+    blocks += _safe(own_title, "rl hypothesis list", stage_blocks)
 
     def shape() -> list[str]:
         mark = {}

@@ -645,3 +645,151 @@ def test_a_stage_whose_route_has_no_tier_names_the_route_and_the_explicit_envelo
     assert "or give --envelope" in err and "revise H-0002" not in err  # not a tier for the stage
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0002", "--priority", "1", "--reason", "x",
           "--envelope", "about 0.1 cpu·h", who=C))  # the explicit form still works
+
+
+# -- series 2, 1: the page's list of conclusions follows each decision's own review ------------------------------------------
+
+
+def conclusion_items(html_text: str) -> dict[str, str]:
+    """The <li> of the page's conclusions list by the hypotheses it names."""
+    import re
+    section = html_text.split("<h3>假设结论")[1].split("<h3>中间结果")[0]
+    return {re.search(r"<b>([^<]*)</b>", li).group(1): li for li in section.split("<li>")[1:]}
+
+
+def test_the_page_marks_each_conclusion_by_its_own_review_and_keeps_the_routes_summary_off_a_stage(project, rl):
+    from smooth_research import page
+    flow.approved(project, rl, draft=two_directions())
+    stage = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0002", "--status", "challenged",
+                             "--rationale", "r", "--did", "the stage did X", "--means", "the stage means Y",
+                             who=S)))["id"]
+    ok(rl("decide", "--final", stage, who=S))  # a stage is finalized directly: no review
+    route = draft(rl, "H-0001", "supported")
+    rv = ask_review(rl, route)
+    answer(rl, rv, route, "pass")
+    ok(rl("decide", "--final", route, who=S))
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "The route succeeds via the alternate branch.", who=S))
+    found = conclusion_items(page.render(project))
+    st, ro = found["H-0002"], found["H-0001"]
+    assert "未经评审" in st and "评审通过（RV-0001）" in ro  # each by the record of its own decision
+    assert "The route succeeds" not in st and "花费" not in st  # the route's summary and use are not the stage's
+    assert "the stage did X" in st and "the stage means Y" in st and stage in st
+    assert "The route succeeds via the alternate branch." in ro and "花费" in ro and route in ro
+    assert "通过结论审核的" not in page.render(project)  # the heading no longer claims it for all of them
+
+
+# -- series 2, 2: the receipt says what is missing before it suggests scheduling -------------------------------------------
+
+
+NO_TIER = flow.DRAFT.replace("    tier: low\n", "")
+
+
+def test_the_receipt_of_a_route_without_a_tier_says_what_is_missing_and_gives_no_command_that_fails(project, rl):
+    flow.tree(project, rl, draft=NO_TIER)  # one approved main route, tier undecided
+    out = ok(rl("tree", "receive", "D-0001", who=C))
+    assert "H-0001: no tier with a ceiling in docs/constraints.md yet" in out
+    assert "rl hypothesis revise H-x --tier low|mid|high" in out and "an explicit envelope" in out
+    assert "you schedule them" not in out
+    code, _, err = rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "x",
+                      who=C)
+    assert code == 1 and "tier is undecided" in err  # the command the old receipt gave
+    ok(rl("hypothesis", "revise", "H-0001", "--tier", "low", "--reason", "the user chose low", who=C))
+    out = ok(rl("tree", "receive", "D-0001", who=C))
+    assert "no tier with a ceiling" not in out and "you schedule them" in out  # now it works as given
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "x", who=C))
+
+
+def test_the_same_for_a_competing_candidate_and_a_mixed_approval_names_only_the_one_lacking(project, rl):
+    flow.tree(project, rl, draft=COMPETING.replace("    tier: low\n", "", 1).replace("kind: main", "kind: competing"))
+    assert flow.rows(project) == {"H-0001": "candidate", "H-0002": "candidate"}
+    out = ok(rl("tree", "receive", "D-0001", who=C))  # a: no tier; b: tier low
+    missing = next(line for line in out.splitlines() if "no tier with a ceiling" in line)
+    assert missing.startswith("H-0001:") and "H-0002" not in missing
+    assert "you schedule them" in out  # b can be scheduled as given
+
+
+def test_a_lone_competing_candidate_without_a_tier_gets_no_scheduling_command(project, rl):
+    flow.tree(project, rl, draft=NO_TIER.replace("kind: main", "kind: competing"))
+    assert flow.row(project, "H-0001").kind == "candidate"
+    out = ok(rl("tree", "receive", "D-0001", who=C))
+    assert "H-0001: no tier with a ceiling" in out and "you schedule them" not in out
+    code, _, err = rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--reason", "x",
+                      who=C)
+    assert code == 1 and "tier is undecided" in err
+
+
+# -- series 2, 3: a task made on a stage answers for that stage and below --------------------------------------------------
+
+
+def stage_task(project, rl):
+    """scientist-H1 holds the route task T-0001 and adds a branch H-0011 under the route; T-0002 targets stage H-0002 alone."""
+    flow.approved(project, rl, draft=two_directions())
+    ok(rl("hypothesis", "add", "--kind", "stage", "--parent", "H-0001", "--title", "Another branch", "--statement",
+          "Passed if it holds.", "--purpose", "p", who=S))  # H-0011
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0002", "--priority", "2", "--reason", "P0 alone",
+          "--envelope", "about 0.1 cpu·h", who=C))
+    ok(rl("task", "release", "T-0002", who=C))
+    with project.read() as tx:
+        return tx.require("T-0002")["holder"]
+
+
+def test_a_task_on_a_stage_does_not_call_the_routes_other_branch_its_own_in_the_pack_or_at_delivery(project, rl):
+    own = stage_task(project, rl)
+    assert own != S
+    pack = ok(rl("pack", who=own))
+    mine = pack.split("## Stages of your task")[1].split("\n## ")[0]
+    assert "H-0002" in mine and "H-0003" in mine and "H-0011" not in mine  # the stage and the stages under it
+    context = pack.split("## Other stages of the route")[1].split("\n## ")[0]
+    assert "H-0011" in context and "H-0002" not in context  # the branch is context only
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "P0 is done", who=own))
+    warned = out.split("stages not tested or retired:")[1].split("\n")[0]
+    assert "H-0003" in warned and "H-0011" not in warned
+    pack_route = ok(rl("pack", who=S)).split("## Stages of your route")[1].split("\n## ")[0]
+    assert "H-0011" in pack_route and "H-0002" in pack_route  # the route's own task: the whole route, as it was
+
+
+# -- series 2, 4: rl task check shows the decision finalized last ----------------------------------------------------------
+
+
+def reverse_finals(rl, hid: str, who: str) -> tuple[str, str]:
+    challenged, supported = draft(rl, hid, "challenged", who=who), draft(rl, hid, "supported", who=who)
+    ok(rl("decide", "--final", supported, who=who))
+    ok(rl("decide", "--final", challenged, who=who))  # the lower number is finalized last: it stands
+    return challenged, supported
+
+
+def test_the_task_check_shows_the_stage_decision_finalized_last_on_a_stage_task_and_a_route_task(project, rl):
+    own = stage_task(project, rl)
+    challenged, supported = reverse_finals(rl, "H-0002", own)
+    out = ok(rl("task", "check", "T-0002", who=C))
+    assert f"decision {challenged} (final): challenged" in out and f"decision {supported}" not in out
+    challenged, supported = reverse_finals(rl, "H-0001", S)  # and on the route's own task
+    out = ok(rl("task", "check", "T-0001", who=C))
+    assert f"H-0001 by {S} · decision {challenged} (final): challenged" in out and f"decision {supported}" not in out
+
+
+# -- series 2, 5: "in conclusion review" is a round that waits ------------------------------------------------------------
+
+
+def test_the_page_shows_runs_while_the_drafts_of_a_stage_are_nobodys_review(project, rl):
+    from smooth_research import page
+    flow.designed(project, rl, draft=two_directions(), hypotheses="H-0003")
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", flow.head(project, "T-0002")[:12],
+          who="reviewer-RV-0001"))
+    ok(rl("task", "dispatch", "T-0002", "--note", "one arm", who=S))
+    att = json.loads(ok(rl("--json", "run", "register", "--task", "T-0002", "--request-id", "r1", "--arm", "single",
+                           "--seed", 0, "--config", '{"k": 1}', "--minutes", 1, who="researcher-T-0002")))["attempt"]
+    ok(rl("run", "record", "--attempt", att, "--state", "running", who="researcher-T-0002"))
+    assert page.collect(project)["steps"]["T-0001"].startswith("运行 0/1")
+    old = draft(rl, "H-0002", "challenged")  # two drafts on the stage; the later one is finalized; no review asked
+    new = draft(rl, "H-0002", "supported")
+    ok(rl("decide", "--final", new, who=S))
+    with project.read() as tx:
+        assert tx.require(old)["state"] == "draft"  # the superseded draft stays as history
+    assert page.collect(project)["steps"]["T-0001"].startswith("运行 0/1")  # not "in conclusion review"
+    route = draft(rl, "H-0001", "supported")
+    rv = ask_review(rl, route)  # a round that waits for its reviewer: that is the step
+    assert page.collect(project)["steps"]["T-0001"] == "结论审核中"
+    answer(rl, rv, route, "pass")  # answered: it waits for nobody
+    assert page.collect(project)["steps"]["T-0001"].startswith("运行 0/1")

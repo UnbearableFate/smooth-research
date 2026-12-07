@@ -23,6 +23,7 @@ from importlib import resources
 from . import gitops, inbox, tree
 from .project import agents_value
 from .research import children, last_final, parent_of
+from .reviews import conclusion_judgement
 from .runs import executing
 from .schema import TASK_DONE
 from .store import Store, Tx
@@ -40,9 +41,10 @@ def esc(text) -> str:
     return html.escape(str(text if text is not None else ""))
 
 
-def _step(tx: Tx, t: dict, decisions: dict[str, list[dict]]) -> str:
-    """Where a hypothesis task is: designing, design review n, runs k/n, analysing, conclusion review, merging.
-    decisions: the decisions by their task, read once (a query per task would scan the label each time)."""
+def _step(tx: Tx, t: dict) -> str:
+    """Where a hypothesis task is: designing, design review n, runs k/n, analysing, conclusion review, merging. The
+    conclusion review is a round that waits for its reviewer, not a draft that exists: a draft nobody asked a review of
+    (a stage's own step, or one a newer draft took the place of) is no review, and the runs go on showing."""
     if t["state"] == "queued":
         return "排队中"
     if t["state"] == "open":
@@ -50,9 +52,9 @@ def _step(tx: Tx, t: dict, decisions: dict[str, list[dict]]) -> str:
     if t["state"] == "delivered":
         return "结论已交付，等协调者接收"
     kids = [tx.require(e["id"]) for e in tx.inc(t["id"], "part_of")]
-    for d in decisions.get(t["id"], ()):
-        if d["state"] == "draft":
-            return "结论审核中"
+    if any(r["kind"] == "review" and r.get("review_kind") == "conclusion" and r["status"] == "waiting"
+           for r in tx.all("Ticket", task_id=t["id"])):
+        return "结论审核中"
     live = [k for k in kids if k["state"] not in TASK_DONE]
     if not live:
         return "设计中" if not kids else "分析中"
@@ -96,10 +98,7 @@ def collect(store: Store) -> dict:
         part = {t["id"]: next((e["id"] for e in tx.out(t["id"], "part_of")), None) for t in tasks}
         in_phase = {t["id"]: next((e["id"] for e in tx.out(t["id"], "in_phase")), None) for t in tasks}
         usage = {t["id"]: task_usage_short(tx, t) for t in tasks if t["kind"] == "hypothesis"}
-        by_task: dict[str, list[dict]] = {}
-        for d in decisions:
-            by_task.setdefault(d.get("task_id"), []).append(d)
-        steps = {t["id"]: _step(tx, t, by_task) for t in tasks if t["kind"] == "hypothesis"
+        steps = {t["id"]: _step(tx, t) for t in tasks if t["kind"] == "hypothesis"
                  and t["state"] not in TASK_DONE}
         exp_task = {}
         for t in tasks:
@@ -112,6 +111,8 @@ def collect(store: Store) -> dict:
         prepared = {eid: any(a["execution_state"] == "prepared" for a in atts) for eid, atts in attempts_of.items()}
         asks = tx.all("Ask")
         standing = {hid: last_final(tx, hid) for hid in hyps}  # the verdict or stop that stands for each hypothesis
+        reviewed = {d["id"]: conclusion_judgement(tx, d["id"]) for d in decisions
+                    if d["kind"] == "verdict" and d["state"] == "final"}  # each one's own review record
     return locals()
 
 
@@ -291,13 +292,20 @@ def render(store: Store) -> str:
         if d.get("evidence_status_set") == "inconclusive":
             unsure += 1
             continue
-        hs = ", ".join(c["decided"].get(d["id"], []))
-        t = by_id.get(d.get("task_id") or "")
-        concl.append(f"<li><b>{esc(hs)}</b> {esc(d.get('evidence_status_set'))} · {esc((t or {}).get('conclusion'))}"
+        decided = c["decided"].get(d["id"], [])
+        hs = ", ".join(decided)
+        j = c["reviewed"][d["id"]]
+        mark = ("评审通过" if j["passed"] else "评审未通过" if j["answered"] else "未经评审") \
+            + (f"（{j['round']['id']}）" if j["round"] else "")  # this decision's own review record
+        whole = any(hyps[x].get("kind") != "stage" for x in decided if x in hyps)  # the route's: its delivery and use
+        t = by_id.get(d.get("task_id") or "") if whole else None  # (a stage's row does not borrow the route's)
+        concl.append(f"<li><b>{esc(hs)}</b> {esc(d.get('evidence_status_set'))}"
+                     + (f" · {esc(t.get('conclusion'))}" if t and t.get("conclusion") else "")
+                     + f" · <span class=\"muted\">{esc(mark)}</span>"
                      f"<br><span class=\"muted\">做了什么：</span>{esc(d.get('did'))}"
                      f"<br><span class=\"muted\">意味着：</span>{esc(d.get('means'))}"
-                     f"<br><span class=\"muted mono\">{esc(d['id'])} · 花费 {esc(c['usage'].get(d.get('task_id'), '—'))}"
-                     "</span></li>")
+                     f"<br><span class=\"muted mono\">{esc(d['id'])}"
+                     + (f" · 花费 {esc(c['usage'].get(d.get('task_id'), '—'))}" if whole else "") + "</span></li>")
     interim = []
     for t in tasks:
         parent = by_id.get(c["part"].get(t["id"]) or "")
@@ -385,7 +393,7 @@ def render(store: Store) -> str:
 <p class="muted">在协调者的面板里答复。</p></section>
 <section class="panel" aria-label="发现"><h2>发现</h2>
 <h3>阶段结论</h3>{''.join(phase_html) or '<p>还没有阶段结论。</p>'}
-<h3>通过结论审核的假设结论</h3><ul>{''.join(concl) or '<li>还没有。</li>'}</ul>
+<h3>假设结论（每条注明它自己的评审记录）</h3><ul>{''.join(concl) or '<li>还没有。</li>'}</ul>
 {f'<p class="muted">另有 {unsure} 个结论为“不确定”（折叠）。</p>' if unsure else ''}
 <h3>中间结果，还没下结论</h3><ul>{''.join(interim) or '<li>没有。</li>'}</ul></section>
 <section aria-label="树和花费"><h2>树和花费</h2>
