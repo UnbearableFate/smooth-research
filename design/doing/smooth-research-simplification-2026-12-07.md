@@ -541,10 +541,13 @@ llm-opt 固定在 `30623f5f…` 上，只有你在那里运行 `rl upgrade --use
 - Stop 拦截依次为 1、1、0、1、0、0。基线时协调者被拦 4 次、展示 14 项，现在是 1 次、1 项；研究员自己的排队作业不再拦它。
 - 各角色 pack：协调者 6,806 字符，科学家 7,475，研究员 6,106，评审 5,576。
 
-主线在 `edbd034`。两个 worktree 和分支 `step2-1207`、`p1-1207` 已删除。剩下两件事，由用户决定时间：
+主线在 `edbd034`。两个 worktree 和分支 `step2-1207`、`p1-1207` 已删除。
 
-1. 重建 dist；
-2. llm-opt 切换到格式 11，由用户在那里执行 `rl upgrade --use-this`。
+**发布（12-07，用户定“现在重建”）。** dist 重建为构建 `ad528b4d9c0efb2a`：`dist/claude` 和 `dist/codex` 指向它，另有 `smooth-research-{claude,codex}-0.9.0.zip`，旧构建 `30623f5f…` 照旧保留。本机项目：
+
+- llm-opt 固定在 `30623f5f`，用户在那里执行 `<plugin>/bin/rl upgrade --use-this` 之前不变。
+- `latent-reasoning-researches/latent-branch-recovery-smr` 没有 pin，经新插件的第一条命令就升级到格式 11，先备份，单向。
+- `/home/yu/workspace` 根目录下也有一个没有 pin 的 `research/state`，看起来是误建的，同样适用。
 
 ## 附录：卡片草稿（英文，与现有卡同语言）
 
