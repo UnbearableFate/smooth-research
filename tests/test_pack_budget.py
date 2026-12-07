@@ -6,6 +6,7 @@ import json
 import re
 
 import flow
+import pytest
 from flow import ok
 
 from smooth_research import pack
@@ -57,9 +58,15 @@ def test_a_cut_names_how_many_lines_whose_records_and_the_command_that_brings_th
     ids = [f"H-{i:04d} a hypothesis" for i in range(1, 15)]
     fitted = pack._fit([Block("Tree", ids, USEFUL, "rl tree")], 150)
     m = CUT.search(fitted)
-    assert m and int(m[1]) >= 11 and m[3] == "rl tree"
+    assert m and int(m[1]) >= 5 and m[3] == "rl tree"
+    assert m[2] == f"H-0001..H-{int(m[1]):04d}", m[2]  # consecutive ids go as one range: the first to the last cut
+    # ids that are not consecutive are named one by one: the first ten, and how many more
+    apart = [f"H-{i:04d} a hypothesis" for i in range(1, 80, 3)]
+    fitted = pack._fit([Block("Tree", apart, USEFUL, "rl tree")], 150)
+    m = CUT.search(fitted)
     named = m[2].split()
-    assert named[:3] == ["H-0001", "H-0002", "H-0003"] and len(re.findall(r"H-\d{4}", m[2])) == 10 and m[2].endswith("…")
+    assert len(re.findall(r"H-\d{4}", m[2])) == 10 and re.search(r"\+\d+ more$", m[2]) and m[3] == "rl tree", m[2]
+    assert named[0] == "H-0001"
     nothing = pack._fit([Block("Notes", ["a line without a record id"] * 30, USEFUL, "rl history")], 100)
     assert re.search(r"\(cut \d+ lines; rl history\)", nothing)
 
@@ -118,7 +125,7 @@ def test_a_long_inbox_is_cut_from_its_end_and_says_where_to_read_the_rest():
     fitted = pack._fit([Block("Your inbox", ["30 item(s)"], KEEP), Block("Your inbox", rest, USEFUL, "rl inbox", from_end=True)],
                        400)
     assert "7 question  MSG-0007: reply" in fitted and "30 question  MSG-0030: reply" not in fitted  # the end went first
-    assert re.search(r"\(cut \d+ lines?: MSG-0030", fitted) and "rl inbox)" in fitted
+    assert re.search(r"\(cut \d+ lines?: MSG-\d{4}\.\.MSG-0030; rl inbox\)", fitted)  # a range, ending at the last
 
 
 # -- the whole pack, on each role's heaviest day ------------------------------------------------------------------------
@@ -373,11 +380,13 @@ def test_a_cut_note_names_whole_attempt_ids_and_the_command_it_gives_finds_them(
     found = CUT.search(running)
     assert found, running
     named = found[2].split()
-    assert named and all(re.fullmatch(r"ATT-\d{4}-\d+", x) for x in named if x != "…")  # whole ids, not ATT-0005
+    ids = [x for x in named if not x.startswith("+") and x != "more"]
+    assert ids and all(re.fullmatch(r"ATT-\d{4}-\d+", x) for x in ids)  # whole ids, not ATT-0005
+    assert named[-2:] == [named[-2], "more"] and named[-2].startswith("+")  # and how many more there are
     assert found[3] == "rl run show T-0002"  # the real task id, not ATT-x
     code, out, err = rl(*found[3].split()[1:])  # the command the note gives
     assert code == 0, err
-    assert all(x in out for x in named if x != "…")  # and it finds what was cut
+    assert all(x in out for x in ids)  # and it finds what was cut
 
 
 def test_a_finding_of_the_cut_note_keeps_its_severity_and_whole_id():
@@ -526,3 +535,234 @@ def test_an_unreadable_brief_costs_only_its_own_block_in_a_design_review(project
             text = ok(rl("pack", who=RV)).split("## Material")[1].split("\n## ")[0]
         assert f"this section could not be built: ValueError: {name} broke" in text
         assert "commit under review:" in text and "semantic tests:" in text
+
+
+# -- review point 2, round 2 ---------------------------------------------------------------------------------------------
+
+
+def long_routes(n: int, statement: int = 550) -> str:
+    out = "why: many routes with long statements.\nhypotheses:\n"
+    for k in range(1, n + 1):
+        words = (f"Claim {k} says the estimate holds across all of the seeds and splits of setting {k}, supported if it does. "
+                 * 12)[:statement]
+        out += (f"  - key: r{k}\n    kind: main\n    title: Claim {k} holds under condition {k}\n"
+                f"    statement: {words}\n    purpose: whether claim {k} holds\n    source: docs/plan.md § Averaging\n"
+                "    cost: about 0.01 cpu·h\n    tier: low\n")
+    return out
+
+
+def test_a_hypothesis_task_of_24_targets_with_long_statements_still_fits_the_scientists_cap(project, rl):
+    """The targets are what folds: the card's head (task, constraints, the commands) stays, and the pack is held at the real
+    entry. Before, the targets could not give way and the pack was 26,229 of 17,500."""
+    flow.tree(project, rl, draft=long_routes(24))
+    ok(rl("tree", "receive", "D-0001", who=C))
+    ok(rl("phase", "create", "--title", "Phase 1", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", ",".join(f"H-{n:04d}" for n in range(1, 25)), "--priority",
+          "1", "--envelope", "about 1 cpu·h", "--reason", "one budget for all", "--phase", "PH-0001", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    text = within(rl, S)
+    card = text.split("## Hypothesis task card")[1].split("\n## ")[0]
+    assert "T-0001" in card  # the head of the card stays whole
+    assert all(f"H-{n:04d} H{n}:" in card for n in range(1, 25))  # every target is still named, shortened
+    found = [c for c in cuts(card) if c[2].startswith("rl show H-0001|H-0002|H-0003")]
+    assert found and found[0][0] >= 24, cuts(card)  # what went (statements, scopes, sources) is counted and has its command
+    assert card.count("  tier: ") == 24  # and the tier of each: what the scientist answers for
+
+
+def test_a_conclusion_review_with_32_undispatched_experiments_still_fits_and_keeps_the_evidences_design(project, rl):
+    """The draft's own evidence and the sealed designs come first; those not dispatched are said to be drafts, never "sealed
+    design … at -"; the whole pack is held at the real entry (it was 11,838 of 9,800)."""
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "simulated both arms", "--means", "averaging helps here", who=S))
+    for n in range(2, 34):  # thirty-two more experiments of the route, each with a task, none dispatched
+        ok(rl("experiment", "add", "--title", f"Follow-up {n}", "--question", f"is follow-up {n} better? " + "and by how much "
+              * 8, "--hypotheses", "H-0001", "--motivated-by", "D-0002", who=S))
+        ok(rl("task", "create", "--kind", "execute", "--title", f"Run {n}", "--experiment", f"E-{n:04d}", "--estimate",
+              "0.01 cpu·h", who=S))
+    from smooth_research.research import sealed_copy
+    with project.write() as tx:  # one of them was dispatched meanwhile: its design is sealed on its task
+        exp = tx.require("E-0033")
+        tx.update("T-0034", {"sealed_design": {**sealed_copy(exp), "design_commit": "d" * 40}})
+    ok(rl("review", "request", "D-0003", who=S))
+    text = within(rl, "reviewer-RV-0002")
+    material = text.split("## Material")[1].split("\n## ")[0]
+    assert "sealed design E-0001@" in material  # the design of the evidence the draft cites is first, and whole
+    order = [material.index(x) for x in ("sealed design E-0001@", f"sealed design E-0033@1 at {'d' * 12}",
+                                         "design (not dispatched) E-0002@1")]
+    assert order == sorted(order), order  # the cited design, then another sealed one, then the drafts
+    assert not re.search(r"sealed design E-\d+@\d+ at -", material)  # a design not dispatched is no sealed design
+    assert material.index("sealed design E-0001@") < (material.index("design (not dispatched)")
+                                                      if "design (not dispatched)" in material else 10 ** 9)
+    shown = re.findall(r"design \(not dispatched\) (E-\d+)", material)
+    folded = [c for c in cuts(material) if c[2].startswith("rl show T-")]
+    assert shown or folded  # what is left of them is either listed as drafts or counted with where they are
+    assert "answer with --at D-0003" in text
+
+
+
+def test_a_block_that_must_be_kept_and_cannot_be_shortened_folds_into_a_note_with_every_id_and_where_to_read():
+    rows = [f"design (not dispatched) E-{n:04d}@1: " + "a question that goes on " * 7 for n in range(2, 42)]
+    card = Block("Material", ["answer with --at D-0003"], KEEP)
+    fitted = pack._fit([card, Block("Material", rows, KEEP, "rl show T-0001", fold=True)], 600)
+    assert len(fitted) <= 600 and "answer with --at D-0003" in fitted
+    found = CUT.search(fitted)
+    assert found and found[3] == "rl show T-0001"
+    assert int(found[1]) + fitted.count("design (not dispatched)") == 40  # what is not shown is counted: none vanishes
+    assert found[2].split()[:2] == ["E-0002@1", "E-0003@1"] and re.search(r"\+\d+ more$", found[2])  # the ids, ten, then a count
+
+
+def named_everywhere(text: str, prefix: str) -> set[str]:
+    """The ids of one prefix a pack shows in its lines or names in a cut note (a range names every id between its ends)."""
+    seen = set(re.findall(rf"\b{prefix}-\d+\b", text))
+    for lo, hi in re.findall(rf"\b({prefix}-\d+)\.\.({prefix}-\d+)\b", text):
+        first, last = int(lo.split("-")[1]), int(hi.split("-")[1])
+        seen |= {f"{prefix}-{n:04d}" for n in range(first, last + 1)}
+    return seen
+
+
+def test_a_draft_resting_on_many_rejected_results_names_every_one_of_them_in_ranges(project, rl):
+    """18 rejected results of the one evidence were named only up to the tenth, and the eleventh was gone from the pack."""
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "simulated both arms", "--means", "averaging helps here", who=S))
+    ok(rl("review", "request", "D-0003", who=S))
+    with project.write() as tx:
+        for n in range(101, 501):  # four hundred results the evidence is drawn from, all rejected for one calibration problem
+            tx.create("Result", {"id": f"RES-{n:04d}", "attempt_id": "ATT-0001-1", "request_id": f"bulk{n}", "revision": 1,
+                                 "status": "rejected", "rejected_reason": "the calibration was wrong " * 8, "usable": False,
+                                 "manifest": {}, "manifest_digest": "m"})
+            tx.link("from_result", "EV-0001", f"RES-{n:04d}")
+    text = within(rl, "reviewer-RV-0002")
+    assert "the draft rests on what no longer holds" in text
+    assert {f"RES-{n:04d}" for n in range(101, 501)} <= named_everywhere(text, "RES")  # none is lost to a fixed number
+    assert re.search(r"\(cut \d+ lines: RES-0101\.\.RES-\d{4}; rl show D-0003\)", text)  # the ones that did not fit: a range
+
+
+def test_a_cut_note_compresses_consecutive_ids_and_names_ten_entries_then_how_many_more():
+    gone = [f"RES-{n:04d} was rejected: " + "z" * 200 for n in range(1, 19)]
+    note = pack._note(Block("Material", [], USEFUL, "rl show D-0003"), gone)
+    assert note == "(cut 18 lines: RES-0001..RES-0018; rl show D-0003)"
+    apart = [f"RES-{n:04d} was rejected" for n in range(1, 60, 3)] + ["H-0004 a hypothesis"]
+    note = pack._note(Block("Material", [], USEFUL, "rl show D-0003"), apart)
+    assert note.startswith("(cut 21 lines: RES-0001 RES-0004 RES-0007") and re.search(r"\+11 more; rl show D-0003\)$", note)
+    mixed = [f"RV-0001#F{n} method/{'low' if n % 2 else 'medium'}: text" for n in range(1, 31)]  # medium ones lead, marked
+    named = pack._note(Block("Findings", [], USEFUL, "rl show RV-0001"), mixed)
+    assert re.match(r"\(cut 30 lines: RV-0001#F2\(medium\) RV-0001#F4\(medium\)", named)
+
+
+def test_a_test_output_keeps_its_end_when_the_pack_has_no_room_and_a_dropped_line_is_counted(project, rl, monkeypatch):
+    """The runner's count is at the end of its output: with room for little the pack keeps that, and says what it did not."""
+    flow.designed(project, rl)
+    command = "python3 -c \"print('collecting ' + 'x' * 300); print('2 passed, 579 deselected in 0.41s')\""
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", command, who=S))
+    ok(rl("task", "test", "T-0002", who=S))
+    ok(rl("task", "test", "T-0002", who=S))
+    ok(rl("review", "request", "T-0002", who=S))
+    roomy = ok(rl("pack", who=RV))
+    assert roomy.count("2 passed, 579 deselected in 0.41s") >= 2 and "(cut" not in roomy.split("## Material")[1].split("\n## ")[0]
+    def material_at(slack: int) -> str:
+        monkeypatch.setitem(pack.CAPS, "reviewer", len(roomy) - slack)
+        text = ok(rl("pack", who=RV))
+        assert len(text) <= len(roomy) - slack
+        return text.split("## Material")[1].split("\n## ")[0]
+    squeezed = material_at(300)  # shortened: each record keeps its result line and the end of its output
+    assert squeezed.count("test pass:") == 2 and squeezed.count("| 2 passed, 579 deselected in 0.41s") == 2
+    assert "collecting " + "x" * 300 not in squeezed
+    tightest = material_at(700)  # a record is folded away: counted, with where to read it
+    assert tightest.count("test pass:") == 1 and tightest.count("| 2 passed, 579 deselected in 0.41s") == 1
+    assert "(cut 2 lines; rl show T-0002)" in tightest
+
+
+def findings_of(counts: dict[str, int], words: int = 10) -> list[dict]:
+    """High, then medium, then low findings in the order a reviewer may record them: the severity is by number here."""
+    out = []
+    for severity, n in counts.items():
+        out += [{"category": "method", "severity": severity, "text": f"{severity} {len(out) + k + 1}: " + "it is wrong in this way " * words,
+                 "loc": "src/avg/sim.py"} for k in range(n)]
+    return out
+
+
+def two_turns(project, rl, first: list[dict]) -> None:
+    """RV-0001 fails with `first`, a commit follows, the recheck fails again: the round ends with those findings open."""
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", flow.head(project, "T-0002")[:12], "--findings",
+          json.dumps(first), who="reviewer-RV-0001"))
+    wt = flow.worktree(project, "T-0002")
+    (wt / "n.txt").write_text("x\n")
+    flow.git(wt, "add", "-A")
+    flow.git(wt, "commit", "-qm", "fix")
+    ok(rl("task", "test", "T-0002", who=S))
+    ok(rl("review", "request", "T-0002", "--recheck-of", "RV-0001", who=S))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", flow.head(project, "T-0002")[:12], "--findings",
+          json.dumps(findings_of({"low": 1})), who="reviewer-RV-0001"))
+
+
+def test_earlier_rounds_findings_fill_the_slots_by_severity_and_a_cut_names_the_high_and_medium_first(project, rl):
+    """Three high, 25 medium and 20 low left open by an earlier round: the new round's pack keeps the high ones whole, and what
+    the cut takes of the medium ones is named with its severity (before, the note named only the last low ones)."""
+    flow.designed(project, rl)
+    two_turns(project, rl, findings_of({"low": 20, "medium": 25, "high": 3}, words=6))  # low first, as a reviewer may write them
+    ok(rl("review", "request", "T-0002", who=S))  # the third round
+    text = within(rl, "reviewer-RV-0002")
+    earlier = text.split("open findings of earlier rounds of this task")[1].split("\n\n")[0]
+    high = [f for f in re.findall(r"RV-0001#F(\d+) method/high", earlier)]
+    assert len(high) == 3  # all three high findings are whole lines, before any medium or low one
+    first = re.findall(r"RV-0001#F\d+ method/(\w+):", earlier)
+    assert first[:3] == ["high"] * 3 and first.index("medium") < (first.index("low") if "low" in first else 10 ** 9)
+    note = re.search(r"\(cut (\d+) lines: ([^;]*); rl show RV-x\)", earlier)
+    assert note, earlier
+    named = note[2].split()
+    assert any("(medium)" in x for x in named[:3])  # the medium ones the cut took come first, with their severity
+    assert not any(re.fullmatch(r"RV-0001#F\d+", x) for x in named[:1])  # not a low one before them
+
+
+@pytest.mark.parametrize("medium, low", [(5, 48), (25, 30)])
+def test_this_rounds_one_high_finding_is_kept_before_a_flood_of_low_ones_for_the_reviewer_and_the_researcher(project, rl,
+                                                                                                            medium, low):
+    flow.designed(project, rl)
+    ok(rl("review", "request", "T-0002", who=S))
+    flood = findings_of({"medium": medium, "high": 1, "low": low}, words=8)  # the one high finding, F6 or F26, after the medium
+    high = medium + 1
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", flow.head(project, "T-0002")[:12], "--findings",
+          json.dumps(flood), who="reviewer-RV-0001"))
+    ok(rl("review", "request", "T-0002", "--recheck-of", "RV-0001", who=S))
+    reviewer = within(rl, "reviewer-RV-0001")
+    so_far = reviewer.split("## Findings so far")[1].split("\n## ")[0]
+    assert f"RV-0001#F{high} method/high/" in so_far  # the high one, whole, before any other
+    assert so_far.index(f"RV-0001#F{high} ") < so_far.index("method/medium/")
+    assert all(f"RV-0001#F{n} method/medium/" in so_far for n in range(1, 6))  # the first medium ones with it, before the low
+    assert re.search(r"\(cut \d+ lines", so_far)  # the low ones that did not fit are counted
+    lows = [int(n) for n in re.findall(r"RV-0001#F(\d+) method/low", so_far)]
+    assert lows == sorted(lows)  # of the low ones, those that stay are the first: what is cut is the end
+    ok(rl("task", "dispatch", "T-0002", "--note", "x", who=S))
+    researcher = within(rl, R)
+    open_ones = researcher.split("## Open review rounds and findings")[1].split("\n## ")[0]
+    assert f"RV-0001#F{high} method/high" in open_ones  # the high one, with its text, in the researcher's pack too
+    assert open_ones.index(f"RV-0001#F{high} ") < (open_ones.index("method/low") if "method/low" in open_ones else 10 ** 9)
+    assert all(f"RV-0001#F{n} " in open_ones for n in range(1, 4))
+
+
+def test_a_cut_design_brief_names_the_version_the_round_was_asked_for_and_its_command_reads_that_version(project, rl,
+                                                                                                         monkeypatch):
+    """The brief was updated after the request: `rl show DOC-x` is the new version, and the note must give the old one."""
+    flow.designed(project, rl)
+    brief = project.project.root / "brief.md"
+    brief.write_text("# Brief\n\nEvaluate on the held-out set. " + "A long design document about the experiment. " * 120)
+    ok(rl("experiment", "set", "E-0001", "--brief", str(brief), who=S))
+    ok(rl("review", "request", "T-0002", who=S))
+    roomy = ok(rl("pack", who=RV))
+    assert "Evaluate on the held-out set." in roomy
+    brief.write_text("# Brief\n\nEvaluate on the training set. " + "A long design document about the experiment. " * 120)
+    ok(rl("experiment", "set", "E-0001", "--brief", str(brief), who=S))  # a second version of the same document, after the request
+    monkeypatch.setitem(pack.CAPS, "reviewer", len(roomy) - 1500)
+    text = within(rl, RV)
+    note = next((c for c in cuts(text) if re.search(r"rl show DOC-\d+@\d+$", c[2])), None)
+    assert note, cuts(text)
+    assert re.search(r"DOC-\d+@1", note[1]) and note[2].endswith("@1")  # the version asked for, in the note and in the command
+    code, out, err = rl(*note[2].split()[1:])  # the command the pack printed
+    assert code == 0, err
+    assert "Evaluate on the held-out set." in out and "training set" not in out
+    assert pack.ID.fullmatch("DOC-0004@1") and pack.ID.search("see DOC-0004@12 now")[0] == "DOC-0004@12"

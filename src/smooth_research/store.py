@@ -298,11 +298,13 @@ class Tx:
                     frontier.append((e["id"], e["label"]))
         return False
 
-    def event(self, type_: str, entity_id: str | None = None, summary: str = "") -> str:
-        """Append an event to the log; returns its id (the instance a dialog, for one, is told apart by)."""
+    def event(self, type_: str, entity_id: str | None = None, summary: str = "", limit: int | None = 500) -> str:
+        """Append an event to the log; returns its id (the instance a dialog, for one, is told apart by). A summary is cut
+        at `limit` characters (None: kept whole, for an event whose text is the fact, such as what a dispatch said to do
+        with the raw artifacts)."""
         eid = self.next_id("Event")
         self.create("Event", {"id": eid, "seq": int(eid.split("-")[1]), "type": type_, "entity_id": entity_id,
-                              "actor": self.actor, "summary": summary[:500]})
+                              "actor": self.actor, "summary": summary if limit is None else summary[:limit]})
         return eid
 
     def request(self, op: str, request_id: str, digest: str) -> dict | None:

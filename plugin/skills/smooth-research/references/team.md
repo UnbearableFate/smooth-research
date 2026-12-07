@@ -46,7 +46,8 @@ prints the command that starts the session in a terminal.
 section budget). What the role must keep is never cut: the task card with its design, the stages and decisions of a
 route, the test records at the commit a reviewer is reviewing, the open medium and high findings, the first six
 inbox items. What is useful goes after what can be dropped. A cut says how many lines, whose records (whole ids, a finding with its
-severity) and the command that brings them back, e.g. `(cut 12 lines: H-3 H-7 …; rl tree)`. When what must be kept is
+severity) and the command that brings them back, e.g. `(cut 12 lines: H-0003..H-0009 H-0014 …; rl tree)`; consecutive
+ids are a range and a long list is the first ten and "+N more". When what must be kept is
 over the budget alone, its lines are shortened (the record id stays first) and then folded the same way. A list cut at an
 entry (protected paths, arms, seeds) says "+N more" and the command that shows the version it is about. A section that
 cannot be built is one line with the error and the command that reads the same; the rest of the pack is there.

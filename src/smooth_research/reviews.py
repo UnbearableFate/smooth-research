@@ -463,19 +463,21 @@ def _design_target(store: Store, tx: Tx, target: str, warnings: list[str], seen:
     entry = {"commit": commit, "target": target}
     if exp:
         entry.update(design=design_key(exp), design_snapshot=sealed_copy(exp))
-    from .tasks import classify_tests, test_record_lines
-    same, other, unknown = classify_tests(task, commit, entry.get("design"))
+    from .tasks import classify_tests, test_record_lines, test_target
+    entry["command"] = test_target(tx, task)[0]  # what the pass counts as its test: a preparation task's done check can change
+    classified = classify_tests(task, commit, entry.get("design"), entry["command"])
+    same, other, unknown = classified
     if not same:  # the reviewer's pack shows what was tested at this commit: say so when that is nothing of this design
         background = len(other) + len(unknown)
         untested.append(f"no test is recorded at {commit[:12]}" + (" for this design" if background else "")
-                        + (f" ({background} record{'s' if background != 1 else ''} of another design, or with no design "
-                           "recorded, will be listed as background)" if background else "")
+                        + (f" ({background} record{'s' if background != 1 else ''} of another design or command, or with "
+                           "no design recorded, will be listed as background)" if background else "")
                         + (": the reviewer will see none of this design's" if background else ": the reviewer will "
                                                                                                 "see none")
                         + f". rl task test {target} records it (the pack reads the records, so a test recorded now is "
                         "seen)")
     if same or other or unknown:
-        whole, background = test_record_lines(store.project, task, commit, entry.get("design"))
+        whole, background = test_record_lines(store.project, task, commit, entry.get("design"), classified=classified)
         seen += [f"the reviewer will see these test records at {commit[:12]}:"] + whole + background
     return target, entry
 
@@ -543,14 +545,15 @@ def _recheck(tx: Tx, cur: dict, entry: dict) -> tuple[str, str]:
                        f"(review {entry['n']} of {limit}{last})")
 
 
-MOVED = ("commit", "target", "design", "design_snapshot")
+MOVED = ("commit", "target", "design", "design_snapshot", "command")
 
 
 def _retarget(tx: Tx, actor: Actor, cur: dict, entry: dict) -> tuple[str, str]:
     """The reviewer has not answered yet: its review moves to the current target (not another review)."""
     passes = [dict(p) for p in cur.get("passes") or []]
     p = passes[-1]
-    if all(p.get(k) == entry.get(k) for k in ("commit", "target", "design")):
+    if all(p.get(k) == entry.get(k) for k in ("commit", "target", "design")) and (
+            "command" not in p or p["command"] == entry.get("command")):  # (an older pass counted no command)
         return cur["id"], f"{cur['id']} already waits on {entry['target']} at {target_text(entry)}"
     before = target_text(p)
     p["retargeted"] = list(p.get("retargeted") or []) + [

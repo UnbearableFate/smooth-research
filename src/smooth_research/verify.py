@@ -90,15 +90,29 @@ def _artifact_path(address: str, tid: str, verification: dict) -> str:
     return f"{address} (location unresolved: no absolute address recorded)"
 
 
+def _dispatch_note(d: dict, latest: bool, task: dict) -> str:
+    """What a dispatch said, whole. A dispatch's event keeps the note whole; an older one was cut at 500 characters, and
+    the task still holds the latest note whole, which completes the latest dispatch's. An older cut one says so."""
+    said = (d.get("summary") or "").strip()
+    held = (task.get("dispatch_note") or "").strip()
+    if latest and held.startswith(said) and len(held) > len(said):
+        return held
+    whole = latest and held == said  # the task's own copy of the latest note ends where the event's does: it is whole
+    return said + (f" (the note may be cut here: its record ends at {len(d['summary'])} characters, the most an older event "
+                   "kept; check the artifacts and keep the originals)" if len(d.get("summary") or "") == 500
+                   and not whole else "")
+
+
 def _artifact_lines(tx: Tx, task: dict, artifacts: list[tuple[str, str]]) -> list[str]:
-    """The raw artifacts of a task's results, with what each dispatch said to do with them (design 2026-12-07, 6). A task
-    dispatched once shows its one note after the list. One dispatched again shows every note in order with its time, and
-    under each the artifacts of the attempts registered after it and before the next: the notes can differ (keep this
-    batch, delete that one), and a later note does not speak for an earlier batch. What cannot be placed under a
-    dispatch is said so: check it, keep the originals."""
+    """The raw artifacts of a task's results, with what each dispatch said to do with them (design 2026-12-07, 6). Each
+    artifact is placed by when its attempt was registered against the dispatch events: after a dispatch and before the next
+    is that dispatch's batch, and a later note does not speak for an earlier batch. Whatever was registered before the
+    first dispatch (a trial of the scientist's, say), or cannot be placed, is not covered by any note: check it, keep the
+    originals. When one dispatch covers every artifact the plain form is shown: the list, then the note. A task never
+    dispatched shows the note it holds, if any."""
     one = list(dict.fromkeys(f"  {text}" for _, text in artifacts))
     dispatched = tx.events("task.dispatched", task["id"])
-    if len(dispatched) <= 1:
+    if not dispatched:
         return ["run artifacts (recorded addresses):", *one] + (
             [f"dispatch note (what to do with the raw artifacts): {task['dispatch_note']}"]
             if task.get("dispatch_note") else [])
@@ -106,18 +120,24 @@ def _artifact_lines(tx: Tx, task: dict, artifacts: list[tuple[str, str]]) -> lis
     for attempt, _ in artifacts:
         found = tx.events("run.register", attempt)
         registered[attempt] = found[0]["seq"] if found else None
-    out = ["run artifacts (recorded addresses), under the dispatch each batch was registered after (each dispatch note "
-           "speaks for its own batch):"]
+    batches: list[list[str]] = []
     placed: set[str] = set()
     for n, d in enumerate(dispatched):
         end = dispatched[n + 1]["seq"] if n + 1 < len(dispatched) else None
         mine = [text for attempt, text in artifacts if registered[attempt] is not None
                 and registered[attempt] > d["seq"] and (end is None or registered[attempt] < end)]
-        placed.update(text for text in mine)
-        out.append(f"  dispatch {n + 1} ({(d.get('created_at') or '')[:16]}): the note says: "
-                   + ((d.get("summary") or "").strip() or "(no note was given)"))
-        out += [f"    {text}" for text in dict.fromkeys(mine)] or ["    (no artifact of an attempt registered under it)"]
+        placed.update(mine)
+        batches.append(list(dict.fromkeys(mine)))
     rest = list(dict.fromkeys(text for _, text in artifacts if text not in placed))
+    if len(dispatched) == 1 and not rest:
+        return ["run artifacts (recorded addresses):", *one,
+                f"dispatch note (what to do with the raw artifacts): {_dispatch_note(dispatched[0], True, task)}"]
+    out = ["run artifacts (recorded addresses), under the dispatch each batch was registered after (each dispatch note "
+           "speaks for its own batch):"]
+    for n, (d, mine) in enumerate(zip(dispatched, batches)):
+        out.append(f"  dispatch {n + 1} ({(d.get('created_at') or '')[:16]}): the note says: "
+                   + (_dispatch_note(d, n + 1 == len(dispatched), task) or "(no note was given)"))
+        out += [f"    {text}" for text in mine] or ["    (no artifact of an attempt registered under it)"]
     if rest:
         out += ["  not placed under any dispatch (registered before the first, or the records do not say when): no note "
                 "covers these, so check them and keep the originals:", *[f"    {text}" for text in rest]]

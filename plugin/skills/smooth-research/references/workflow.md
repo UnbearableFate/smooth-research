@@ -83,7 +83,9 @@ delivery.
   with its absolute local or shared `path` or its resource `uri` (keep raw files out of Git; an unsuccessful attempt
   that leaves files gets a partial result imported before a retry or `{{rl}} run handled`). It handles them as the
   note says. A file the note does not cover stays as it is, and the delivery says where it is. Nothing is deleted
-  unless someone decided on those files. `{{rl}} task check` shows the recorded addresses and the dispatch note.
+  unless someone decided on those files. `{{rl}} task check` shows the recorded addresses and each dispatch note, whole,
+  with the batch registered after it; what was registered before the first dispatch has no note: check it, keep the
+  originals.
 - The scientist replies only on the files the note did not cover (`{{rl}} question --to <scientist> --on RES-x [--ref
   RES-y,RES-z] --text ..` to ask; `{{rl}} reply MSG-x --text ..` to answer; the experimenter closes it once it has
   carried the decision out). For a retained large file, record its address and the concrete follow-up that needs it.

@@ -26,7 +26,7 @@ from .roles import Actor, parse, task_of
 from .runs import attempt_status, executing
 from .schema import TASK_DONE
 from .store import Store, Tx, _sort_key
-from .tasks import dispatch_wait, phase_tasks, schedule_lines, waits_on, work_dir
+from .tasks import command_text, dispatch_wait, phase_tasks, schedule_lines, waits_on, work_dir
 from .usage_view import task_usage_short, usage_line
 from .util import RLError, now_utc
 from .verify import design_count, hypothesis_lines, task_lines
@@ -38,7 +38,7 @@ CAPS = {role: CARD_LIMITS[role] + BUDGETS[role] for role in BUDGETS}  # the whol
 
 KEEP, USEFUL, DROP = 0, 1, 2  # what a cut takes: DROP first, then USEFUL, KEEP never
 INBOX_FULL = 6  # items shown whole in the inbox section; the others one line each
-ID = re.compile(r"\b[A-Z]{1,4}-\d{2,}(?:-\d+)?(?:#F\d+)?")  # H-0003, ATT-0005-1, RV-0001#F3: a whole id
+ID = re.compile(r"\b[A-Z]{1,4}-\d{2,}(?:-\d+)?(?:#F\d+)?(?:@\d+)?")  # H-0003, ATT-0005-1, RV-0001#F3, DOC-0004@1: a whole id
 NOTE_SHOWN = 160  # characters of an item's ask or note a pack shows (rl inbox --item N shows it whole)
 
 
@@ -69,6 +69,12 @@ def _clip(text: str, n: int, where: str = "") -> str:
     if len(text) <= n:
         return text
     return text[:n].rstrip() + f"… (+{len(text) - n} characters{'; ' + where if where else ''})"
+
+
+def _tail_form(line: str, n: int = 80) -> str:
+    """A long indented line of output (a test's, a log's end) when there is room for little: its last n characters, where
+    a runner's summary is, not its beginning."""
+    return line if len(line) <= n + 20 else "  …" + line[-n:]
 
 
 def _short_form(line: str) -> str:
@@ -112,6 +118,7 @@ def _basis_lines(broken: list[str], where: str, room: int = 1200) -> list[str]:
 
 
 SEVERITY = re.compile(r"^\s*\S+ \w+/(high|medium)\b")  # a finding's line: "  RV-0001#F4 method/high: text"
+PLAIN_ID = re.compile(r"([A-Z]{1,4})-(\d{2,})")  # an id that can be part of a range: RES-0007
 
 
 def _lead_id(line: str) -> str | None:
@@ -122,10 +129,66 @@ def _lead_id(line: str) -> str | None:
     return found.group(0) + (f"({sev[1]})" if sev and "#F" in found.group(0) else "")
 
 
+class Named:
+    """The ids a cut took, as its note names them (one formatter for the note and for the size _fit keeps): the high, then
+    the medium findings first with their severity, then the other ids in the order they went, consecutive ones of a
+    prefix as a range (RES-0001..RES-0018). The first ten entries are named, and how many ids that leaves out. Ids are
+    added one by one and the text is made from a few entries, so a long cut costs no more than a short one."""
+
+    def __init__(self) -> None:
+        self.marked: dict[str, list[str]] = {"high": [], "medium": []}
+        self.tokens: list[list] = []  # [prefix, first, last, width] for ids that can join a range, [text] for the rest
+        self.seen: set[str] = set()
+
+    def add(self, ident: str) -> None:
+        if ident in self.seen:
+            return
+        self.seen.add(ident)
+        sev = re.fullmatch(r"(.+)\((high|medium)\)", ident)
+        if sev:
+            self.marked[sev[2]].append(ident)
+            return
+        plain = PLAIN_ID.fullmatch(ident)
+        if plain and self.tokens and len(self.tokens[-1]) == 4 and self.tokens[-1][0] == plain[1]:
+            last = self.tokens[-1]
+            n = int(plain[2])
+            if n == last[2] + 1 or n == last[1] - 1:
+                last[1], last[2] = min(last[1], n), max(last[2], n)
+                return
+        self.tokens.append([plain[1], int(plain[2]), int(plain[2]), len(plain[2])] if plain else [ident])
+
+    def entries(self, limit: int = 10) -> tuple[list[str], int]:
+        """(the first `limit` entries as text, how many ids they leave out)."""
+        out: list[tuple[str, int]] = [(m, 1) for m in self.marked["high"] + self.marked["medium"]][:limit]
+        for token in self.tokens:
+            if len(out) >= limit:
+                break
+            if len(token) == 1:
+                out.append((token[0], 1))
+                continue
+            prefix, lo, hi, width = token
+            if hi - lo >= 2:
+                out.append((f"{prefix}-{lo:0{width}d}..{prefix}-{hi:0{width}d}", hi - lo + 1))
+            else:
+                out += [(f"{prefix}-{n:0{width}d}", 1) for n in range(lo, hi + 1)][:limit - len(out)]
+        return [text for text, _ in out], len(self.seen) - sum(members for _, members in out)
+
+    def text(self) -> str:
+        shown, more = self.entries()
+        return " ".join(shown) + (f" +{more} more" if more else "")
+
+
+def _note_text(count: int, named: Named, fetch: str) -> str:
+    ids = named.text()
+    return f"(cut {count} line{'s' if count != 1 else ''}{': ' + ids if ids else ''}; {fetch})"
+
+
 def _note(block: Block, gone: list[str]) -> str:
-    ids = list(dict.fromkeys(i for i in map(_lead_id, gone) if i))
-    named = ": " + " ".join(ids[:10]) + (" …" if len(ids) > 10 else "") if ids else ""
-    return f"(cut {len(gone)} line{'s' if len(gone) != 1 else ''}{named}; {block.fetch})"
+    named = Named()
+    for line in gone:
+        if found := _lead_id(line):
+            named.add(found)
+    return _note_text(len(gone), named, block.fetch)
 
 
 def _render(blocks: list[Block], gone: list[list[str]]) -> str:
@@ -143,13 +206,14 @@ def _fit(blocks: list[Block], budget: int) -> str:
     """The blocks as text within the budget where they can be cut: the blocks of a title are one section. One pass: the
     size is kept as lines go (nothing is rendered until the end), the largest block of a level loses the next of its
     lines. What can be dropped goes first, then what is useful; if what must be kept is still over, its fold blocks
-    are shortened and last folded (see Block)."""
+    are shortened (a line whose short form is None goes, and counts as cut) and last folded (see Block)."""
     import heapq
     n = len(blocks)
     lo, hi = [0] * n, [len(b.lines) for b in blocks]
     lines = [list(b.lines) for b in blocks]
     chars = [sum(len(x) for x in b.lines) for b in blocks]
-    ids: list[dict[str, None]] = [{} for _ in blocks]  # the first 11 ids of the cut lines of a block, in the order they went
+    named = [Named() for _ in blocks]  # the ids of the lines cut from a block, in the order they went
+    dropped: list[list[str]] = [[] for _ in blocks]  # lines a short form did without (cut first, in the note)
     cut = [0] * n
     groups: list[list[int]] = []
     for i, b in enumerate(blocks):
@@ -159,17 +223,13 @@ def _fit(blocks: list[Block], budget: int) -> str:
             groups.append([i])
     of = {i: g for g, members in enumerate(groups) for i in members}
 
-    def note_len(i: int) -> int:
-        named = list(ids[i])
-        text = ": " + " ".join(named[:10]) + (" …" if len(named) > 10 else "") if named else ""
-        return len(f"(cut {cut[i]} line{'s' if cut[i] != 1 else ''}{text}; {blocks[i].fetch})")
-
     def group_len(g: int) -> int:
         count = sum(hi[i] - lo[i] + (1 if cut[i] else 0) for i in groups[g])
         if not count:
             return len(f"## {blocks[groups[g][0]].title}\n(none)")
-        return (len(f"## {blocks[groups[g][0]].title}\n") + sum(chars[i] + (note_len(i) if cut[i] else 0)
-                                                               for i in groups[g]) + count - 1)
+        return (len(f"## {blocks[groups[g][0]].title}\n")
+                + sum(chars[i] + (len(_note_text(cut[i], named[i], blocks[i].fetch)) if cut[i] else 0)
+                      for i in groups[g]) + count - 1)
     sizes = [group_len(g) for g in range(len(groups))]
     total = sum(sizes) + 2 * (len(groups) - 1)
 
@@ -180,6 +240,11 @@ def _fit(blocks: list[Block], budget: int) -> str:
         total += new - sizes[g]
         sizes[g] = new
 
+    def took(i: int, line: str) -> None:
+        cut[i] += 1
+        if found := _lead_id(line):
+            named[i].add(found)
+
     def take(i: int) -> None:  # one line of block i goes
         k = hi[i] - 1 if blocks[i].from_end else lo[i]
         line = lines[i][k]
@@ -188,10 +253,7 @@ def _fit(blocks: list[Block], budget: int) -> str:
         else:
             lo[i] += 1
         chars[i] -= len(line)
-        cut[i] += 1
-        found = _lead_id(line)
-        if found and len(ids[i]) < 11:
-            ids[i][found] = None
+        took(i, line)
         settle(i)
 
     def cut_largest(candidates: list[int]) -> None:
@@ -216,6 +278,10 @@ def _fit(blocks: list[Block], budget: int) -> str:
                 break
             b = blocks[i]
             forms = b.short if b.short is not None else [_short_form(x) for x in b.lines]
+            for line, form in zip(b.lines, forms):
+                if form is None:  # the line goes: counted as cut, and its record named in the note
+                    dropped[i].append(line)
+                    took(i, line)
             lines[i] = [f for f in forms if f is not None]
             hi[i], lo[i] = len(lines[i]), 0
             chars[i] = sum(len(x) for x in lines[i])
@@ -224,11 +290,8 @@ def _fit(blocks: list[Block], budget: int) -> str:
     shown, gone = [], []
     for i, b in enumerate(blocks):
         shown.append(Block(b.title, lines[i][lo[i]:hi[i]], b.level, b.fetch, b.from_end))
-        gone.append(lines[i][:lo[i]] + lines[i][hi[i]:] if cut[i] else [])
-    if cut and any(cut):  # the cut lines of a block that went from its end are named in the order they went
-        for i in range(n):
-            if cut[i] and blocks[i].from_end:
-                gone[i] = list(reversed(lines[i][hi[i]:])) + lines[i][:lo[i]]
+        went = lines[i][:lo[i]] + list(reversed(lines[i][hi[i]:]))  # in the order they went
+        gone.append(dropped[i] + went if cut[i] else [])
     return _render(shown, gone)
 
 
@@ -630,24 +693,33 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[Block]:
     # hypothesis task
     hyps = [tx.require(e["id"]) for e in tx.out(t["id"], "targets") if e["label"] == "Hypothesis"]
 
-    def card_lines() -> list[str]:
-        out = _task_card(store, tx, t)
+    def card_head() -> list[str]:  # the task's identity and what only the user may change: not folded
+        cons = store.project.constraints_path  # in the project's main checkout, where rl tree record writes it
+        return _task_card(store, tx, t) + [
+            f"constraints: {cons}" + ("" if cons.is_file() else " (not found)")
+            + " — what only the user may change: claims in scope, data and compute use, the resource ceiling, "
+            "actions that need their decision first"]
+
+    def targets() -> list[Block]:  # what it answers for: shortened and, last, folded when the pack has no room
+        out, short = [], []
         for h in hyps:
             tier = h.get("tier") or "undecided"
             ceiling = constraint_tiers(store.project).get(tier)
             statement = h["statement"] if len(h["statement"]) <= 700 else h["statement"][:700] + f"… (rl show {h['id']})"
-            out += [f"{h['id']} {h.get('label')}: {statement}", f"  scope: {str(h.get('scope') or '-')[:200]} · purpose: "
-                    f"{str(h.get('purpose') or '-')[:200]}" + (" · composite" if h.get("composite") else ""),
-                    f"  tier: {tier}" + (f" ({ceiling}, docs/constraints.md)" if ceiling else "")
-                    + f" · cost estimate: {h.get('cost') or '-'}"]
-            out += source_lines(store, h)
-            out += [f"  flag: {flagline(f)}" for f in open_flags(tx, store.project, h)]
-        cons = store.project.constraints_path  # in the project's main checkout, where rl tree record writes it
-        out += [f"constraints: {cons}" + ("" if cons.is_file() else " (not found)")
-                + " — what only the user may change: claims in scope, data and compute use, the resource ceiling, "
-                "actions that need their decision first"]
-        return out
-    blocks = _safe("Hypothesis task card", f"rl show {t['id']}", card_lines, KEEP)
+            head = f"{h['id']} {h.get('label')}: {statement}"
+            scope = (f"  scope: {str(h.get('scope') or '-')[:200]} · purpose: {str(h.get('purpose') or '-')[:200]}"
+                     + (" · composite" if h.get("composite") else ""))
+            tier_line = (f"  tier: {tier}" + (f" ({ceiling}, docs/constraints.md)" if ceiling else "")
+                         + f" · cost estimate: {h.get('cost') or '-'}")
+            source = source_lines(store, h)
+            flags = [f"  flag: {flagline(f)}" for f in open_flags(tx, store.project, h)]
+            out += [head, scope, tier_line, *source, *flags]
+            short += [_short_form(head), None, _short_form(tier_line), *[None] * len(source),
+                      *[_short_form(f) for f in flags]]
+        where = "rl show " + "|".join(h["id"] for h in hyps[:3]) + ("…" if len(hyps) > 3 else "")
+        return [Block("Hypothesis task card", out, KEEP, where, fold=True, short=short)]
+    blocks = _safe("Hypothesis task card", f"rl show {t['id']}", card_head, KEEP)
+    blocks += _safe("Hypothesis task card", f"rl show {t['id']}", targets)
     stages: dict[str, list[str]] = {"ids": []}  # the stages' ids, for the sections that read their decisions and tests
 
     on_stage = any(h.get("kind") == STAGE for h in hyps)  # a task made on a stage: its range is that stage and below
@@ -760,12 +832,12 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                     f"manifest: {exp.get('manifest_path')}  · stop_when: {_clip(manifest.get('stop_when'), 200, where)}",
                     f"arms: {arms or '-'}",
                     f"protected (do not change): {protected or '-'}",
-                    f"semantic tests: {_clip(exp.get('semantic_tests') or '-', 400, where)}"]
+                    f"semantic tests: {command_text(exp.get('semantic_tests') or '-', 400, where)}"]
         return out
 
-    def texts() -> list[str]:
-        return (_doc_text(store, tx, exp.get("brief_ref"), 1500) if exp else []) + _doc_text(
-            store, tx, t.get("mandate_ref"), 1500)
+    def texts() -> list[Block]:
+        refs_ = [r for r in ((exp or {}).get("brief_ref"), t.get("mandate_ref")) if r]  # the versions of this task's design
+        return [Block("Task card", _doc_text(store, tx, ref, 1500), USEFUL, f"rl show {ref}") for ref in refs_]
 
     def running() -> list[Block]:
         out = [f"{a['id']} {attempt_status(a)} (run {r['id']} "
@@ -785,7 +857,7 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                 for a in tx.all("Attempt", run_id=r["id"]) if a["execution_state"] == "ended"]
 
     def rounds() -> list[Block]:
-        heads, kept, notes = [], [], []
+        heads, matter, notes = [], [], []
         for r in task_rounds(tx, t["id"]):
             if r["status"] in ("passed", "closed") or round_ended(tx, r):
                 continue
@@ -793,14 +865,13 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
             for f in r.get("findings") or []:
                 if f["status"] not in ("open", "draft", "rejected", "disputed"):
                     continue
-                line = f"  {r['id']}#F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:200]}"
-                if f["severity"] in ("medium", "high"):
-                    kept.append(line)
-                else:
-                    notes.append(line + " (a low note: you may skip it)")
+                (matter if f["severity"] in ("medium", "high") else notes).append((r, f))
+        line = lambda r, f: f"  {r['id']}#F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:200]}"  # noqa: E731
+        kept = [line(r, f) for r, f in _by_severity(matter)]  # the open high ones first, then medium: by severity, not by round
         title = "Open review rounds and findings"
         return [Block(title, heads, KEEP), Block(title, kept[:FINDINGS_KEPT], KEEP, "rl show RV-x", fold=True),
-                Block(title, kept[FINDINGS_KEPT:] + notes, USEFUL, "rl show RV-x")]
+                Block(title, kept[FINDINGS_KEPT:] + [line(r, f) + " (a low note: you may skip it)" for r, f in notes],
+                      USEFUL, "rl show RV-x", from_end=True)]
 
     def deps() -> list[str]:
         return [f"{d['id']} {tx.require(d['id'])['title']}: " + ", ".join(
@@ -874,7 +945,7 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
             out += [f"experiment {exp['id']}@{exp['revision']}: {_clip(exp['question'], 200, where)}",
                     f"manifest: {exp.get('manifest_path')}",
                     f"protected: {_entries(list(exp.get('protected') or []), 300, where) or '-'}",
-                    f"semantic tests: {_clip(exp.get('semantic_tests'), 400, where)}"]
+                    f"semantic tests: {command_text(exp.get('semantic_tests'), 400, where)}"]
         if len(r.get("passes") or []) > 1:
             prev = r["passes"][-2].get("commit")
             out += [f"recheck: diff with `git diff {(prev or '')[:12]} {(commit or '')[:12]}`"]
@@ -887,7 +958,7 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
     def tests() -> list[Block]:
         t = tx.require(r["task_id"], "Task")
         commit = lp.get("commit")
-        whole, background = test_record_lines(store.project, t, commit, lp.get("design"))
+        whole, background = test_record_lines(store.project, t, commit, lp.get("design"), command=lp.get("command"))
         said = f"{len(background)} more record{'s' if len(background) != 1 else ''} follow as background, marked"
         if whole:
             head = f"tests recorded at {(commit or '')[:12]} (the commit under review), of this design:"
@@ -897,9 +968,8 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
         else:
             head = (f"tests recorded at {(commit or '')[:12]}: none (the author can run rl task test {t['id']}; ask "
                     "with rl discuss)")
-        short = []
-        for line in whole:  # with no room a test is its result line; the output goes first
-            short.append(None if line.startswith("  ") else line)
+        # with no room a test keeps its result line and the end of its output (where the runner's count is)
+        short = [_tail_form(line) if line.startswith("  ") else _short_form(line) for line in whole]
         return [Block(mat, [head + (f" {said}" if whole and background else "")], KEEP),
                 Block(mat, whole, KEEP, f"rl show {t['id']}", fold=True, short=short),
                 Block(mat, background, USEFUL, f"rl show {t['id']}")]
@@ -911,9 +981,10 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                 and round_ended(tx, o) for f in open_findings(o) if holds_finding(store.project, o, f, lp)]
         return _earlier_findings(left, "this task", '[{"ref": "RV-x#Fn", "status": "fixed"}]')
 
-    def brief_text() -> list[str]:
+    def brief_text() -> list[Block]:
         exp = exp_of()
-        return _doc_text(store, tx, exp.get("brief_ref"), 1500) if exp else []
+        ref = (exp or {}).get("brief_ref")  # the version this pass was requested for (DOC-x@n), not the latest document
+        return [Block(mat, _doc_text(store, tx, ref, 1500), USEFUL, f"rl show {ref}")] if ref else []
 
     def conclusion_core() -> list[str]:
         d = tx.require(r["target_id"], "Decision")
@@ -926,13 +997,33 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                                   for h, rev in decided]
         here = f"rl show {d['id']}"
         out += [f"did: {_clip(d.get('did'), 300, here)}", f"means: {_clip(d.get('means'), 300, here)}"]
+        return out
+
+    def conclusion_experiments() -> list[Block]:
+        """The designs behind the draft, a block that gives way when the pack has no room: first those of the evidence the
+        draft cites (supports and challenges, then based_on), then the other sealed ones of the task, then the ones not
+        dispatched yet, said to be drafts (a design that was never sealed is no sealed design)."""
+        d = tx.require(r["target_id"], "Decision")
         task = tx.get(d.get("task_id") or "")
+        found: dict[tuple, tuple[int, dict, str]] = {}  # (experiment, revision) -> (rank, design, the task it is read through)
+        cited = list(d.get("supports") or []) + list(d.get("challenges") or []) + [
+            e["id"] for e in tx.out(d["id"], "based_on") if e["label"] == "Evidence"]
+        for ev_id in dict.fromkeys(cited):
+            ev = tx.get(ev_id, "Evidence")
+            exp = task_design(tx, ev["task_id"]) if ev and ev.get("task_id") else None
+            if exp:
+                found.setdefault((exp["id"], exp["revision"]), (0, exp, ev["task_id"]))
         for e in tx.inc(task["id"], "part_of") if task else []:
             exp = task_design(tx, e["id"])
             if exp:
-                out.append(f"sealed design {exp['id']}@{exp['revision']} at "
-                           f"{(exp.get('design_commit') or '-')[:12]}: {_clip(exp['question'], 160, 'rl show ' + e['id'])}")
-        return out
+                found.setdefault((exp["id"], exp["revision"]), (1 if exp.get("design_commit") else 2, exp, e["id"]))
+        lines = []
+        for rank, exp, via in sorted(found.values(), key=lambda x: x[0]):
+            question = _clip(exp["question"], 160, "rl show " + via)
+            lines.append(f"sealed design {exp['id']}@{exp['revision']} at {exp['design_commit'][:12]}: {question}"
+                         if exp.get("design_commit") else
+                         f"design (not dispatched) {exp['id']}@{exp['revision']}: {question}")
+        return [Block(mat, lines, KEEP, f"rl show {task['id'] if task else d['id']}", fold=True)] if lines else []
 
     def basis() -> list[Block]:
         from .research import broken_basis
@@ -966,14 +1057,14 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
 
     def findings() -> list[Block]:
         every = r.get("findings") or []
-        mark = lambda f: (f"F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:200]}"  # noqa: E731
+        mark = lambda f: (f"{r['id']}#F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:200]}"  # noqa: E731
                           + (f" — {f['status']}: the author's reason: {str((f.get('rejected') or {}).get('reason'))[:200]}"
                              if f["status"] in ("rejected", "disputed") else ""))
-        matters = open_issues(r)  # medium or high, still asking for something
+        matters = _by_severity(open_issues(r))  # medium or high, still asking for something: high first, then medium
         rest = [f for f in every if f not in matters]
         out = [Block("Findings so far", [mark(f) for f in matters[:THIS_KEPT]], KEEP, f"rl show {r['id']}", fold=True),
                Block("Findings so far", [mark(f) for f in matters[THIS_KEPT:]] + [mark(f) for f in rest], USEFUL,
-                     f"rl show {r['id']}")]
+                     f"rl show {r['id']}", from_end=True)]
         if any(f["status"] == "rejected" for f in every):
             out.append(Block("Findings so far", ["a rejected finding you close is withdrawn (you accept the reason); one "
                                                  "you keep is disputed"], KEEP))
@@ -991,7 +1082,8 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                    *_safe(mat, "rl show DOC-x", brief_text)]
     elif kind == "conclusion":
         ref = f"rl show {r.get('target_id')}"
-        blocks += [*_safe(mat, ref, conclusion_core, KEEP), *_safe(mat, ref, basis),
+        blocks += [*_safe(mat, ref, conclusion_core, KEEP), *_safe(mat, ref, conclusion_experiments),
+                   *_safe(mat, ref, basis),
                    *_safe(mat, where, earlier_conclusion), *_safe(mat, ref, conclusion_useful)]
     elif kind == "tree":  # older records only
         blocks += _safe(mat, "rl tree", lambda: tree_lines(tx))

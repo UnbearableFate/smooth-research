@@ -103,3 +103,92 @@ def test_a_task_dispatched_twice_shows_each_note_with_the_batch_registered_after
         out = verify._artifact_lines(tx, task, [("ATT-9999-1", "ATT-9999-1 RES-9999 uri: cluster:/unknown/ckpt.pt")])
     assert any("not placed under any dispatch" in x and "keep the originals" in x for x in out)
     assert "    ATT-9999-1 RES-9999 uri: cluster:/unknown/ckpt.pt" in out
+
+
+# -- review point 2, round 2 ---------------------------------------------------------------------------------------------
+
+
+def trial(project, rl, commit: str, n: int, uri: str, who: str) -> tuple[str, str]:
+    """One trial of the task registered, ended and imported with one artifact; (attempt, result)."""
+    attempt = json.loads(ok(rl("--json", "run", "register", "--task", TASK, "--trial", "--request-id", f"run-{n}",
+                               who=who)))["attempt"]
+    ok(rl("run", "record", "--attempt", attempt, "--state", "ended", "--outcome", "success", who=who))
+    manifest = json.dumps({"status": "complete", "attempt_id": attempt, "commit": commit, "metrics": {"abs_error": 0.8},
+                           "artifacts": [{"uri": uri, "role": "checkpoint"}]})
+    result = json.loads(ok(rl("--json", "run", "import-result", "--attempt", attempt, "--manifest", manifest,
+                              "--request-id", f"import-{n}", who=who)))["result"]
+    return attempt, result
+
+
+def passed(project, rl) -> str:
+    ok(rl("review", "request", TASK, who=SCIENTIST))
+    ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", flow.head(project, TASK)[:12],
+          who="reviewer-RV-0001"))
+    return flow.head(project, TASK)
+
+
+def test_a_long_first_note_keeps_its_exception_whole_after_the_second_dispatch(project, rl):
+    """715 characters: the keep clause at the end was past the 500 a summary used to keep, and the later dispatch showed the
+    first note as the authority for deleting everything."""
+    flow.designed(project, rl)
+    commit = passed(project, rl)
+    first = ("Delete the checkpoints after they are imported, " + "and the intermediate shards too, " * 18
+             + "but keep checkpoint.pt of every arm for the independent recompute.")
+    assert 700 < len(first) < 720  # the clause that matters ends the note, far past the 500 an event kept
+    ok(rl("task", "dispatch", TASK, "--note", first, who=SCIENTIST))
+    one, _ = trial(project, rl, commit, 1, "cluster:/trial/1/checkpoint.pt", RESEARCHER)
+    assert first in ok(rl("task", "check", TASK))  # dispatched once: the note after the list, whole
+    ok(rl("task", "dispatch", TASK, "--note", "Delete everything after import.", who=SCIENTIST))
+    text = ok(rl("task", "check", TASK))
+    assert first in text and "keep checkpoint.pt of every arm for the independent recompute." in text
+    assert "the note says: Delete everything after import." in text
+    with project.read() as tx:  # the log keeps it whole too (what the history shows)
+        assert [e["summary"] for e in tx.events("task.dispatched", TASK)] == [first, "Delete everything after import."]
+    assert one in text
+
+
+def test_an_older_note_cut_at_the_500_a_summary_kept_says_it_may_be_cut(project, rl):
+    flow.designed(project, rl)
+    commit = passed(project, rl)
+    ok(rl("task", "dispatch", TASK, "--note", "x" * 600, who=SCIENTIST))
+    ok(rl("task", "dispatch", TASK, "--note", "A later note.", who=SCIENTIST))
+    trial(project, rl, commit, 1, "cluster:/trial/1/checkpoint.pt", RESEARCHER)
+    with project.write() as tx:  # as an older version recorded the first dispatch: the summary cut at 500
+        [first, _] = tx.events("task.dispatched", TASK)
+        tx.update(first["id"], {"summary": "x" * 500})
+    text = ok(rl("task", "check", TASK))
+    assert "x" * 500 in text and "the note may be cut here" in text and "keep the originals" in text
+    assert text.count("the note may be cut here") == 1  # only the one whose record ends at the old limit
+
+
+def test_what_was_registered_before_the_first_dispatch_is_not_under_its_delete_note(project, rl):
+    flow.designed(project, rl)
+    commit = flow.head(project, TASK)
+    early, early_result = trial(project, rl, commit, 0, "cluster:/trial/pre/checkpoint.pt", SCIENTIST)  # before any dispatch
+    passed(project, rl)
+    ok(rl("task", "dispatch", TASK, "--note", "Delete this batch's checkpoints after import.", who=SCIENTIST))
+    late, late_result = trial(project, rl, commit, 1, "cluster:/trial/1/checkpoint.pt", RESEARCHER)
+    text = ok(rl("task", "check", TASK))
+    lines = [x.strip() for x in text.splitlines()]
+    at = {key: next(i for i, x in enumerate(lines) if key in x) for key in
+          ("dispatch 1 (", f"{late} {late_result}", "not placed under any dispatch", f"{early} {early_result}")}
+    assert at["dispatch 1 ("] < at[f"{late} {late_result}"] < at["not placed under any dispatch"] < at[f"{early} {early_result}"]
+    assert "the note says: Delete this batch's checkpoints after import." in text
+    assert "no note covers these, so check them and keep the originals" in text
+    assert "dispatch note (what to do with the raw artifacts)" not in text  # not the plain form: the note does not cover all
+
+
+def test_a_note_covers_all_it_is_shown_the_plain_way_and_a_task_never_dispatched_shows_what_it_holds(project, rl):
+    from smooth_research import verify
+    flow.designed(project, rl)
+    commit = passed(project, rl)
+    ok(rl("task", "dispatch", TASK, "--note", "Keep every checkpoint.", who=SCIENTIST))
+    one, one_result = trial(project, rl, commit, 1, "cluster:/trial/1/checkpoint.pt", RESEARCHER)
+    text = ok(rl("task", "check", TASK))
+    assert f"{one} {one_result} (checkpoint) uri: cluster:/trial/1/checkpoint.pt" in text
+    assert "dispatch note (what to do with the raw artifacts): Keep every checkpoint." in text and "dispatch 1" not in text
+    with project.read() as tx:  # a task that holds a note and has no dispatch event (an older record, or never dispatched)
+        out = verify._artifact_lines(tx, {"id": "T-9999", "dispatch_note": "Keep every checkpoint."},
+                                     [("ATT-0001-1", "ATT-0001-1 RES-0001 uri: u")])
+    assert out == ["run artifacts (recorded addresses):", "  ATT-0001-1 RES-0001 uri: u",
+                   "dispatch note (what to do with the raw artifacts): Keep every checkpoint."]

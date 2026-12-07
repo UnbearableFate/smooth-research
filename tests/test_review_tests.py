@@ -222,3 +222,136 @@ def test_the_reviewer_is_not_asked_to_check_counts_written_in_the_request():
     assert "counts in the review request" not in text and "write the counts into" not in text
     assert "test records in your pack" in text
     assert tasks.LOG_TAIL <= 400  # the same bound as the output tail a test record keeps
+
+
+# -- review point 2, round 2 ---------------------------------------------------------------------------------------------
+
+
+def test_a_log_named_through_a_directory_link_is_the_file_the_file_system_reads(project, rl, monkeypatch):
+    """`current -> 001/work`: `current/../job.log` is 001/job.log (the link is followed, then `..`), not ./job.log."""
+    flow.designed(project, rl)
+    job_mode(project)
+    base = project.project.root / "scratch"
+    (base / "001" / "work").mkdir(parents=True)
+    (base / "001" / "job.log").write_text("2 passed, 579 deselected\n")
+    (base / "job.log").write_text("wrong file, what the path names when the link is ignored: 999 passed\n")
+    os.symlink("001/work", base / "current")
+    monkeypatch.chdir(base)
+    att = job(rl, "t1", "current/../job.log")
+    monkeypatch.chdir(project.project.root)
+    real = os.path.realpath(base / "001" / "job.log")
+    with project.read() as tx:
+        [record] = [t for t in tx.require("T-0002")["tests"] if t.get("attempt") == att]
+    assert record["detail"] == f"job {att}, log {real}" and record["log_state"] == "read"  # the record names that file
+    assert "2 passed, 579 deselected" in record["log_tail"] and "999" not in record["log_tail"]  # and it was read
+    ok(rl("review", "request", "T-0002", who=S))
+    tests = material(rl)
+    assert f"test job {att}, log {real}, as it ended when recorded: …2 passed, 579 deselected" in tests
+    assert "999 passed" not in tests
+
+
+def test_a_log_of_only_blanks_is_no_log_and_the_result_is_still_recorded(project, rl):
+    flow.designed(project, rl)
+    job_mode(project)
+    att = job(rl, "t1", "   ")  # no TypeError, no lost result
+    with project.read() as tx:
+        [record] = [t for t in tx.require("T-0002")["tests"] if t.get("attempt") == att]
+    assert record["detail"] == f"job {att}, log not given" and "log_state" not in record and "log_tail" not in record
+    ok(rl("review", "request", "T-0002", who=S))
+    assert f"test job {att}: no log was given" in material(rl)
+
+
+def test_the_test_state_text_names_the_time_of_day_not_who_and_when_twice():
+    record = {"outcome": "pass", "at": "2026-12-07T11:36:12Z", "by": "scientist-H1"}
+    state = tasks.TestState("pass", record, "c" * 40)
+    assert state.text() == f"tested pass at 11:36 by scientist-H1 ({'c' * 12})"
+    assert state.settled_text() == f"passed at 11:36 by scientist-H1 at {'c' * 12}"
+
+
+def test_a_local_tests_output_that_looks_like_a_job_detail_is_shown_as_output(project, rl):
+    """Only a record with an attempt is a test job's: the one line a local test printed is that test's output."""
+    flow.designed(project, rl)
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", "echo 'job ATT-0099-1, log /nowhere/x.log'", who=S))
+    ok(rl("task", "test", "T-0002", who=S))
+    ok(rl("review", "request", "T-0002", who=S))
+    tests = material(rl)
+    assert "output: job ATT-0099-1, log /nowhere/x.log" in tests
+    assert "test job" not in tests and "not readable when the result was recorded" not in tests
+
+
+def prep(project, rl, check: str) -> str:
+    """The scientist's preparation task T-0002 with done check `check`, one commit, tested; returns the commit."""
+    flow.approved(project, rl)
+    ok(rl("task", "create", "--kind", "prep", "--title", "p", "--requirement", "r", "--done-check", check, who=S))
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    wt = flow.worktree(project, "T-0002")
+    (wt / "f.txt").write_text("x\n")
+    flow.git(wt, "add", "-A")
+    flow.git(wt, "commit", "-qm", "work")
+    ok(rl("task", "test", "T-0002", who=S))
+    return flow.head(project, "T-0002")[:12]
+
+
+def test_a_preparation_tasks_changed_done_check_is_not_the_command_the_old_pass_counted(project, rl):
+    """The design key of a preparation task is always none: the command tells its tests apart at one commit."""
+    commit = prep(project, rl, COUNTS)
+    ok(rl("task", "set", "T-0002", "--done-check", "echo '581 passed'", who=S))  # the code did not change
+    code, out, err = rl("--json", "review", "request", "T-0002", who=S)
+    assert code == 0, err
+    asked = json.loads(out)
+    assert any(f"no test is recorded at {commit}" in w and "another design or command" in w and "none of this design's" in w
+               for w in asked["warnings"]), asked["warnings"]
+    tests = material(rl)
+    assert ": none of this design; what there is follows as background, marked" in tests
+    assert "[another command: not the one this review counts] pass:" in tests and "\ntest pass:" not in tests
+    with project.read() as tx:
+        assert tx.require("RV-0001")["passes"][-1]["command"] == "echo '581 passed'"  # what the pass counts
+    ok(rl("task", "test", "T-0002", who=S))  # the new command, run at the same commit
+    tests = material(rl)
+    assert "test pass: echo '581 passed'" in tests and "output: 581 passed" in tests
+    assert "[another command: not the one this review counts] pass: " + COUNTS in tests.replace("\n", " ")
+
+
+def test_the_pack_goes_by_the_command_the_pass_was_asked_for_and_a_changed_one_moves_the_waiting_review(project, rl):
+    commit = prep(project, rl, COUNTS)
+    ok(rl("review", "request", "T-0002", who=S))
+    assert "test pass: " + COUNTS in material(rl)  # the pass counts COUNTS
+    ok(rl("task", "set", "T-0002", "--done-check", "echo '581 passed'", who=S))  # while the review waits
+    assert "test pass: " + COUNTS in material(rl)  # still the command the round was asked about
+    code, out, err = rl("--json", "review", "request", "T-0002", "--recheck-of", "RV-0001", who=S)
+    assert code == 0, err
+    asked = json.loads(out)
+    assert asked["id"] == "RV-0001" and "already waits" not in asked["summary"]  # the same commit, another command: moved
+    assert any(f"no test is recorded at {commit}" in w for w in asked["warnings"])
+    with project.read() as tx:
+        assert tx.require("RV-0001")["passes"][-1]["command"] == "echo '581 passed'"
+    tests = material(rl)
+    assert "\ntest pass:" not in tests and "[another command: not the one this review counts]" in tests
+
+
+def test_a_pass_without_a_command_counts_every_command_as_before(project, rl):
+    prep(project, rl, COUNTS)
+    ok(rl("review", "request", "T-0002", who=S))
+    with project.write() as tx:  # an older pass kept no command
+        passes = [{k: v for k, v in p.items() if k != "command"} for p in tx.require("RV-0001")["passes"]]
+        tx.update("RV-0001", {"passes": passes})
+    ok(rl("task", "set", "T-0002", "--done-check", "echo '581 passed'", who=S))
+    assert "test pass: " + COUNTS in material(rl)
+
+
+def test_a_command_is_shown_as_it_runs_never_with_its_lines_joined(project, rl):
+    """A first line that is a comment: joined with the second it would turn the whole into a comment."""
+    flow.designed(project, rl)
+    command = f"# Run the validation subset\n{COUNTS}"
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", command, who=S))
+    ok(rl("task", "test", "T-0002", who=S))  # it ran, and printed the counts
+    ok(rl("review", "request", "T-0002", who=S))
+    tests = material(rl)
+    shown = json.dumps(command)
+    assert shown in tests and f"test pass: {shown}" in tests  # quoted, the line break an escape: copyable as it is
+    assert "# Run the validation subset echo" not in tests and "output: 2 passed, 579 deselected in 0.41s" in tests
+    assert tasks.command_text("echo ok", 100) == "echo ok" and tasks.command_text("a  b\tc", 100) == "a  b\tc"  # as it is
+    long = tasks.command_text("echo " + "x" * 300, 50, "rl show T-0002")
+    assert long.startswith("echo xxxx") and "(+" in long and long.endswith("; rl show T-0002)")
+    multi = tasks.command_text("cd a\n" + "y" * 200, 40, "rl show T-0002")
+    assert multi.startswith('"cd a\\n') and "(+" in multi  # a long one that spans lines is quoted, then cut with the mark

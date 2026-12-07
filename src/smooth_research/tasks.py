@@ -524,7 +524,8 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             if checked == "unverified":
                 fl.add("source-unverified", f"{attempt} ran in {tid}'s worktree and its source check files were not "
                                             "readable when its result was recorded", {"attempt": attempt})
-            seen = log_seen(absolute_log(log)) if record and log else {}  # the log's end, as it is at this moment
+            resolved = absolute_log(log) if record else None  # the one location the record names
+            seen = log_seen(resolved) if resolved else {}  # the log's end, as it is at this moment
             tests = list(task.get("tests") or []) + [{"commit": at, "command": command, "outcome": outcome,
                                                       "at": when, "by": actor.name, "detail": detail,
                                                       "design": design, **({"attempt": attempt} if attempt else {}),
@@ -699,12 +700,13 @@ LOG_TAIL = 240  # characters of a test job's log (and of a test's output) a revi
 
 
 def absolute_log(log: str | None) -> str | None:
-    """A log location as the caller named it, made absolute against the caller's working directory (a relative name
-    means that directory's file, not the project's)."""
+    """A log location resolved the way the file system reads it, from the caller's working directory: a relative name is
+    that directory's file, not the project's, and a directory that is a link is followed before a `..` after it (an
+    absolute path with the links resolved). None for no log, a blank one too. The record and the sampling use this one."""
     if not log or not log.strip():
         return None
     import os
-    return os.path.abspath(os.path.expanduser(log.strip()))
+    return os.path.realpath(os.path.expanduser(log.strip()))
 
 
 def log_tail(project, path: str) -> str | None:
@@ -731,25 +733,40 @@ def log_seen(path: str) -> dict:
             {"log_state": "read", "log_tail": tail})
 
 
-def classify_tests(task: dict, commit: str | None, design: str | None = None) -> tuple[list[dict], list[dict], list[dict]]:
-    """The task's test records at a commit, by the design they were run for, each list in the order recorded: (those of
-    the design asked for, those of another design, those with no design recorded: older records). One reading for the
-    review request and the reviewer's pack (design 2026-12-07, 5): the pack shows the first in full and the others as
-    background that says what they are."""
+def classify_tests(task: dict, commit: str | None, design: str | None = None, command: str | None = None,
+                   ) -> tuple[list[dict], list[dict], list[dict]]:
+    """The task's test records at a commit, by what they were run for, each list in the order recorded: (those of the design
+    asked for and, when the round names the test command it counts, that command; those of another design or another
+    command; those with no design recorded: older records). One reading for the review request and the reviewer's pack
+    (design 2026-12-07, 5): the pack shows the first in full and the others as background that says what they are. The
+    command matters for a task whose design has no key (a preparation task: its done check can change at one commit);
+    a round that recorded none (an older pass) counts every command."""
     here = [t for t in task.get("tests") or [] if commit and t.get("commit") == commit]
     want = design or None
-    same = [t for t in here if "design" in t and (t["design"] or None) == want]
+    same = [t for t in here if "design" in t and (t["design"] or None) == want
+            and (command is None or t.get("command") == command)]
     return same, [t for t in here if "design" in t and t not in same], [t for t in here if "design" not in t]
 
 
-def _when(t: dict) -> str:
+def command_text(command, n: int, where: str = "") -> str:
+    """A command as it is to be read and copied: never with its white space collapsed (a first line that is a comment
+    would swallow the rest). One that spans lines is shown as a JSON string (quoted, newlines as \\n); a long one is cut
+    with a mark that says so and where the whole is."""
+    import json
+    text = str(command)
+    shown = json.dumps(text, ensure_ascii=False) if "\n" in text or "\r" in text else text
+    return shown if len(shown) <= n else shown[:n] + f"… (+{len(shown) - n} characters{'; ' + where if where else ''})"
+
+
+def _who_when(t: dict) -> str:
+    """Who recorded a test and when, for a reviewer's line (_when, above, is the time for a test state's text)."""
     return f"{t.get('by') or '?'}, {(t.get('at') or '')[:16]}"
 
 
 def _outline(t: dict, marker: str = "") -> str:
     """A test record in a line. The marker (what class of record it is) leads, outside anything that is cut."""
-    return (f"  {marker}{t['outcome']}{_source_label_of(t)}: " + _clip(t.get("command"), 100, "rl show T-x")
-            + f" · {_when(t)}")
+    return (f"  {marker}{t['outcome']}{_source_label_of(t)}: " + command_text(t.get("command"), 100, "rl show T-x")
+            + f" · {_who_when(t)}")
 
 
 def _tail_of(text: str, n: int) -> str:
@@ -757,20 +774,23 @@ def _tail_of(text: str, n: int) -> str:
 
 
 def test_record_lines(project, task: dict, commit: str | None, design: str | None = None, whole: int = 2,
-                      ) -> tuple[list[str], list[str]]:
+                      command: str | None = None, classified: tuple | None = None) -> tuple[list[str], list[str]]:
     """The test records at a commit for a reviewer (design 2026-12-07, 5.1): the latest `whole` records of the design under
     review in full (result, command, who and when, the output tail, and for a test job the end of its log as it was
     when the result was recorded, or what became of it); then, as background, the older ones of this design, those of
     another design and those with no design recorded, a line each and each marked as what it is. (the full lines, the
     background lines)."""
-    same, other, unknown = classify_tests(task, commit, design)
+    same, other, unknown = classified or classify_tests(task, commit, design, command)
     order = {id(t): n for n, t in enumerate(task.get("tests") or [])}  # the order they were recorded in
     newest = lambda records: sorted(records, key=lambda t: -order.get(id(t), 0))  # noqa: E731
     full: list[str] = []
     for t in newest(same)[:whole]:
-        full.append(f"test {t['outcome']}{_source_label_of(t)}: {_clip(t.get('command'), 160, 'rl show T-x')} · {_when(t)}")
+        full.append(f"test {t['outcome']}{_source_label_of(t)}: {command_text(t.get('command'), 160, 'rl show T-x')} · "
+                    f"{_who_when(t)}")
         detail = str(t.get("detail") or "")
-        job = re.match(r"job (\S+), log (.*)$", detail)
+        # a test job has the attempt it was recorded with (older job records too); any other record's detail is the output
+        # a local test printed, shown as it is: a line of it that looks like a job's detail is still only output
+        job = re.match(r"job (\S+), log (.*)$", detail) if t.get("attempt") else None
         if not job:
             full.append(f"  output: {_tail_of(detail, LOG_TAIL)}" if detail else "  (no output was recorded)")
             continue
@@ -793,7 +813,8 @@ def test_record_lines(project, task: dict, commit: str | None, design: str | Non
                         f"{head} (not kept when the result was recorded; empty or not readable now: look at it where "
                         "it is, or ask the author with rl discuss)")
     background = [_outline(t) for t in newest(same)[whole:]]
-    background += [_outline(t, f"[another design, {t.get('design') or 'none'}] ") for t in newest(other)]
+    background += [_outline(t, f"[another design, {t.get('design') or 'none'}] " if (t.get("design") or None) != (design or None)
+                            else "[another command: not the one this review counts] ") for t in newest(other)]
     background += [_outline(t, "[no design recorded: an older record] ") for t in newest(unknown)]
     return full, background
 
@@ -1184,7 +1205,7 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
             changes.update(design_commit=commit, sealed_design=sealed_copy(exp))
         tx.update(tid, {**changes, "dispatch_wait_on": None})
         fl.write(tx, tid)
-        tx.event("task.dispatched", tid, note or "")
+        tx.event("task.dispatched", tid, note or "", limit=None)  # the note is the authorization: kept whole
     sealed = (f"; design {commit[:12]} sealed" if commit else "") + (_manifest_note(store, tid, commit) if commit
                                                                      else "")
     if waiting:  # no session yet: rl task accept of the last prerequisite tells the researcher
