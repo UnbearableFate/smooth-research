@@ -48,8 +48,10 @@ class Block:
     cut the last lines first (a text read from its beginning), not the oldest.
 
     fold: the lines of a KEEP block that give way last, when what must be kept is over the budget by itself: first each
-    line is shortened (short: its shorter form, None for a line that goes; without one, the line cut to SHORT_LINE
-    characters, so its leading record id stays), then lines are folded into a count with their ids and the fetch command.
+    line is shortened (short: its shorter form, None for a line that goes and counts as cut, "" for a line whose text a
+    neighbour's short form already holds, so it goes without being counted; without short forms, each line cut to
+    SHORT_LINE characters, so its leading record id stays), then lines are folded into a count with their ids and the
+    fetch command. A fold block lists its most important entries first and sets from_end: the fold takes the last first.
     A KEEP block that is not fold (a card, an --at, a design commit) is never touched."""
     title: str
     lines: list[str]
@@ -71,10 +73,20 @@ def _clip(text: str, n: int, where: str = "") -> str:
     return text[:n].rstrip() + f"… (+{len(text) - n} characters{'; ' + where if where else ''})"
 
 
-def _tail_form(line: str, n: int = 80) -> str:
-    """A long indented line of output (a test's, a log's end) when there is room for little: its last n characters, where
-    a runner's summary is, not its beginning."""
-    return line if len(line) <= n + 20 else "  …" + line[-n:]
+def _record_shorts(lines: list[str]) -> list[str]:
+    """Short forms of a reviewer's test record lines, a line a record: a record's head line (result, command, who) takes the
+    end of its output (the indented lines under it, the log's end of a test job) into one line, and those lines go with it
+    (""): a record's result and the end of its output stay or fold away together, never apart."""
+    out, k = [], 0
+    while k < len(lines):
+        j = k + 1
+        while j < len(lines) and lines[j].startswith("  "):
+            j += 1
+        under = " ".join(x.strip() for x in lines[k + 1:j])
+        out.append(_short_form(lines[k]) + (f" → {'…' + under[-80:] if len(under) > 80 else under}" if under else ""))
+        out += [""] * (j - k - 1)
+        k = j
+    return out
 
 
 def _short_form(line: str) -> str:
@@ -282,7 +294,7 @@ def _fit(blocks: list[Block], budget: int) -> str:
                 if form is None:  # the line goes: counted as cut, and its record named in the note
                     dropped[i].append(line)
                     took(i, line)
-            lines[i] = [f for f in forms if f is not None]
+            lines[i] = [f for f in forms if f]  # (None went above, counted; "" is held by a neighbour's short form)
             hi[i], lo[i] = len(lines[i]), 0
             chars[i] = sum(len(x) for x in lines[i])
             settle(i)
@@ -619,34 +631,53 @@ def _stages(tx: Tx, targets: list[str]) -> tuple[list[str], list[str], list[str]
     return [_stage_row(tx, depth, k) for depth, k in own.values()], list(own), rest
 
 
-def _gate_lines(tx: Tx, exp_id: str) -> list[str]:
+def _gate_lines(tx: Tx, exp_id: str) -> tuple[list[str], list[str]]:
     """For a design review: the stage an experiment tests, with its gate, and the nearest stage before it that has a
-    verdict (its state and decision), where one does (design 2026-12-07, 2.5). The experiment tests the revision its
-    tests edge holds; only the current statement is kept, so a stage revised since says so (review point 1, finding 4)."""
-    out = []
+    verdict (its state and decision), where one does (design 2026-12-07, 2.5): the lines, and a short form for each (a stage's
+    id and its gate cut short, its prior verdict; "" where another line holds it). The experiment tests the revision its
+    tests edge holds; only the current statement is kept, so a stage revised since says so (review point 1, finding 4). Stages
+    with no stage before them that has a verdict share one line that names them (a single one keeps its own line)."""
+    entries = []  # (stage line, its short form, the prior-verdict line and its short form or None, the stage's name)
     for e in tx.out(exp_id, "tests"):
         k = tx.get(e["id"], "Hypothesis")
         if not k or k.get("kind") != STAGE:
             continue
-        line = f"tests the stage {labels.name(k)} ({k['id']}); its gate: {_clip(k['statement'], 400, 'rl show ' + k['id'])}"
+        name = f"{labels.name(k)} ({k['id']})"
+        line = f"tests the stage {name}; its gate: {_clip(k['statement'], 400, 'rl show ' + k['id'])}"
+        brief_ = f"tests the stage {name}; gate: {k['statement'][:40].rstrip()}{'…' if len(k['statement']) > 40 else ''}"
         if e.get("revision") is not None and e["revision"] != k["revision"]:
             line += (f" (the experiment was designed against {k['id']}@{e['revision']}; the gate shown is "
                      f"@{k['revision']}, changed since: rl history {k['id']})")
-        out.append(line)
+            brief_ += f" (designed against @{e['revision']}, now @{k['revision']})"
         before, found = parent_of(tx, k["id"]), None
         while before and (a := tx.require(before, "Hypothesis")).get("kind") == STAGE:
             if a["evidence_status"] != "untested":
                 found = a
                 break
             before = parent_of(tx, before)
+        verdict = None
         if found:
             last = last_final(tx, found["id"], ("verdict",))  # its state and its decision: the one finalized last
-            out.append(f"the nearest stage before it with a verdict: {labels.name(found)} ({found['id']}) "
-                       f"{(last or {}).get('evidence_status_set') or found['evidence_status']}"
-                       + (f", {last['id']}" if last else ""))
-        else:
+            state = (last or {}).get("evidence_status_set") or found["evidence_status"]
+            verdict = (f"the nearest stage before it with a verdict: {labels.name(found)} ({found['id']}) {state}"
+                       + (f", {last['id']}" if last else ""),
+                       f"prior verdict: {labels.name(found)} ({found['id']}) {state}" + (f", {last['id']}" if last else ""))
+        entries.append((line, brief_, verdict, name, k["id"]))
+    none = [x for x in entries if x[2] is None]
+    out, short = [], []
+    for line, brief_, verdict, name, _ in entries:
+        out.append(line)
+        short.append(brief_)
+        if verdict:
+            out.append(verdict[0])
+            short.append(verdict[1])
+        elif len(none) == 1:  # the stage's own line
             out.append("no stage before it has a verdict")
-    return out
+            short.append("no prior verdict")
+    if len(none) > 1:  # the same sentence for each of them: one line that names them
+        out.append("no stage before these has a verdict: " + ", ".join(x[3] for x in none))
+        short.append("no prior verdict: " + " ".join(x[4] for x in none))
+    return out, short
 
 
 def _scientist(store: Store, tx: Tx, actor: Actor) -> list[Block]:
@@ -715,7 +746,7 @@ def _scientist(store: Store, tx: Tx, actor: Actor) -> list[Block]:
             short += [_short_form(head), None, _short_form(tier_line), *[None] * len(source),
                       *[_short_form(f) for f in flags]]
         where = "rl show " + "|".join(h["id"] for h in hyps[:3]) + ("…" if len(hyps) > 3 else "")
-        return [Block("Hypothesis task card", out, KEEP, where, fold=True, short=short)]
+        return [Block("Hypothesis task card", out, KEEP, where, from_end=True, fold=True, short=short)]
     blocks = _safe("Hypothesis task card", f"rl show {t['id']}", card_head, KEEP)
     blocks += _safe("Hypothesis task card", f"rl show {t['id']}", targets)
     stages: dict[str, list[str]] = {"ids": []}  # the stages' ids, for the sections that read their decisions and tests
@@ -867,7 +898,8 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
         line = lambda r, f: f"  {r['id']}#F{f['n']} {f['category']}/{f['severity']}/{f['status']}: {f['text'][:200]}"  # noqa: E731
         kept = [line(r, f) for r, f in _by_severity(matter)]  # the open high ones first, then medium: by severity, not by round
         title = "Open review rounds and findings"
-        return [Block(title, heads, KEEP), Block(title, kept[:FINDINGS_KEPT], KEEP, "rl show RV-x", fold=True),
+        return [Block(title, heads, KEEP),
+                Block(title, kept[:FINDINGS_KEPT], KEEP, "rl show RV-x", from_end=True, fold=True),
                 Block(title, kept[FINDINGS_KEPT:] + [line(r, f) + " (a low note: you may skip it)" for r, f in notes],
                       USEFUL, "rl show RV-x", from_end=True)]
 
@@ -904,7 +936,7 @@ def _earlier_findings(left: list, what: str, close: str) -> list[Block]:
     found = [f"  {o['id']}#F{f['n']} {f['category']}/{f['severity']}: {f['text'][:200]}" for o, f in _by_severity(left)]
     head = [f"open findings of earlier rounds of {what} (close one you checked with --close '{close}'):"]
     return [Block("Material", head, KEEP),
-            Block("Material", found[:EARLIER_KEPT], KEEP, "rl show RV-x", fold=True),
+            Block("Material", found[:EARLIER_KEPT], KEEP, "rl show RV-x", from_end=True, fold=True),
             Block("Material", found[EARLIER_KEPT:], USEFUL, "rl show RV-x", from_end=True)]
 
 
@@ -949,9 +981,12 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
             out += [f"recheck: diff with `git diff {(prev or '')[:12]} {(commit or '')[:12]}`"]
         return out
 
-    def gates() -> list[str]:
+    def gates() -> list[Block]:  # one fold block: each stage's id, its gate cut short, its prior verdict
         exp = exp_of()
-        return _gate_lines(tx, exp["id"]) if exp else []
+        lines, short = _gate_lines(tx, exp["id"]) if exp else ([], [])
+        stages = [m for x in lines if x.startswith("tests the stage ") for m in re.findall(r"\((H-\d+)\)", x)[:1]]
+        fetch = "rl show " + "|".join(stages[:3]) + ("…" if len(stages) > 3 else "")
+        return [Block(mat, lines, KEEP, fetch, from_end=True, fold=True, short=short)] if lines else []
 
     def tests() -> list[Block]:
         t = tx.require(r["task_id"], "Task")
@@ -966,10 +1001,10 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
         else:
             head = (f"tests recorded at {(commit or '')[:12]}: none (the author can run rl task test {t['id']}; ask "
                     "with rl discuss)")
-        # with no room a test keeps its result line and the end of its output (where the runner's count is)
-        short = [_tail_form(line) if line.startswith("  ") else _short_form(line) for line in whole]
+        # with no room a record is one line: its result and the end of its output (where the runner's count is), newest
+        # first, so that what folds away is the oldest record and the newest result stays with its output
         return [Block(mat, [head + (f" {said}" if whole and background else "")], KEEP),
-                Block(mat, whole, KEEP, f"rl show {t['id']}", fold=True, short=short),
+                Block(mat, whole, KEEP, f"rl show {t['id']}", from_end=True, fold=True, short=_record_shorts(whole)),
                 Block(mat, background, USEFUL, f"rl show {t['id']}")]
 
     def earlier_design() -> list[Block]:
@@ -998,30 +1033,72 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
         return out
 
     def conclusion_experiments() -> list[Block]:
-        """The designs behind the draft, a block that gives way when the pack has no room: first those of the evidence the
-        draft cites (supports and challenges, then based_on), then the other sealed ones of the task, then the ones not
-        dispatched yet, said to be drafts (a design that was never sealed is no sealed design)."""
+        """The designs behind the draft, a block that gives way, its last lines first, when the pack has no room. First the
+        design each cited evidence (supports and challenges, then based_on) ran under: found through its results or
+        attempts to the run, and the experiment, revision and design commit that run saved; a task that was dispatched again
+        since has another revision now, which is not what the evidence ran under. Then the other sealed designs of the
+        task, then those not dispatched yet, said to be drafts (a design that was never sealed is no sealed design)."""
         d = tx.require(r["target_id"], "Decision")
         task = tx.get(d.get("task_id") or "")
-        found: dict[tuple, tuple[int, dict, str]] = {}  # (experiment, revision) -> (rank, design, the task it is read through)
+        found: dict[tuple, dict] = {}  # (experiment, revision) -> what is known of that design, in the order found
         cited = list(d.get("supports") or []) + list(d.get("challenges") or []) + [
             e["id"] for e in tx.out(d["id"], "based_on") if e["label"] == "Evidence"]
+        pool: list[dict] = []  # designs whose text is kept: sealed on a task of the work, or the experiment as it stands
+
+        def run_of(att_id: str | None) -> dict | None:
+            att = tx.get(att_id, "Attempt") if att_id else None
+            return tx.get(att["run_id"], "Run") if att and att.get("run_id") else None
+
         for ev_id in dict.fromkeys(cited):
-            ev = tx.get(ev_id, "Evidence")
-            exp = task_design(tx, ev["task_id"]) if ev and ev.get("task_id") else None
-            if exp:
-                found.setdefault((exp["id"], exp["revision"]), (0, exp, ev["task_id"]))
+            if not tx.get(ev_id, "Evidence"):
+                continue
+            attempts = [e["id"] for e in tx.out(ev_id, "from_attempt")] + [
+                (tx.get(e["id"], "Result") or {}).get("attempt_id") for e in tx.out(ev_id, "from_result")]
+            runs = {x["id"]: x for x in (run_of(a) for a in dict.fromkeys(attempts)) if x}
+            for run in runs.values():
+                ran = (run.get("spec") or {}).get("design") or {}
+                if not ran.get("experiment"):
+                    continue
+                entry = found.setdefault((ran["experiment"], ran.get("revision")), {
+                    "rank": 0, "commit": ran.get("design_commit"), "task": run["task_id"], "runs": [], "evidence": []})
+                entry["runs"] = list(dict.fromkeys(entry["runs"] + [run["id"]]))
+                entry["evidence"] = list(dict.fromkeys(entry["evidence"] + [ev_id]))
+                pool.append((tx.get(run["task_id"], "Task") or {}).get("sealed_design") or {})
+                pool += [p.get("design_snapshot") or {} for rv in task_rounds(tx, run["task_id"])  # what a review was shown
+                         for p in rv.get("passes") or []]
         for e in tx.inc(task["id"], "part_of") if task else []:
             exp = task_design(tx, e["id"])
             if exp:
-                found.setdefault((exp["id"], exp["revision"]), (1 if exp.get("design_commit") else 2, exp, e["id"]))
-        lines = []
-        for rank, exp, via in sorted(found.values(), key=lambda x: x[0]):
-            question = _clip(exp["question"], 160, "rl show " + via)
-            lines.append(f"sealed design {exp['id']}@{exp['revision']} at {exp['design_commit'][:12]}: {question}"
-                         if exp.get("design_commit") else
-                         f"design (not dispatched) {exp['id']}@{exp['revision']}: {question}")
-        return [Block(mat, lines, KEEP, f"rl show {task['id'] if task else d['id']}", fold=True)] if lines else []
+                pool.append(exp)
+                found.setdefault((exp["id"], exp["revision"]), {
+                    "rank": 1 if exp.get("design_commit") else 2, "commit": exp.get("design_commit"), "task": e["id"],
+                    "runs": [], "evidence": []})
+
+        def question(exp_id: str, rev) -> str | None:  # that revision's text, when it is still kept anywhere
+            for design in pool:
+                if design.get("id") == exp_id and design.get("revision") == rev and design.get("question"):
+                    return design["question"]
+            live = tx.get(exp_id, "Experiment")
+            return live["question"] if live and live.get("revision") == rev and live.get("question") else None
+
+        def listed(values: list[str], n: int = 3) -> str:
+            return ", ".join(values[:n]) + (f" +{len(values) - n} more" if len(values) > n else "")
+
+        lines, short, tasks_ = [], [], []
+        for (exp_id, rev), entry in sorted(found.items(), key=lambda kv: kv[1]["rank"]):
+            commit = (entry["commit"] or "-")[:12]
+            via = entry["task"]
+            name = (f"sealed design {exp_id}@{rev} at {commit} (run {listed(entry['runs'])} of "
+                    f"{listed(entry['evidence'])}; task {via})" if entry["rank"] == 0 else
+                    f"sealed design {exp_id}@{rev} at {commit} (task {via})" if entry["rank"] == 1 else
+                    f"design (not dispatched) {exp_id}@{rev} (task {via})")
+            text = question(exp_id, rev)
+            lines.append(f"{name}: " + (_clip(text, 160, "rl show " + via) if text else
+                                         "(that revision's question is no longer kept: read the design at the commit above)"))
+            short.append(name)
+            tasks_.append(via)
+        fetch = "rl show " + "|".join(list(dict.fromkeys(tasks_))[:3]) + ("…" if len(set(tasks_)) > 3 else "")
+        return [Block(mat, lines, KEEP, fetch, from_end=True, fold=True, short=short)] if lines else []
 
     def basis() -> list[Block]:
         from .research import broken_basis
@@ -1060,7 +1137,8 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                              if f["status"] in ("rejected", "disputed") else ""))
         matters = _by_severity(open_issues(r))  # medium or high, still asking for something: high first, then medium
         rest = [f for f in every if f not in matters]
-        out = [Block("Findings so far", [mark(f) for f in matters[:THIS_KEPT]], KEEP, f"rl show {r['id']}", fold=True),
+        out = [Block("Findings so far", [mark(f) for f in matters[:THIS_KEPT]], KEEP, f"rl show {r['id']}",
+                     from_end=True, fold=True),
                Block("Findings so far", [mark(f) for f in matters[THIS_KEPT:]] + [mark(f) for f in rest], USEFUL,
                      f"rl show {r['id']}", from_end=True)]
         if any(f["status"] == "rejected" for f in every):
@@ -1075,7 +1153,7 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
     blocks = [*_safe("Review card", f"rl show {r['id']}", card_lines, KEEP)]
     if kind == "design":
         task_ref = f"rl show {r.get('task_id')}"
-        blocks += [*_safe(mat, where, design_core, KEEP), *_safe(mat, where, gates, KEEP),
+        blocks += [*_safe(mat, where, design_core, KEEP), *_safe(mat, where, gates),
                    *_safe(mat, task_ref, tests), *_safe(mat, where, earlier_design),
                    *_safe(mat, "rl show DOC-x", brief_text)]
     elif kind == "conclusion":

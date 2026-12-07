@@ -464,7 +464,9 @@ def _design_target(store: Store, tx: Tx, target: str, warnings: list[str], seen:
     if exp:
         entry.update(design=design_key(exp), design_snapshot=sealed_copy(exp))
     from .tasks import classify_tests, test_record_lines, test_target
-    entry["command"] = test_target(tx, task)[0]  # what the pass counts as its test: a preparation task's done check can change
+    # what the pass counts as its test: from the same snapshot as the design key (the semantic tests of the design under
+    # review: the task's last dispatch may be of an older revision), or a preparation task's done check
+    entry["command"] = exp.get("semantic_tests") if exp else test_target(tx, task)[0]
     classified = classify_tests(task, commit, entry.get("design"), entry["command"])
     same, other, unknown = classified
     if not same:  # the reviewer's pack shows what was tested at this commit: say so when that is nothing of this design

@@ -355,3 +355,72 @@ def test_a_command_is_shown_as_it_runs_never_with_its_lines_joined(project, rl):
     assert long.startswith("echo xxxx") and "(+" in long and long.endswith("; rl show T-0002)")
     multi = tasks.command_text("cd a\n" + "y" * 200, 40, "rl show T-0002")
     assert multi.startswith('"cd a\\n') and "(+" in multi  # a long one that spans lines is quoted, then cut with the mark
+
+
+# -- review point 2, round 3 ---------------------------------------------------------------------------------------------
+
+
+def test_a_log_is_resolved_once_and_the_record_names_the_file_it_was_read_from(project, rl, monkeypatch, tmp_path):
+    """A link swapped between two resolutions gave the path of one job and the text of the next: one resolution now."""
+    flow.designed(project, rl)
+    job_mode(project)
+    base = project.project.root / "scratch"
+    for n in (1, 2):
+        (base / f"00{n}").mkdir(parents=True)
+        (base / f"00{n}" / "job.log").write_text(f"00{n} results\n")
+    os.symlink("001", base / "current")
+    monkeypatch.chdir(base)
+    real = tasks.absolute_log
+    calls = []
+
+    def swapping(log):  # the next job replaces the link right after the path was resolved
+        calls.append(log)
+        found = real(log)
+        if len(calls) == 1:
+            os.unlink(base / "current")
+            os.symlink("002", base / "current")
+        return found
+    monkeypatch.setattr(tasks, "absolute_log", swapping)
+    att = job(rl, "t1", "current/job.log")
+    assert calls == ["current/job.log"]  # one resolution of the argument
+    monkeypatch.chdir(project.project.root)
+    with project.read() as tx:
+        [record] = [t for t in tx.require("T-0002")["tests"] if t.get("attempt") == att]
+    stored = record["detail"].split(", log ")[1]
+    assert stored == os.path.realpath(base / "001" / "job.log")
+    assert record["log_state"] == "read" and "001 results" in record["log_tail"] and "002" not in record["log_tail"]
+
+
+def test_a_log_whose_directory_is_missing_before_a_dotdot_is_not_the_neighbours_file(project, rl, monkeypatch):
+    """`002/missing/../job.log` cannot be opened; the default `realpath` would have made it 002/job.log."""
+    flow.designed(project, rl)
+    job_mode(project)
+    base = project.project.root / "scratch"
+    (base / "002").mkdir(parents=True)
+    (base / "002" / "job.log").write_text("002 results\n")
+    monkeypatch.chdir(base)
+    att = job(rl, "t1", "002/missing/../job.log")  # the result is recorded all the same
+    monkeypatch.chdir(project.project.root)
+    with project.read() as tx:
+        [record] = [t for t in tx.require("T-0002")["tests"] if t.get("attempt") == att]
+    assert record["detail"] == f"job {att}, log {base}/002/missing/../job.log"  # as written, from the working directory
+    assert record["log_state"] == "unreadable" and "log_tail" not in record  # not 002's text
+    ok(rl("review", "request", "T-0002", who=S))
+    assert f"log {base}/002/missing/../job.log: not readable when the result was recorded" in material(rl)
+    assert tasks.absolute_log("   ") is None and tasks.absolute_log(None) is None
+
+
+def test_a_review_asked_after_a_changed_design_counts_the_command_of_that_design_not_the_last_dispatchs(project, rl):
+    """Dispatched at revision 1, the tests changed to a new command, the review asked, the task dispatched again at the same
+    commit and tested: the waiting review counts that test (it was listed as of another command before)."""
+    flow.dispatched(project, rl)
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", "echo VALIDATE_V2", "--reason", "validate the new subset", who=S))
+    ok(rl("review", "request", "T-0002", who=S))
+    with project.read() as tx:
+        asked = tx.require("RV-0002")["passes"][-1]
+    assert asked["command"] == "echo VALIDATE_V2" and asked["design_snapshot"]["semantic_tests"] == "echo VALIDATE_V2"
+    ok(rl("task", "dispatch", "T-0002", "--note", "again, the same commit", who=S))  # sealed at revision 2
+    ok(rl("task", "test", "T-0002", who=S))  # ran the new command
+    tests = material(rl, who="reviewer-RV-0002")
+    assert "semantic tests: echo VALIDATE_V2" in tests
+    assert "test pass: echo VALIDATE_V2" in tests and "another command" not in tests

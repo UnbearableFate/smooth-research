@@ -422,7 +422,8 @@ def _check_env(store: Store) -> dict:
 
 def _tested_by_job(store: Store, tid: str, record: str, attempt: str | None, commit: str | None,
                    log: str | None) -> tuple:
-    """(command, commit, design, passed, detail, source check, time) of a test job whose outcome is recorded."""
+    """(command, commit, design, passed, detail, source check, time) of a test job whose outcome is recorded. `log` is the
+    location already resolved by absolute_log (once, by the caller): the detail names that string."""
     if record not in ("pass", "fail") or not attempt:
         raise RLError("INVALID", "--record pass|fail with --attempt <the attempt of the test job>")
     register = (f"rl run register --task {tid} --request-id <new id> --purpose design-test --minutes N "
@@ -436,7 +437,6 @@ def _tested_by_job(store: Store, tid: str, record: str, attempt: str | None, com
     if commit and gitops.rev(store.project, commit) != run["code_commit"]:
         raise RLError("INVALID", f"{attempt} tested {run['code_commit'][:12]}, not {commit[:12]}")
     command, at, design = ran["command"], run["code_commit"], ran.get("design")
-    log = absolute_log(log)  # the file the caller named, from where the caller is: stored as that
     checked = source_check(att, store.project.root)
     # results are ordered by when the job ended as observed (the executor's time), else when rl heard of it
     when = att.get("last_trusted_at") if att.get("execution_state") == "ended" else None
@@ -495,8 +495,9 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
                                  f"job: rl run register --task {tid} --request-id <new id> --purpose design-test "
                                  f"--commit {commit} --minutes N [--resource R]; rl compute steps --attempt ATT "
                                  f"stages that commit; then rl task test {tid} --record pass|fail --attempt ATT")
+    resolved = absolute_log(log) if record else None  # resolved once: the record and the sampling below use this string
     if record:
-        command, at, design, ok, detail, checked, when = _tested_by_job(store, tid, record, attempt, commit, log)
+        command, at, design, ok, detail, checked, when = _tested_by_job(store, tid, record, attempt, commit, resolved)
     else:
         command, at, design, ok, detail, checked, when = _tested_here(store, tid, warnings)
     tip = gitops.mainline_tip(store.project)  # a result at the mainline's tip counts for a merge check (1.3)
@@ -524,8 +525,7 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             if checked == "unverified":
                 fl.add("source-unverified", f"{attempt} ran in {tid}'s worktree and its source check files were not "
                                             "readable when its result was recorded", {"attempt": attempt})
-            resolved = absolute_log(log) if record else None  # the one location the record names
-            seen = log_seen(resolved) if resolved else {}  # the log's end, as it is at this moment
+            seen = log_seen(resolved) if resolved else {}  # the end of the file the detail names, as it is at this moment
             tests = list(task.get("tests") or []) + [{"commit": at, "command": command, "outcome": outcome,
                                                       "at": when, "by": actor.name, "detail": detail,
                                                       "design": design, **({"attempt": attempt} if attempt else {}),
@@ -700,13 +700,21 @@ LOG_TAIL = 240  # characters of a test job's log (and of a test's output) a revi
 
 
 def absolute_log(log: str | None) -> str | None:
-    """A log location resolved the way the file system reads it, from the caller's working directory: a relative name is
-    that directory's file, not the project's, and a directory that is a link is followed before a `..` after it (an
-    absolute path with the links resolved). None for no log, a blank one too. The record and the sampling use this one."""
+    """A log location resolved once, the way the file system reads it, from the caller's working directory: a relative name
+    is that directory's file, not the project's, and a directory that is a link is followed before a `..` after it (an
+    absolute path with the links resolved). Resolution is strict: a path the file system cannot resolve (a directory that
+    is not there before a `..`, a file that is not there) is kept as the caller wrote it, made absolute from the working
+    directory and not normalized (`002/missing/../job.log` is not `002/job.log`); reading it then fails and the record
+    says the log was not readable. None for no log, a blank one too. The record's path and the sampling use this one
+    string."""
     if not log or not log.strip():
         return None
     import os
-    return os.path.realpath(os.path.expanduser(log.strip()))
+    path = os.path.expanduser(log.strip())
+    try:
+        return os.path.realpath(path, strict=True)
+    except (OSError, ValueError):
+        return os.path.join(os.getcwd(), path)
 
 
 def log_tail(project, path: str) -> str | None:

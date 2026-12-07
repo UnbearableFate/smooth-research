@@ -145,6 +145,7 @@ def test_a_long_first_note_keeps_its_exception_whole_after_the_second_dispatch(p
     with project.read() as tx:  # the log keeps it whole too (what the history shows)
         assert [e["summary"] for e in tx.events("task.dispatched", TASK)] == [first, "Delete everything after import."]
     assert one in text
+    assert first in ok(rl("history", TASK))  # the command that lists every dispatch note (rl show T-x does not)
 
 
 def test_an_older_note_cut_at_the_500_a_summary_kept_says_it_may_be_cut(project, rl):

@@ -673,7 +673,7 @@ def test_a_test_output_keeps_its_end_when_the_pack_has_no_room_and_a_dropped_lin
     assert "collecting " + "x" * 300 not in squeezed
     tightest = material_at(700)  # a record is folded away: counted, with where to read it
     assert tightest.count("test pass:") == 1 and tightest.count("| 2 passed, 579 deselected in 0.41s") == 1
-    assert "(cut 2 lines; rl show T-0002)" in tightest
+    assert "(cut 1 line; rl show T-0002)" in tightest  # a record is one line when shortened
 
 
 def findings_of(counts: dict[str, int], words: int = 10) -> list[dict]:
@@ -766,3 +766,201 @@ def test_a_cut_design_brief_names_the_version_the_round_was_asked_for_and_its_co
     assert code == 0, err
     assert "Evaluate on the held-out set." in out and "training set" not in out
     assert pack.ID.fullmatch("DOC-0004@1") and pack.ID.search("see DOC-0004@12 now")[0] == "DOC-0004@12"
+
+
+# -- review point 2, round 3 ---------------------------------------------------------------------------------------------
+
+
+def squeezed(rl, who: str, monkeypatch, full: int, slack: int) -> str:
+    """The pack of `who` with its cap `slack` characters under the roomy pack's length (the cap is held where it can be)."""
+    monkeypatch.setitem(pack.CAPS, who.split("-")[0], full - slack)
+    return ok(rl("pack", who=who))
+
+
+def section(text: str, title: str) -> str:
+    return text.split(f"## {title}")[1].split("\n## ")[0] if f"## {title}" in text else ""
+
+
+def test_when_tests_fold_the_newest_result_is_the_last_to_go_and_stays_with_its_output(project, rl, monkeypatch, tmp_path):
+    """A pass, then a fail of the same command at the same commit: with no room the old pass goes, never the fail or its output."""
+    flow.designed(project, rl)
+    flag = tmp_path / "broken"
+    command = f"test -f {flag} && {{ echo 'collecting'; echo '1 failed calibration'; exit 1; }}; echo '2 passed calibration'"
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", command, who=S))
+    ok(rl("task", "test", "T-0002", who=S))  # passes
+    flag.write_text("x")
+    rl("task", "test", "T-0002", who=S)  # fails: recorded all the same
+    ok(rl("review", "request", "T-0002", who=S))
+    full = len(ok(rl("pack", who=RV)))
+    states = []
+    for slack in range(0, 2400, 60):
+        records = section(squeezed(rl, RV, monkeypatch, full, slack), "Material")
+        states.append((slack, "test pass:" in records, "test fail:" in records))
+        if "test pass:" in records:
+            assert "test fail:" in records, slack  # the older pass is never alone
+        if "test fail:" in records:
+            newest = records[records.index("test fail:"):].split("test pass:")[0]  # the fail's record: newest first
+            assert "1 failed calibration" in newest, slack  # its result and its output are one record: they stay together
+    assert any(fail and not passed for _, passed, fail in states), states  # and there is room where only the fail stays
+    assert any(passed and fail for _, passed, fail in states)
+
+
+def test_when_findings_fold_the_one_high_finding_is_the_last_to_go(project, rl, monkeypatch):
+    medium, low = 5, 10
+    flow.designed(project, rl)
+    ok(rl("review", "request", "T-0002", who=S))
+    found = findings_of({"medium": medium, "high": 1, "low": low}, words=8)  # F6 is the only high one
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", flow.head(project, "T-0002")[:12], "--findings",
+          json.dumps(found), who="reviewer-RV-0001"))
+    ok(rl("review", "request", "T-0002", "--recheck-of", "RV-0001", who=S))
+    full = len(ok(rl("pack", who="reviewer-RV-0001")))
+    kept = []
+    for slack in range(0, 5000, 100):
+        text = squeezed(rl, "reviewer-RV-0001", monkeypatch, full, slack)
+        so_far = section(text, "Findings so far")
+        shown = {int(n) for n in re.findall(r"RV-0001#F(\d+) method/(?:medium|high)/", so_far)}
+        kept.append(shown)
+        if shown:
+            assert medium + 1 in shown, (slack, shown)  # whatever is kept, the one high finding is
+    assert any(shown == {medium + 1} for shown in kept), kept  # there is room where the high one is all that stays
+    researcher_cut = None
+    ok(rl("task", "dispatch", "T-0002", "--note", "x", who=S))
+    full = len(ok(rl("pack", who=R)))
+    for slack in range(0, 5000, 100):
+        text = squeezed(rl, R, monkeypatch, full, slack)
+        shown = {int(n) for n in re.findall(r"RV-0001#F(\d+) method/(?:medium|high)/", section(text, "Open review rounds and findings"))}
+        if shown:
+            assert medium + 1 in shown, (slack, shown)
+        researcher_cut = researcher_cut or (len(shown) < 5 and shown)
+    assert researcher_cut, "the researcher's findings were never folded: the sweep did not reach them"
+
+
+def test_cited_evidence_is_shown_with_the_design_it_ran_under_not_the_one_the_task_was_dispatched_with_since(project, rl):
+    """EV-0001 ran under E-0001@1; the task was dispatched again at revision 2 with another question: the evidence's design
+    is revision 1 (the run saved it), and revision 2's question is not hung on it."""
+    flow.dispatched(project, rl)
+    r = "researcher-T-0002"
+    res = [flow.run_arm(project, rl, "single"), flow.run_arm(project, rl, "mean3")]
+    ok(rl("evidence", "add", "--task", "T-0002", "--summary", "mean3 error lower", "--level", "diagnostic",
+          "--results", ",".join(res), who=r))
+    with project.read() as tx:
+        first = tx.require("T-0002")["sealed_design"]
+    ok(rl("experiment", "set", "E-0001", "--question", "Does the second revision hold on the other split?",
+          "--semantic-tests", "cd src/avg && python3 test_sim.py", "--reason", "another question", who=S))
+    wt = flow.worktree(project, "T-0002")
+    (wt / "research" / "work" / "T-0002" / "n.txt").write_text("x\n")
+    flow.git(wt, "add", "-A")
+    flow.git(wt, "commit", "-qm", "revision 2")
+    ok(rl("task", "test", "T-0002", who=r))
+    ok(rl("review", "request", "T-0002", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", flow.head(project, "T-0002")[:12],
+          who="reviewer-RV-0002"))
+    ok(rl("task", "dispatch", "T-0002", "--note", "again, revision 2", who=S))
+    with project.read() as tx:
+        assert tx.require("T-0002")["sealed_design"]["revision"] == 2 and first["revision"] == 1
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "mean3 lowers the error (EV-0001)", "--limitations", "one seed", who=r))
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "simulated both arms", "--means", "averaging helps here", who=S))
+    ok(rl("review", "request", "D-0003", who=S))
+    material = section(ok(rl("pack", who="reviewer-RV-0003")), "Material")
+    ev_line = next(x for x in material.splitlines() if "run RUN-" in x and "EV-0001" in x)
+    assert ev_line.startswith(f"sealed design E-0001@1 at {first['design_commit'][:12]} (run ")
+    assert "Does the second revision hold" not in ev_line  # revision 2's question is not hung on revision 1's evidence
+    assert "is mean3 better?" in ev_line  # revision 1's own, which the review of it was shown, is
+    with project.write() as tx:  # when no copy of that revision's text is kept anywhere, the line says so and names the run
+        for rv in ("RV-0001", "RV-0002"):
+            tx.update(rv, {"passes": [{**p, "design_snapshot": None} for p in tx.require(rv)["passes"]]})
+    gone = next(x for x in section(ok(rl("pack", who="reviewer-RV-0003")), "Material").splitlines() if "run RUN-" in x)
+    assert "question is no longer kept" in gone and "is mean3 better?" not in gone and "Does the second" not in gone
+    second = next(x for x in material.splitlines() if x.startswith("sealed design E-0001@2 at "))
+    assert "Does the second revision hold" in second and "run " not in second  # the task's other design: background
+    assert material.index(ev_line) < material.index(second)
+
+
+def test_when_designs_fold_the_one_the_draft_cites_is_the_last_to_go_and_the_command_reads_its_task(project, rl, monkeypatch):
+    """The draft cites EV-0001 (E-0001@1, task T-0002); 53 designs of the route are not dispatched. Folding takes the drafts
+    from their end; the cited design stays, and a cut names the designs it took and a command that reads a task."""
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "simulated both arms", "--means", "averaging helps here", who=S))
+    for n in range(2, 55):
+        ok(rl("experiment", "add", "--title", f"Follow-up {n}", "--question", f"is follow-up {n} better? " + "and by how much "
+              * 8, "--hypotheses", "H-0001", "--motivated-by", "D-0002", who=S))
+        ok(rl("task", "create", "--kind", "execute", "--title", f"Run {n}", "--experiment", f"E-{n:04d}", "--estimate",
+              "0.01 cpu·h", who=S))
+    ok(rl("review", "request", "D-0003", who=S))
+    full = len(ok(rl("pack", who="reviewer-RV-0002")))
+    folded = None
+    for slack in range(0, 6000, 150):
+        material = section(squeezed(rl, "reviewer-RV-0002", monkeypatch, full, slack), "Material")
+        drafts = re.findall(r"design \(not dispatched\) (E-\d+)@1", material)
+        if drafts:
+            assert "sealed design E-0001@1 at " in material, (slack, len(drafts))  # a draft is never kept over the cited one
+        if "sealed design E-0001@1 at " in material and len(drafts) < 53:
+            folded = folded or (material, len(drafts))
+    assert folded, "no cap in the sweep folded the drafts while the cited design stayed"
+    material, shown = folded
+    note = next(c for c in cuts(material) if c[2].startswith("rl show T-0002"))  # the fetch reads the cited design's task first
+    assert re.search(r"E-00\d\d@1", note[1]) and shown + int(note[0]) >= 53  # the designs it took are named with revisions
+
+
+def stage_route(n: int) -> str:
+    stages = "".join(f"""\
+  - key: s{k}
+    kind: stage
+    parent: {'route' if k == 1 else f's{k - 1}'}
+    title: Stage {k} of the route
+    statement: {f"Gate {k} of the route, passed if the estimate holds across all of the seeds and failed if it does not. " * 3}
+    purpose: whether stage {k} passes
+    source: docs/plan.md § Averaging
+    cost: about 0.01 cpu·h
+""" for k in range(1, n + 1))
+    return f"""\
+why: one route with {n} stages
+hypotheses:
+  - key: route
+    kind: main
+    title: The route
+    statement: A claim with its decision rule.
+    purpose: whether it holds
+    source: docs/plan.md § Averaging
+    cost: about 0.05 cpu·h
+    tier: low
+""" + stages
+
+
+def test_a_design_review_of_an_experiment_testing_twelve_stages_fits_and_shows_the_latest_test_summary(project, rl, monkeypatch):
+    """The gate section was one block that could not fold: with twelve stages the two test records went and the pack passed its
+    cap (10,125 of 9,800). Now each stage is its id, its gate cut short and its prior verdict, and the repeats are one line."""
+    stages = ",".join(f"H-{k:04d}" for k in range(2, 14))
+    flow.designed(project, rl, draft=stage_route(12), hypotheses=stages)
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", "echo '581 collected, 2 passed calibration'", who=S))
+    ok(rl("task", "test", "T-0002", who=S))
+    ok(rl("task", "test", "T-0002", who=S))
+    ok(rl("review", "request", "T-0002", who=S))
+    for n in range(6):  # six questions waiting
+        ok(rl("discuss", "RV-0001", "--text", f"open question {n}: " + "why this gate and not another " * 8, who=S))
+    text = within(rl, RV)
+    material = section(text, "Material")
+    assert "2 passed calibration" in material and material.count("test pass:") >= 1  # the test counts are in the pack
+    gates = [x for x in material.splitlines() if x.startswith("tests the stage ") or x.startswith("no prior verdict")
+             or x.startswith("no stage before")]
+    assert sum("H-00" in x for x in gates) >= 12  # every stage is still named
+    assert material.count("no stage before it has a verdict") == 0  # the repeats are one line naming the stages
+    assert "no stage before these has a verdict: " in material or "no prior verdict: " in material
+
+
+def test_the_gate_section_is_one_short_line_per_stage_when_the_pack_is_tight_and_names_each_stage_once(project, rl, monkeypatch):
+    stages = ",".join(f"H-{k:04d}" for k in range(2, 14))
+    flow.designed(project, rl, draft=stage_route(12), hypotheses=stages)
+    ok(rl("review", "request", "T-0002", who=S))
+    roomy = ok(rl("pack", who=RV))
+    full_gate = [x for x in section(roomy, "Material").splitlines() if x.startswith("tests the stage ")]
+    assert len(full_gate) == 12 and all("its gate: " in x for x in full_gate)  # in full: each stage's gate, as before
+    assert section(roomy, "Material").count("no stage before these has a verdict: ") == 1
+    tight = section(squeezed(rl, RV, monkeypatch, len(roomy), 2500), "Material")
+    short = [x for x in tight.splitlines() if x.startswith("tests the stage ")]
+    assert short and all("; gate: " in x and "its gate" not in x for x in short)  # shortened: the id and a cut gate
+    assert all(re.search(r"\(H-\d{4}\)", x) for x in short)
