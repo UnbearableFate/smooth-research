@@ -103,12 +103,12 @@ def test_the_evidence_no_verdict_rests_on_yet_is_listed_for_the_advisor_asked_be
     ok(rl("task", "accept", "T-0002", who=S))
     out = ok(rl("hypothesis", "evidence", "H1", who=S))
     row = next(line for line in out.splitlines() if line.startswith("EV-0001"))
-    assert "no final verdict on it yet; its experiment tests H-0002 (H1.1)" in row and "results RES-" in row
+    assert "no final verdict of H1 rests on it yet; its experiment tests H-0002 (H1.1)" in row and "results RES-" in row
     ok(rl("advise", "ask", "--question", "what do the results say?", "--routes", "H1", who=C))
     assert row in ok(rl("pack", who=AD))  # the same row in the advisor's pack
     ok(rl("decide", "--kind", "verdict", "--targets", "H-0002", "--status", "supported", "--rationale", "holds",
           "--supports", "EV-0001", "--did", "d", "--means", "m", who=S))
-    assert "no final verdict on it yet" in ok(rl("hypothesis", "evidence", "H1", who=S))  # a draft is not one
+    assert "no final verdict of H1 rests on it yet" in ok(rl("hypothesis", "evidence", "H1", who=S))  # a draft is not one
     ok(rl("decide", "--final", "D-0003", who=S))
     out = ok(rl("hypothesis", "evidence", "H1", who=S))  # once a final verdict rests on it, it says where it bears
     assert "no final verdict" not in out and "supports H-0002 (H1.1)" in out
@@ -127,6 +127,18 @@ def test_evidence_an_inconclusive_verdict_rests_on_is_listed_as_cited_not_as_unj
     assert row in ok(rl("pack", who=AD))
 
 
+def test_an_evidence_row_names_the_final_verdict_that_stands_when_two_cite_it(project, rl):
+    flow.delivered(project, rl, draft=ROUTE_WITH_STAGE, hypotheses="H-0002")
+    ok(rl("task", "accept", "T-0002", who=S))
+    for why in ("the full analysis", "a first reading"):  # D-0003 and D-0004, both drafts that cite EV-0001
+        ok(rl("decide", "--kind", "verdict", "--targets", "H-0002", "--status", "inconclusive", "--rationale", why,
+              "--based-on", "EV-0001", "--did", "d", "--means", "m", who=S))
+    ok(rl("decide", "--final", "D-0004", who=S))
+    ok(rl("decide", "--final", "D-0003", who=S))  # finalized last: the one that stands
+    row = next(line for line in ok(rl("hypothesis", "evidence", "H1", who=S)).splitlines() if line.startswith("EV-0001"))
+    assert "cited by D-0003 on H-0002" in row and "D-0004" not in row
+
+
 def test_the_evidence_another_routes_verdict_rests_on_is_in_that_routes_view_with_the_tests_of_its_design(project, rl):
     flow.delivered(project, rl, draft=two_directions(), hypotheses="H-0002")  # E-0001 tests H-0002, a stage of route H1
     ok(rl("task", "accept", "T-0002", who=S))
@@ -138,6 +150,8 @@ def test_the_evidence_another_routes_verdict_rests_on_is_in_that_routes_view_wit
     assert "cited by D-0003 on H-0007 (H2.1)" in row
     ran = next(line for line in out.splitlines() if line.startswith("E-0001@1"))
     assert "ran for EV-0001" in ran and "tests H-0002:" in ran  # what the experiment tests, not "-" for this route
+    home = next(line for line in ok(rl("hypothesis", "evidence", "H1", who=S)).splitlines() if line.startswith("EV-0001"))
+    assert "no final verdict of H1 rests on it yet" in home  # the route that ran it says so of itself, not of all
 
 
 def test_an_evidence_row_carries_the_flags_written_on_it_and_the_attempts_it_cites(project, rl):
@@ -253,21 +267,32 @@ def test_a_decision_written_while_the_answer_was_awaited_does_not_settle_the_adv
     assert not advice_items(project, S)
 
 
-def test_a_tree_request_that_ended_before_the_consultation_does_not_clear_its_item(project, rl):
+def test_a_decision_in_the_same_second_as_the_answer_counts_by_where_it_stands_in_the_log(project, rl, monkeypatch):
+    from smooth_research import research, reviews, store
+    from smooth_research.util import now_utc
     flow.approved(project, rl, draft=two_directions())
-    answered(project, rl)
-    path = "research/work/advice-AD-0001.md"
+    stamp = now_utc()
+    for module in (store, research, reviews):
+        monkeypatch.setattr(module, "now_utc", lambda: stamp)  # everything below happens in one second
+    ok(rl("advise", "ask", "--question", "what next?", "--routes", "H1", who=S))
+    ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--based-on", "AD-0001", "--rationale",
+          "wait for this consultation; the baseline first", who=S))
+    write("research/work/advice-AD-0001.md", "# Advice\n\nA cheaper stage for H-0001: five seeds.\n")
+    ok(rl("advise", "answer", "AD-0001", "--doc", "research/work/advice-AD-0001.md", who=AD))
+    assert len(advice_items(project, S)) == 1  # the decision came first in the log
+    ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--based-on", "AD-0001", "--rationale",
+          "adopt the five seeds", who=S))
+    assert not advice_items(project, S)  # this one came after it
 
-    def only_request(state: str, **times) -> None:  # one tree request that names the answer's file, at the given times
-        with project.write() as tx:
-            tree._save(tx, [{"n": 1, "state": state, "documents": [path], "words": [], "at": "2020-01-01T00:00:00+00:00",
-                             **times}])
 
-    only_request("recorded", recorded_at="2020-01-02T00:00:00+00:00", completed=True)  # the file's earlier use
-    assert [i.subject for i in advice_items(project, C)] == ["AD-0001"]
-    only_request("recorded", recorded_at="2999-01-01T00:00:00+00:00", completed=True)  # recorded after it was asked for
-    assert not advice_items(project, C)
-    only_request("open")  # or still open: the answer is with the tree builder
+def test_a_tree_request_opened_before_the_consultation_does_not_clear_its_item(project, rl):
+    flow.approved(project, rl, draft=two_directions())
+    path = write("research/work/options.md", "# Options\n\nA: five seeds.\nB: a larger model.\n")
+    ok(rl("tree", "open", "--from", path, "--note", "the user: A only, B later", who=C))  # the file's earlier use
+    ok(rl("advise", "ask", "--question", "what about B?", "--routes", "all", who=C))
+    ok(rl("advise", "answer", "AD-0001", "--doc", path, who=AD))  # the advisor answers with the same file
+    assert [i.subject for i in advice_items(project, C)] == ["AD-0001"]  # it was not handed over for this answer
+    ok(rl("tree", "open", "--from", path, "--note", "the user: now B", who=C))  # handed over again, after the question
     assert not advice_items(project, C)
 
 
@@ -367,6 +392,9 @@ def test_a_scientist_that_reported_after_a_failed_plan_review_is_not_asked_to_re
     assert len(verdicts) == 1 and 'rl request --stuck "RV-0002: .." --options .. --recommend ..' in verdicts[0].ask
     ok(rl("request", "--stuck", "old data: store it under A or B?", "--options", "A | B", "--recommend", "A", who=S))
     assert [i.type for i in flow.items(project, S) if i.type == "review-verdict"] == ["review-verdict"]  # another matter
+    ok(rl("request", "--stuck", "AD-0004: which archive holds the calibration data?", "--options", "A | B",
+          "--recommend", "A", who=S))  # AD-0004 is not D-0004, the draft under review
+    assert [i.type for i in flow.items(project, S) if i.type == "review-verdict"] == ["review-verdict"]
     ok(rl("request", "--stuck", "RV-0002: the plan review found no significant need for more stages", "--options",
           "decide on the evidence | one stage at its cost | another route", "--recommend", "decide on the evidence",
           who=S))
@@ -412,6 +440,23 @@ def test_a_plan_under_review_is_not_replaced_by_another_sessions_route_decision(
     with project.read() as tx:
         assert not route_idle(tx, "H-0001")  # the coordinator's decision is not a new version of the scientist's plan
     assert "No stage of H-0001" not in ok(rl("pack", who=S))
+
+
+def test_a_choice_the_scientist_records_meanwhile_does_not_replace_a_plan_in_review_or_waiting_to_be_finalized(project, rl):
+    settled_stage(project, rl)
+    analysis = write("research/work/T-0001/analysis.md", "# Taking stock\n\nFive seeds.\n")
+    ok(rl("decide", "--kind", "route", "--draft", "--targets", "H-0001", "--rationale-file", analysis, "--based-on",
+          "EV-0001", who=S))
+    ok(rl("review", "request", "D-0004", who=S))
+    ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--rationale", "the advice: decline the new loss function",
+          who=S))  # a choice, final at once: D-0005, by the same scientist
+    with project.read() as tx:
+        assert not route_idle(tx, "H-0001")  # the plan is still with its reviewer
+    assert "No stage of H-0001" not in ok(rl("pack", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", "D-0004", who=REVIEWER))
+    ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--rationale", "and decline the larger model too", who=S))
+    mine = [i for i in flow.items(project, S) if i.type == "review-verdict"]
+    assert len(mine) == 1 and "rl decide --final D-0004" in mine[0].ask  # waiting to be finalized: the item stays
 
 
 def test_a_new_plan_round_on_the_same_draft_shows_the_reviewer_what_the_last_one_left_open(project, rl):

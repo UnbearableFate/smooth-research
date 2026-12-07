@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from . import flags, labels
-from .research import STAGE, last_final, parent_of, route_of, stages_of
+from .research import STAGE, finalized_key, last_final, parent_of, route_of, stages_of
 from .store import Tx
 
 CLAIM, GATE, WHY, SUMMARY, QUESTION = 300, 240, 200, 240, 200  # characters of each kind of text a line carries
@@ -137,11 +137,11 @@ def _bearing(tx: Tx, nodes: list[dict]) -> tuple[dict[str, list[tuple[str, dict]
             for e in tx.inc(h["id"], rel):
                 found.setdefault(e["id"], []).append((rel, h))
     for h in nodes:
-        cited: dict[str, str] = {}  # the evidence a final verdict or stop on the node rests on, by its newest such decision
-        for e in tx.inc(h["id"], "decides"):
-            d = tx.require(e["id"], "Decision")
-            if d["state"] == "final" and d["kind"] in ("verdict", "stop"):
-                cited.update({c["id"]: d["id"] for c in tx.out(d["id"], "based_on") if c["label"] == "Evidence"})
+        cited: dict[str, str] = {}  # the evidence a final verdict or stop on the node rests on, by the one finalized last
+        finals = [d for e in tx.inc(h["id"], "decides") if (d := tx.require(e["id"], "Decision"))["state"] == "final"
+                  and d["kind"] in ("verdict", "stop")]
+        for d in sorted(finals, key=lambda d: finalized_key(tx, d)):
+            cited.update({c["id"]: d["id"] for c in tx.out(d["id"], "based_on") if c["label"] == "Evidence"})
         for eid, did in cited.items():
             if not any(x["id"] == h["id"] for _, x in found.get(eid, [])):
                 found.setdefault(eid, []).append((f"cited by {did} on", h))
@@ -189,11 +189,12 @@ def _designs(tx: Tx, evidence_ids: list[str]) -> tuple[dict[tuple, dict], dict[s
     return ran, by_evidence
 
 
-def _evidence(tx: Tx, found: dict[str, list[tuple[str, dict]]], pending: list[str],
+def _evidence(tx: Tx, route: dict, found: dict[str, list[tuple[str, dict]]], pending: list[str],
               by_evidence: dict[str, list[tuple]]) -> list[str]:
-    """A row for each evidence record: where it bears (or that no final verdict is on it yet), the results and attempts it
-    came from, the design it ran under (the experiment, revision) else the experiment it is about, and the flags written
-    on it that are not settled (a trial's observation says `not-evidence` here, whatever its summary reads like)."""
+    """A row for each evidence record: where it bears (or that no final verdict of the route rests on it yet), the results
+    and attempts it came from, the design it ran under (the experiment, revision) else the experiment it is about, and
+    the flags written on it that are not settled (a trial's observation says `not-evidence` here, whatever its summary
+    reads like)."""
     out = []
     for eid in [*found, *pending]:
         ev = tx.require(eid, "Evidence")
@@ -202,7 +203,7 @@ def _evidence(tx: Tx, found: dict[str, list[tuple[str, dict]]], pending: list[st
             on = "; ".join(f"{rel} {h['id']} ({labels.name(h)})" for rel, h in bears)
         else:  # the nodes its experiment tests
             tests = [tx.require(t["id"], "Hypothesis") for e in tx.out(eid, "about") for t in tx.out(e["id"], "tests")]
-            on = "no final verdict on it yet; its experiment tests " + (
+            on = f"no final verdict of {labels.name(route)} rests on it yet; its experiment tests " + (
                 "; ".join(f"{h['id']} ({labels.name(h)})" for h in tests) or "-")
         results = [e["id"] for e in tx.out(eid, "from_result")]
         attempts = [e["id"] for e in tx.out(eid, "from_attempt")]
@@ -249,7 +250,7 @@ def route_view(tx: Tx, route: str) -> RouteView:
     core, heads = _core(tx, r, stages)
     found, pending = _bearing(tx, nodes)
     ran, by_evidence = _designs(tx, [*found, *pending])
-    return RouteView(route, core, _evidence(tx, found, pending, by_evidence), _experiments(tx, nodes, ran), heads)
+    return RouteView(route, core, _evidence(tx, r, found, pending, by_evidence), _experiments(tx, nodes, ran), heads)
 
 
 def views(tx: Tx, scope: list[str] | None) -> list[RouteView]:

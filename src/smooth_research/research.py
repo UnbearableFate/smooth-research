@@ -874,9 +874,10 @@ def route_idle(tx: Tx, route: str) -> bool:
         decisions = [tx.require(e["id"], "Decision") for e in tx.inc(hid, "decides")]
         plans = [d for d in decisions if d["kind"] == "route"]
         if any(d["state"] == "draft" and (d["kind"] != "route" or not any(
-                p.get("author") == d.get("author") and _sort_key(p["id"]) > _sort_key(d["id"]) for p in plans))
-               for d in decisions):
-            return False  # a verdict, a stop or a plan is being worked on (a plan its author wrote again is history)
+                p.get("author") == d.get("author") and _sort_key(p["id"]) > _sort_key(d["id"]) and began_as_draft(tx, p)
+                for p in plans)) for d in decisions):
+            return False  # a verdict, a stop or a plan is being worked on (a plan its author put forward again is history,
+            # not a record of a choice, which is final at once)
     for e in tx.inc(route, "targets"):
         if e["label"] != "Task":
             continue
@@ -906,8 +907,19 @@ def last_final(tx: Tx, hid: str, kinds: tuple[str, ...] = ("verdict", "stop"), k
     Not the highest number: a draft written later can be finalized earlier."""
     found = [d for e in tx.inc(hid, "decides") if (d := tx.require(e["id"], "Decision"))["kind"] in kinds
              and d["state"] == "final" and (keep is None or keep(d))]
-    return max(found, key=lambda d: (max((v["seq"] for v in tx.events("decision", d["id"])), default=0),
-                                     d.get("final_at") or "", d["id"]), default=None)
+    return max(found, key=lambda d: finalized_key(tx, d), default=None)
+
+
+def finalized_key(tx: Tx, d: dict) -> tuple:
+    """Where a final decision stands among the ones finalized: by where its `decision` event is in the log, then
+    final_at, then id."""
+    return (max((v["seq"] for v in tx.events("decision", d["id"])), default=0), d.get("final_at") or "", d["id"])
+
+
+def began_as_draft(tx: Tx, d: dict) -> bool:
+    """Whether a decision was put forward as a draft (a plan for review, a conclusion to be reviewed), as against a
+    record of a choice that was final at once."""
+    return d["state"] == "draft" or bool(tx.events("decision.draft", d["id"]))
 
 
 def route_of(tx: Tx, hid: str) -> str | None:

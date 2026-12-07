@@ -18,12 +18,13 @@ older records scientist-T-0040) and "user".
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from . import gitops
 from .project import limit, reviews_per_round
-from .research import STAGE, covering, task_design
+from .research import STAGE, began_as_draft, covering, task_design
 from .reviews import (decided, ended, open_issues, open_notes, pass_key, round_author, round_ended, same_hypotheses,
                       target_text)
 from .roles import scientist_of, session_name, task_of
@@ -93,6 +94,11 @@ def pass_of(r: dict) -> dict:
 
 def _ts(value: str | None) -> datetime:
     return parse_time(value) if value else datetime.now(timezone.utc)
+
+
+def mentions(text: str | None, ref: str) -> bool:
+    """Whether a text names a record id as a whole: AD-0004 is not D-0004, and RV-0002#F1 names RV-0002."""
+    return re.search(rf"(?<![A-Za-z0-9-]){re.escape(ref)}(?![0-9])", text or "") is not None
 
 
 def minutes_since(at: str | None, now: datetime | None = None) -> float:
@@ -723,6 +729,7 @@ class Rules:
             kinds = ("route",) if r["review_kind"] == "plan" else ("verdict", "stop")
             newer = [x for x in self.decisions if r.get("task_id") and x.get("task_id") == r["task_id"] and d
                      and x["id"] != d["id"] and x["kind"] in kinds and x["created_at"] > since
+                     and (r["review_kind"] != "plan" or began_as_draft(self.tx, x))  # a choice recorded at once is no plan
                      and same_hypotheses(self.draft_targets(x["id"]), self.draft_targets(d["id"]))]
             if not d or d["state"] != "draft" or newer or (task and task["state"] not in ("active", "blocked")):
                 self.resting.add(r["id"])  # finalized, superseded by a newer draft, or its task delivered
@@ -783,7 +790,7 @@ class Rules:
         draft (rl request --stuck "RV-x: .."): the report a failed plan review asks for. Another request on the task is
         about something else."""
         return bool(task) and any(a["by"] == author and a.get("task_id") == task["id"] and a["created_at"] >= since
-                                  and any(ref in (a.get("stuck") or "") for ref in refs) for a in self.asks)
+                                  and any(mentions(a.get("stuck"), ref) for ref in refs) for a in self.asks)
 
     def draft_targets(self, decision_id: str) -> set[str]:
         """The hypotheses a draft decides (its decides edges), read once for a pass."""
@@ -891,21 +898,30 @@ class Rules:
     def based_on(self, t: dict, who: str) -> bool:
         """Whether a decision of this session rests on the advice (rl decide --based-on AD-x): one that stood after the
         answer, not one written while the answer was awaited ("wait for this consultation")."""
-        answered = t.get("answered_at") or ""
-        return any((d := self.tx.require(e["id"], "Decision")).get("author") == who
-                   and (d.get("final_at") or d["created_at"]) >= answered for e in self.tx.inc(t["id"], "based_on"))
+        return any((d := self.tx.require(e["id"], "Decision")).get("author") == who and self.stood_after(d, t)
+                   for e in self.tx.inc(t["id"], "based_on"))
+
+    def stood_after(self, d: dict, t: dict) -> bool:
+        """Whether a decision stood after the consultation was answered: later by the clock; in the same second, later
+        in the log (its `decision` or `decision.draft` event after the answer's)."""
+        answered, when = t.get("answered_at") or "", d.get("final_at") or d["created_at"]
+        if when != answered:
+            return when > answered
+        answer = max((v["seq"] for v in self.tx.events("advice.answered", t["id"])), default=0)
+        return max((v["seq"] for kind in ("decision", "decision.draft") for v in self.tx.events(kind, d["id"])),
+                   default=0) > answer
 
     def taken_forward(self, t: dict) -> bool:
         """Whether the advisor's answer went to the tree builder: a tree request names its document (rl tree open
-        --from <the answer>), which is what the user taking it forward comes to. A request that ended before the
-        consultation was asked for was about an earlier use of the file."""
+        --from <the answer>), which is what the user taking it forward comes to. Only an opening after the consultation
+        was asked for counts (the request's `opened_seq`): the file's earlier use was about something else."""
         from . import documents, tree
         try:
             path = documents.resolve(self.tx, t["answer_ref"])["source_path"]
         except (RLError, KeyError):
             return False
-        began = t.get("created_at") or ""
-        return any(path in (r.get("documents") or []) and (r.get("recorded_at") or began) >= began
+        asked = max((v["seq"] for v in self.tx.events("advice.requested", t["id"])), default=0)
+        return any(path in (r.get("documents") or []) and (r.get("opened_seq") or 0) > asked
                    for r in tree.requests(self.tx))
 
     def route_advice(self, t: dict) -> None:
