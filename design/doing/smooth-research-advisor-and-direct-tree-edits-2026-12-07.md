@@ -87,7 +87,12 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
   - 科学家记一个基于 AD-x 的路线决定：`rl decide --kind route --targets H-x --based-on AD-x ..`，写明采纳哪些、不采纳哪些、为什么。
   - 采纳的 stage 用 `rl hypothesis add --kind stage .. --motivated-by D-y` 加上。
   - 这条交接在科学家记下基于 AD-x 的决定后消失，和提问者现在的规则相同。
-- **新的主假说、尚未开测路线的 stage、退役某条路线的建议：由用户决定。**
+- **科学家的会话已经关了，路线还在测：** 照现有的交接办法送到，不加新机制。
+  - `rl advise answer` 记下答复后去叫醒收件人。会话关着，就重新打开它；模型和目录没变时，接着上次的对话。它从 pack 里看到这条 advice。
+  - 打不开时（比如 herdr 不可用），答复照样记下，输出写明“could not notify”和补救命令。条目留在收件箱，之后观察者或 `rl resume` 会打开这个会话。顾问不用等。
+  - 用户手动关掉（`rl session close`）的会话，这次交接也会打开它；观察者不会去开。这和其他交接相同。
+- **路线已经结束（假说任务已关）：** 它的科学家不收条目。路线已有判定，这些 stage 建议交给用户（见下一条）；要接着测，由建树者起草成一条新路线。
+- **新的主假说、尚未开测或已经结束的路线的 stage、退役某条路线的建议：由用户决定。**
   - 协调者收到 advice 条目后向用户说明。用户要推进的部分，协调者运行 `rl tree open --from <答复文档> --note "<用户原话>"`。
   - 用户在顾问窗格里说要推进时，顾问自己运行这条命令。
   - 建树者只起草用户要的条目，挂在已记录的节点下。用户批准后记录，协调者照常收到 tree-approval 去排程。
@@ -246,7 +251,7 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 | 顾问 pack 的证据材料；正文预算 12,000 | `pack._advisor`、`pack.BUDGETS` | 范围内每条路线的判定行都在；证据行折叠时，裁剪说明列出编号 |
 | `rl hypothesis evidence H-x`，与顾问材料共用一个函数 | `research.py`、`cli.py` | 按 stage 列出判定、证据和结果编号；太长时折叠，并给出取回命令 |
 | 顾问卡：带范围的咨询那一段由 pack 按咨询种类放入；上限 2,000 不变 | `cards.ADVISOR`、`pack.build` | 卡长测试；没有范围的咨询看不到那一段 |
-| 答复后，给范围内在测路线的科学家各一条 advice 交接 | `inbox.Rules.advice` | 假说任务还开着的路线各一条，记下基于 AD-x 的决定后消失；没有打开任务的路线不给 |
+| 答复后，给范围内在测路线的科学家各一条 advice 交接 | `inbox.Rules.advice` | 假说任务还开着的路线各一条，记下基于 AD-x 的决定后消失；没有打开任务的路线不给；科学家的会话关着时，答复命令打开它 |
 | `rl decide --kind route --draft`；`rl review request` 接受路线决定草稿，评审种类为 `plan`；评审员的 pack 给出分析文档、拟加的 stage 和本路线证据 | `research.decide`、`reviews.request`、`pack._reviewer` | 草稿能请求评审；通过后定稿；评审员的 pack 里有这些材料 |
 | 最后一个 stage 判定或停止后的下一步提示；科学家 pack 写明“没有可做的 stage” | `research.decide`（定稿输出）、`pack._scientist` | 没有可做的 stage 时，输出给出 `rl guide extend-route` |
 | `rl guide [主题] [--role R]`；指引文字在包里，第一批 `tree-edits`、`extend-route`；卡的条件指引由同一份清单生成 | `guides.py`（新）、`cli.py`、`cards.py` | 每个角色卡的条件指引和 `rl guide` 的列表一致；每份指引在两个宿主下都能打印，宿主相关的行只出现在对应宿主；主题不存在时打印列表；不写记录 |
