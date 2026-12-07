@@ -862,6 +862,28 @@ def stages_of(tx: Tx, route: str) -> list[tuple[int, dict]]:
     return out
 
 
+def range_of(tx: Tx, hid: str) -> list[tuple[int, dict]]:
+    """What a hypothesis task on this target answers for, in tree order with depth: a route's stages (the route's own
+    judgement is the task's target); for a stage, that stage and the stages under it. The pack's own stages, the delivery
+    warning and the upstream-changed recipients all read it (review point 1, new series)."""
+    h = tx.require(hid, "Hypothesis")
+    if h.get("kind") == STAGE:
+        return [(1, h)] + [(depth + 1, k) for depth, k in stages_of(tx, hid)]
+    return stages_of(tx, hid)
+
+
+def covering(tx: Tx, hid: str) -> list[str]:
+    """The nodes a hypothesis task may be on and so answer for this one: itself and, for a stage, the stages above it up
+    to its route (the converse of range_of)."""
+    out, cur = [hid], hid
+    while tx.require(cur, "Hypothesis").get("kind") == STAGE:
+        cur = parent_of(tx, cur)
+        if not cur or cur in out:
+            break
+        out.append(cur)
+    return out
+
+
 def open_stages(tx: Tx, route: str) -> list[dict]:
     """The stages of a route not tested and not retired: what its scientist has still to judge or retire."""
     return [k for _, k in stages_of(tx, route) if k["evidence_status"] == "untested" and k["disposition"] != "retired"]

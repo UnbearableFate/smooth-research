@@ -224,7 +224,7 @@ def test_the_acceptance_of_a_hypothesis_task_names_what_can_start_next(project, 
     verdict(rl, "H-0001", "supported", who=S)
     ok(rl("task", "deliver", "T-0001", "--conclusion", "A holds", who=S))
     out = ok(rl("task", "accept", "T-0001", who=C))
-    assert "can start now (yours to schedule): H3 H-0011 C holds (tier low" in out  # the one that can start is listed
+    assert "can start now (yours to schedule): H3 H-0011 C holds · tier low" in out  # the one that can start is listed
     assert "1 other route(s) wait or need a decision: rl pack" in out  # B is at work: a count, pointing to the pack
     assert "H-0006" not in out.split("can start now")[1]
 

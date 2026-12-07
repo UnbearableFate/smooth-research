@@ -42,36 +42,49 @@ def esc(text) -> str:
 
 
 def _step(tx: Tx, t: dict) -> str:
-    """Where a hypothesis task is: designing, design review n, runs k/n, analysing, conclusion review, merging. The
-    conclusion review is a round that waits for its reviewer, not a draft that exists: a draft nobody asked a review of
-    (a stage's own step, or one a newer draft took the place of) is no review, and the runs go on showing."""
+    """Where a hypothesis task is: designing, design review n, runs k/n, analysing, merging; and, beside it, each
+    conclusion review that waits for its reviewer, naming whether it is of a stage or of the route. A task holds several
+    things at once (a stage in review while another stage's experiment runs), so the runs are the progress of all its
+    unfinished execute tasks, and a review shown does not hide them. A draft nobody asked a review of is no review."""
     if t["state"] == "queued":
         return "排队中"
     if t["state"] == "open":
         return "已放行，等科学家"
     if t["state"] == "delivered":
         return "结论已交付，等协调者接收"
+    waiting = []
+    for r in tx.all("Ticket", task_id=t["id"]):
+        if r["kind"] == "review" and r.get("review_kind") == "conclusion" and r["status"] == "waiting":
+            draft = (r.get("passes") or [{}])[-1].get("target") or r.get("target_id")
+            ids = [e["id"] for e in tx.out(draft, "decides") if e["label"] == "Hypothesis"] if draft else []
+            stage = bool(ids) and all(tx.require(i, "Hypothesis").get("kind") == "stage" for i in ids)
+            waiting.append(f"{'阶段' if stage else '路线'} {', '.join(ids)}".rstrip())
+    review = f"结论审核中（{'；'.join(waiting)}）" if waiting else ""
     kids = [tx.require(e["id"]) for e in tx.inc(t["id"], "part_of")]
-    if any(r["kind"] == "review" and r.get("review_kind") == "conclusion" and r["status"] == "waiting"
-           for r in tx.all("Ticket", task_id=t["id"])):
-        return "结论审核中"
     live = [k for k in kids if k["state"] not in TASK_DONE]
+    return "；".join(x for x in (_work(tx, kids, live), review) if x)
+
+
+def _work(tx: Tx, kids: list[dict], live: list[dict]) -> str:
+    """The progress of a task's own work (_step): the runs of all its unfinished tasks when any is running, else where
+    its first unfinished task is."""
+    atts = [a for k in live if not (k.get("holder") or "").startswith("scientist-")  # (a scientist's own is in design)
+            for r in tx.all("Run", task_id=k["id"]) for a in tx.all("Attempt", run_id=r["id"])]
+    running = [a for a in atts if executing(a)]
+    if running:
+        ended = [a for a in atts if a["execution_state"] == "ended"]
+        end = max((a.get("expected_end") or "" for a in running), default="")
+        return f"运行 {len(ended)}/{len(atts)}" + (f"，预计 {end[11:16]} UTC 结束" if end else "")
     if not live:
         return "设计中" if not kids else "分析中"
     k = live[0]
     if k["state"] == "merging":
         return "合并中"
     rounds = [r for r in tx.all("Ticket", task_id=k["id"]) if r.get("review_kind") == "design"]
-    if k.get("holder", "").startswith("scientist-"):
+    if (k.get("holder") or "").startswith("scientist-"):
         if rounds and rounds[-1]["status"] in ("waiting", "answered"):
             return f"设计审核第 {len(rounds[-1].get('passes') or [])} 次"
         return "设计中"
-    atts = [a for r in tx.all("Run", task_id=k["id"]) for a in tx.all("Attempt", run_id=r["id"])]
-    ended = [a for a in atts if a["execution_state"] == "ended"]
-    running = [a for a in atts if executing(a)]
-    if running:
-        end = max((a.get("expected_end") or "" for a in running), default="")
-        return f"运行 {len(ended)}/{len(atts)}" + (f"，预计 {end[11:16]} UTC 结束" if end else "")
     if k["state"] == "delivered":
         return "任务结论已交付，等科学家验收"
     return "运行中" if k["kind"] == "execute" else "准备中"
@@ -286,6 +299,7 @@ def render(store: Store) -> str:
                           + (f"；预算（只显示）{esc(ph['budget'])}" if ph.get("budget") else "") + "</p></section>")
     concl = []
     unsure = 0
+    carried: set[str] = set()  # the tasks whose delivery is already shown: once, not under every decision
     for d in c["decisions"]:
         if d["kind"] != "verdict" or d["state"] != "final":
             continue
@@ -297,15 +311,21 @@ def render(store: Store) -> str:
         j = c["reviewed"][d["id"]]
         mark = ("评审通过" if j["passed"] else "评审未通过" if j["answered"] else "未经评审") \
             + (f"（{j['round']['id']}）" if j["round"] else "")  # this decision's own review record
-        whole = any(hyps[x].get("kind") != "stage" for x in decided if x in hyps)  # the route's: its delivery and use
-        t = by_id.get(d.get("task_id") or "") if whole else None  # (a stage's row does not borrow the route's)
+        # the route's delivery and use go with the decision now in effect for a route, once: an older decision (a route
+        # judged again), and a stage's, carry no summary of their own
+        routes = [x for x in decided if x in hyps and hyps[x].get("kind") != "stage"
+                  and (c["standing"].get(x) or {}).get("id") == d["id"]]
+        t = by_id.get(d.get("task_id") or "")
+        carry = bool(routes and t and t["id"] not in carried and t.get("conclusion"))
+        if carry:
+            carried.add(t["id"])
         concl.append(f"<li><b>{esc(hs)}</b> {esc(d.get('evidence_status_set'))}"
-                     + (f" · {esc(t.get('conclusion'))}" if t and t.get("conclusion") else "")
-                     + f" · <span class=\"muted\">{esc(mark)}</span>"
+                     f" · <span class=\"muted\">{esc(mark)}</span>"
                      f"<br><span class=\"muted\">做了什么：</span>{esc(d.get('did'))}"
                      f"<br><span class=\"muted\">意味着：</span>{esc(d.get('means'))}"
-                     f"<br><span class=\"muted mono\">{esc(d['id'])}"
-                     + (f" · 花费 {esc(c['usage'].get(d.get('task_id'), '—'))}" if whole else "") + "</span></li>")
+                     + (f"<br><span class=\"muted\">路线 {esc(', '.join(routes))} 的交付（现行结论）：</span>"
+                        f"{esc(t.get('conclusion'))} · 花费 {esc(c['usage'].get(t['id'], '—'))}" if carry else "")
+                     + f"<br><span class=\"muted mono\">{esc(d['id'])}</span></li>")
     interim = []
     for t in tasks:
         parent = by_id.get(c["part"].get(t["id"]) or "")

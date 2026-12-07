@@ -999,10 +999,11 @@ def _after_accept(store: Store, tid: str) -> dict:
             rows = schedule_rows(tx, store.project)
             ready = [r for r in rows if r.ready]
             if ready:  # what the coordinator may schedule next (a table, no to-do item: design 2026-12-07, 3.2)
-                nxt.append("can start now (yours to schedule): " + "; ".join(
-                    f"{r.label} {r.id} {r.title} (tier {r.tier})" + (f" [{r.premises}]" if r.premises else "")
-                    for r in ready[:8])
-                    + (f"; +{len(ready) - 8} more" if len(ready) > 8 else ""))
+                # the rows as the coordinator's pack gives them: their premises and the route decisions on them too
+                nxt += [("can start now (yours to schedule): " if i == 0 else "  ") + r.line()
+                        for i, r in enumerate(ready[:8])]
+                if len(ready) > 8:
+                    nxt.append(f"  +{len(ready) - 8} more: rl pack")
             if len(rows) > len(ready):
                 nxt.append(f"{len(rows) - len(ready)} other route(s) wait or need a decision: rl pack")
             for ph in [e["id"] for e in tx.out(tid, "in_phase")]:
@@ -1550,8 +1551,9 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
         _still(task, seen, replaces)
         if task["kind"] == "hypothesis":
             targets = [e["id"] for e in tx.out(tid, "targets") if e["label"] == "Hypothesis"]
-            from .research import open_stages
-            left = [k for h in dict.fromkeys(targets) for k in open_stages(tx, h)]  # its own range: the stages under a target
+            from .research import range_of
+            left = [k for h in dict.fromkeys(targets) for _, k in range_of(tx, h)  # its own range, not the route's rest
+                    if k["id"] != h and k["evidence_status"] == "untested" and k["disposition"] != "retired"]
             if left:  # the route's own steps are the scientist's: not refused, said (design 2026-12-07, 2.5, 8)
                 warn_stages = (f"stages not tested or retired: {', '.join(f'{k['label']} {k['id']}' for k in left)}: "
                                "retire them with a stop decision, or say why in the conclusion")
