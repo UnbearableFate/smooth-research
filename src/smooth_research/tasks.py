@@ -851,7 +851,8 @@ def _after_accept(store: Store, tid: str) -> dict:
             ready = [r for r in rows if r.ready]
             if ready:  # what the coordinator may schedule next (a table, no to-do item: design 2026-12-07, 3.2)
                 nxt.append("can start now (yours to schedule): " + "; ".join(
-                    f"{r.label} {r.id} {r.title} (tier {r.tier})" for r in ready[:8])
+                    f"{r.label} {r.id} {r.title} (tier {r.tier})" + (f" [{r.premises}]" if r.premises else "")
+                    for r in ready[:8])
                     + (f"; +{len(ready) - 8} more" if len(ready) > 8 else ""))
             if len(rows) > len(ready):
                 nxt.append(f"{len(rows) - len(ready)} other route(s) wait or need a decision: rl pack")

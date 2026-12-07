@@ -390,7 +390,7 @@ def test_check_shows_the_stages_under_their_route_without_a_tier(project, rl):
     assert "tier undecided" in out and "medians" in out  # a route without a tier is undecided, a stage has none to be
 
 
-def test_a_tier_on_a_stage_is_a_warning_and_not_used_a_doubt_or_a_missing_parent_is_a_problem(project, rl):
+def test_a_tier_on_a_stage_is_a_warning_and_not_used_a_missing_parent_is_a_problem(project, rl):
     write(project, STAGED.replace("    cost: about 0.01 cpu·h\n  - key: p1", "    cost: about 0.01 cpu·h\n    tier: high\n  - key: p1"))
     out = ok(rl("tree", "check", who=C))
     assert "p0" in out and "stages take no tier: the route's budget covers them" in out
@@ -400,7 +400,8 @@ def test_a_tier_on_a_stage_is_a_warning_and_not_used_a_doubt_or_a_missing_parent
     code, _, err = rl("tree", "check", who=C)
     assert code == 1
     assert "'p0'.parent: a stage hangs under its route or the stage it follows" in err
-    assert "'p1'.doubt: a doubt goes on the route, not on a stage" in err
+    problems, _, warnings = err.partition("warnings")  # a doubt on a stage is a warning now (review point 1, finding 8)
+    assert "'p1'.doubt" not in problems and "'p1'.doubt: a doubt usually goes on the route" in warnings
 
 
 def test_record_makes_stages_active_without_a_tier_and_asks_for_no_tier_on_them(project, rl):

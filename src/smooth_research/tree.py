@@ -399,11 +399,11 @@ def read(project: Project) -> Draft:
                 d.warnings.append(f"{where}.source: {doc.strip()!r} is not a file of the project")
         doubt = raw.get("doubt")
         if doubt not in (None, "", {}):
-            if stage:
-                p.append(f"{where}.doubt: a doubt goes on the route, not on a stage")
-            elif not isinstance(doubt, dict):
+            if not isinstance(doubt, dict):
                 p.append(f"{where}.doubt: a mapping with lack, basis and options")
             else:
+                if stage:  # the user's words and the owner are clear: recorded as written, the stage stays active
+                    d.warnings.append(f"{where}.doubt: a doubt usually goes on the route; kept on the stage as written")
                 _unknown(doubt, DOUBT_KEYS, f"{where}.doubt", p)
                 h["doubt"] = {
                     "lack": _text(doubt.get("lack"), f"{where}.doubt.lack", p, required=True,
@@ -526,15 +526,18 @@ def outline(d: Draft) -> list[tuple[int, dict]]:
         if h.get("kind") == "stage" and h.get("parent") in keys:
             under.setdefault(h["parent"], []).append(h)
     out: list[tuple[int, dict]] = []
+    shown: set[int] = set()  # each entry once: a key used twice (a copied entry that kept its key) would go round
 
     def put(h: dict, depth: int) -> None:
+        if id(h) in shown:
+            return
+        shown.add(id(h))
         out.append((depth, h))
         for k in under.get(h["key"], []):
             put(k, depth + 1)
     for h in d.hypotheses:
         if not (h.get("kind") == "stage" and h.get("parent") in keys):
             put(h, 0)
-    shown = {id(h) for _, h in out}
     return out + [(0, h) for h in d.hypotheses if id(h) not in shown]  # stages that go round in a circle: still drawn
 
 
@@ -655,7 +658,7 @@ def approval_for(tx: Tx, hyp: dict, asks: list[dict]) -> tuple[str | None, dict 
 @dataclass
 class Row:
     """A route in the schedule table (design 2026-12-07, 3.2): what it is and the first thing that holds it back.
-    kind: task, deferred, paused, doubt, candidate, approval, tier, parent or ready."""
+    kind: task, deferred, paused, doubt, approval, candidate, tier, parent or ready."""
     id: str
     label: str
     title: str
@@ -663,22 +666,26 @@ class Row:
     kind: str
     text: str
     task: str = ""  # the hypothesis task on it, when there is one
+    premises: str = ""  # the parent and premises that are not supported, with their states (also in the text)
 
     @property
     def ready(self) -> bool:
         return self.kind == "ready"
 
-    def line(self) -> str:
-        return f"{self.label} {self.id} {self.title} · tier {self.tier} · {self.text}"
+    def line(self, at: str = "") -> str:
+        """The row as a line; at is the revision an approval covers ("@2"): it follows the id."""
+        return f"{self.label} {self.id}{at} {self.title} · tier {self.tier} · {self.text}"
 
 
 def schedule_rows(tx: Tx, project: Project) -> list[Row]:
     """One row per route not tested and not retired, in label order; stages are their scientist's and have none. The
     state is the first of these that holds: a hypothesis task is open; deferred or paused; a candidate with a doubt
-    the user has not decided; a candidate; a revision the user's approval does not cover; a tier not given; a parent
-    not supported (information only: the coordinator may schedule it all the same); else it can start now. Pure: it
-    reads the records and decides nothing (nothing here is a to-do item: the table is shown where the coordinator
-    schedules)."""
+    the user has not decided; a revision the user's approval does not cover (so no such revision is ever suggested as a
+    candidate); a candidate; a tier not given; a parent not supported (information only: the coordinator may schedule
+    it all the same); else it can start now. Whatever the state, the row also names the parent and the premises
+    (assumes) that are not supported, with their states, and the route decision that covers its revision: the
+    scientific preconditions the coordinator schedules by (review point 1, finding 3). Pure: it reads the records and
+    decides nothing (nothing here is a to-do item: the table is shown where the coordinator schedules)."""
     from .research import STAGE, open_stages, parent_of, stages_of
     from .schema import TASK_DONE
     from .usage_view import task_usage_short
@@ -714,10 +721,10 @@ def schedule_rows(tx: Tx, project: Project) -> list[Row]:
         elif h["disposition"] == "candidate" and flag and not flag.get("settled"):
             kind, text = "doubt", (f"a {flag.get('lack')} doubt the user decides: rl hypothesis keep|drop {hid} "
                                    "--answer \"<their words>\"")
-        elif h["disposition"] == "candidate":
-            kind, text = "candidate", f"a candidate: schedule it, or rl hypothesis defer {hid} --reason .."
         elif route and not approval:
             kind, text = "approval", f"revision {h['revision']} is not covered by the user's approval (route {route})"
+        elif h["disposition"] == "candidate":
+            kind, text = "candidate", f"a candidate: schedule it, or rl hypothesis defer {hid} --reason .."
         elif tier == "undecided":
             kind, text = "tier", f"tier undecided: ask the user for one before it starts (rl hypothesis revise {hid} --tier ..)"
         elif parent_status != "supported":
@@ -725,27 +732,47 @@ def schedule_rows(tx: Tx, project: Project) -> list[Row]:
         else:
             kind, text = "ready", "can start now" + (f" · {route}, {approval['id']} covers {hid}@{h['revision']}"
                                                       if route else "")
+        premises = [f"parent {parent} {_standing(tx, parent)}"] if parent and parent_status != "supported" \
+            and kind != "parent" else []
+        premises += [f"assumes {e['id']} {_standing(tx, e['id'])}" for e in tx.out(hid, "assumes")
+                     if tx.require(e["id"])["evidence_status"] != "supported"]
+        text += (" · " + "; ".join(premises) if premises else "") + (
+            f" · route decision {route} covers it: rl show {route}" if approval and kind != "ready" else "")
         shown = f"{tier} ({tiers[tier]})" if tier in tiers else tier
         rows.append(Row(hid, h.get("label") or hid, h["title"], shown, kind, text,
-                        open_tasks[hid][0]["id"] if kind == "task" else ""))
+                        open_tasks[hid][0]["id"] if kind == "task" else "", "; ".join(premises)))
     return rows
 
 
-def schedule_counts(rows: list[Row]) -> str:
-    """"10 can start now, 2 wait on a parent": the table's rows by state, for a line."""
+def _standing(tx: Tx, hid: str) -> str:
+    """Where a hypothesis stands, short: its evidence state, or its disposition while nothing is concluded."""
+    h = tx.require(hid, "Hypothesis")
+    if h["evidence_status"] != "untested":
+        return h["evidence_status"]
+    return "untested" if h["disposition"] == "active" else h["disposition"]
+
+
+def schedule_counts(kinds: list[str]) -> str:
+    """"10 can start now, 2 wait on a parent": the rows' states (and, for an approval's receipt, what became of the rest
+    of what it covered), for a line."""
     names = {"task": "have a task", "deferred": "deferred", "paused": "paused", "doubt": "wait on a doubt",
-             "candidate": "candidates", "approval": "wait on approval", "tier": "need a tier",
-             "parent": "under a parent not supported", "ready": "can start now"}
-    return ", ".join(f"{n} {names[k]}" for k in names if (n := sum(1 for r in rows if r.kind == k)))
+             "approval": "wait on approval", "candidate": "candidates", "tier": "need a tier",
+             "parent": "under a parent not supported", "ready": "can start now", "decided": "decided",
+             "retired": "retired", "changed": "changed since", "stage": "stages of other routes"}
+    return ", ".join(f"{n} {names[k]}" for k in names if (n := kinds.count(k)))
 
 
 def repository_due(tx: Tx, config: dict) -> bool:
     """The coordinator still makes the project's GitHub repository once the user has approved the tree (rl compute
     repo, design 2026-12-01, 18.17): compute.repository is github-private, no compute.repository event says that it was
-    made or tried, whatever came of it, and no hypothesis task has been made yet."""
+    made or tried, whatever came of it, no hypothesis task has been made yet, and the user approved a recorded tree
+    (a tree recorded without their approval pushes nothing: review point 1, finding 6)."""
     from .project import compute_repository
-    return compute_repository(config) == "github-private" and not tx.all("Event", type="compute.repository") \
-        and not tx.all("Task", kind="hypothesis")
+    if compute_repository(config) != "github-private" or tx.all("Event", type="compute.repository") \
+            or tx.all("Task", kind="hypothesis"):
+        return False
+    recorded = {e["entity_id"] for e in tx.events("tree.recorded")}
+    return any(approved_ask(a) and a.get("decision_id") in recorded for a in tx.all("Ask"))
 
 
 def _builder_instance(tx: Tx, actor: Actor) -> dict | None:
@@ -912,16 +939,43 @@ def receive(store: Store, actor: Actor | None, route: str) -> dict:
 
 
 def received_schedule(tx: Tx, project: Project, route: str) -> list[str]:
-    """The routes an approval covers, with where each stands, and whether rl compute repo is still due: the coordinator
-    schedules from this (it is no to-do item; design 2026-12-07, 3.2)."""
-    covered = {e["id"] for e in tx.out(route, "decides") if e["label"] == "Hypothesis"}
-    rows = [r for r in schedule_rows(tx, project) if r.id in covered]
-    out = [f"routes {route} covers: {len(rows)}" + (f" ({schedule_counts(rows)})" if rows else
-                                                   " (none is waiting to be scheduled)")]
-    if rows:
+    """What an approval covered, each hypothesis as H@revision with where it stands now: its row of the schedule
+    table; decided; a stage of a route; or revised since, so no longer covered. Then the count by where they stand,
+    the routes that can start now among them, and whether rl compute repo is still due: the coordinator schedules from
+    this (it is no to-do item; design 2026-12-07, 3.2). The stages of a covered route are counted, not listed."""
+    from .research import STAGE, route_of
+    table = {r.id: r for r in schedule_rows(tx, project)}
+    edges = [(tx.require(e["id"], "Hypothesis"), e.get("revision")) for e in tx.out(route, "decides")
+             if e["label"] == "Hypothesis"]
+    covered = {h["id"] for h, _ in edges}
+    kinds, lines, folded = [], [], 0
+    for h, rev in edges:
+        at = f"@{rev}" if rev is not None else ""
+        if h.get("kind") == STAGE:  # a stage needs no approval of its own
+            top = route_of(tx, h["id"])
+            if top in covered:
+                folded += 1
+                continue
+            kind, where = "stage", f"a stage of route {top}" if top else "a stage"
+        elif rev is not None and rev != h["revision"]:
+            kind, where = "changed", f"now at @{h['revision']}, not covered by this approval"
+        elif h["id"] in table:
+            kinds.append(table[h["id"]].kind)
+            lines.append(f"  {table[h['id']].line(at)}")
+            continue
+        elif h["evidence_status"] != "untested":
+            kind, where = "decided", f"decided: {h['evidence_status']}"
+        else:
+            kind, where = "retired", h["disposition"]
+        kinds.append(kind)
+        lines.append(f"  {h.get('label') or h['id']} {h['id']}{at} {h['title']} · {where}")
+    out = [f"routes {route} covers: {len(kinds)}" + (f" ({schedule_counts(kinds)})" if kinds else " (none is waiting "
+                                                                                                "to be scheduled)")
+           + (f"; {folded} stage(s) under them" if folded else "")]
+    if any(r.id in covered for r in table.values()):
         out.append("you schedule them: rl task create --kind hypothesis --targets H-x --priority N --reason ..; "
                    "rl task release T-x")
-    out += [f"  {r.line()}" for r in rows]
+    out += lines
     if repository_due(tx, project.config):
         out.append("rl compute repo is not done yet: run it once, before the first task (a warning from it is the "
                    "user's to handle; the research does not wait for it)")
@@ -1058,7 +1112,7 @@ def record(store: Store, actor: Actor | None, approval: str | None = None) -> di
             tx.event("hypothesis.added", hid, f"{label}: {h['title']} (tree {dec})")
             ids[h["key"]] = hid
             made.append((label, hid, h))
-            if doubt and not decided(h):
+            if doubt and not decided(h) and h["kind"] != "stage":  # a stage is active whatever its doubt: no user item
                 doubted.append((hid, doubt["lack"]))
             if h["kind"] == "competing":
                 competing.append(hid)
@@ -1195,7 +1249,8 @@ The unit of a stage is a gate, not a section of the document; what is inside it 
 calibration, validity checks) stays work under the route. A plan that gives no gates, or only says "small first,
 then large", gets the route alone: do not split it. Its scientist plans the test from cheap to costly and adds,
 branches and retires the stages itself while testing; the coordinator schedules routes only. Tiers and doubts go on
-routes only: a stage takes no tier (the route's budget covers all its stages) and no doubt.
+routes: a stage takes no tier (the route's budget covers all its stages), and a doubt on a stage is kept as written
+(the stage stays active; the user is asked only about routes).
 
 ## Shared preparation: the root
 

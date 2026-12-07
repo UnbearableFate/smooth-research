@@ -349,6 +349,17 @@ def conclusion_flags(tx: Tx, decision_id: str, judgement: dict | None = None) ->
     return out
 
 
+def decided(tx: Tx, decision_id: str) -> set[str]:
+    """The hypotheses a draft verdict or stop decides (its decides edges)."""
+    return {e["id"] for e in tx.out(decision_id, "decides") if e["label"] == "Hypothesis"}
+
+
+def same_hypotheses(a: set[str], b: set[str]) -> bool:
+    """Two drafts of one task are on the same work when they decide a hypothesis in common (a task holds several
+    stages, each its own work); a draft with no recorded target counts as the task's work, as it did."""
+    return not (a and b) or bool(a & b)
+
+
 def latest_round(tx: Tx, task_id: str, kind: str) -> dict | None:
     """The task's newest review round of a kind (rounds in id order: RV-9999 before RV-10000)."""
     rounds = [t for t in task_rounds(tx, task_id) if t.get("review_kind") == kind]
@@ -409,7 +420,8 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
         if current is None:
             if not recheck_of:
                 live = [t for t in tx.all("Ticket", review_kind=kind) if t["kind"] == "review"
-                        and not round_ended(tx, t) and _same_work(t, kind, task_id, target)]
+                        and not round_ended(tx, t) and _same_work(t, kind, task_id, target)
+                        and (kind == "design" or _decides_alike(tx, t, target))]
                 if live:
                     warnings.append(f"{live[-1]['id']} is still open on {task_id or target} ({live[-1]['status']}): "
                                     f"a recheck goes on in it (--recheck-of {live[-1]['id']}); this opens another "
@@ -467,6 +479,12 @@ def _same_work(t: dict, kind: str, task_id: str | None, target: str) -> bool:
     if kind == "design" or task_id:
         return t.get("task_id") == task_id
     return t.get("target_id") == target
+
+
+def _decides_alike(tx: Tx, t: dict, target: str) -> bool:
+    """Whether the draft a conclusion round reviews now decides a hypothesis the draft given does."""
+    draft = (t.get("passes") or [{}])[-1].get("target") or t.get("target_id")
+    return bool(draft) and same_hypotheses(decided(tx, draft), decided(tx, target))
 
 
 def _recheck_round(tx: Tx, rv: str, kind: str, task_id: str | None, target: str) -> dict:
