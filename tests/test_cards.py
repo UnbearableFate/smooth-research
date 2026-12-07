@@ -12,7 +12,7 @@ C, S = "coordinator", "scientist-H1"
 
 def test_every_card_is_within_its_length_and_the_common_part_within_its_own():
     assert len(cards.COMMON.strip()) <= cards.COMMON_LIMIT == 1300
-    assert cards.LIMITS == {"coordinator": 4500, "scientist": 5500, "researcher": 4500, "reviewer": 3800,
+    assert cards.LIMITS == {"coordinator": 4500, "scientist": 6000, "researcher": 4500, "reviewer": 3800,
                             "tree": 3000, "advisor": 2000}
     assert set(cards.LIMITS) == set(cards.CARDS)
     for role, limit in cards.LIMITS.items():

@@ -11,6 +11,8 @@
   panes).
 - Claude Code asks whether to trust a new worktree's folder: rl answers that question for the folder it opened the
   session in. Every other dialog is recorded for the coordinator (`rl agent dialog`, `rl agent answer`).
-- Subagents (Agent tool `model`) run on a lower tier than the session: Fable → Opus or below, Opus → Sonnet or
-  Haiku, Sonnet → Haiku. The tree is drafted by a session of its own (the tree builder, `models.tree`), not by a
-  subagent.
+- Subagents (Agent tool) run on the model the pack head names, the first claude entry of `models.researcher`: its
+  family is `model` (sonnet, opus, haiku, fable) and its @effort is `effort`. Start a fresh one, not `fork`: a fork
+  keeps your model and rereads your whole conversation. For a task's work, point it at the task's worktree (`rl show
+  T-x`), one subagent per worktree, without `isolation: worktree` (that makes a worktree rl does not know). The tree
+  is drafted by a session of its own (the tree builder, `models.tree`), not by a subagent.

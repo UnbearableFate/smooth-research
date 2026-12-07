@@ -152,7 +152,7 @@ def test_releasing_one_hypothesis_task_opens_one_scientist_named_after_it(projec
     assert s["herdr_tab"] in fake.tabs and S in fake.prompts[-1][1]
     pack = ok(rl("pack", who=S))
     assert "Hypothesis task card" in pack and "the cheapest test" in pack  # (the role card's)
-    assert "dispatch it to a researcher" in pack and "many at once" not in pack
+    assert "choose who does it" in pack and "many at once" not in pack
     assert pack.count("a reference, not a script") == 1  # said once: in the card, not again in the pack (design 12-01, G4)
     # the plan is read whole and the constraints are pointed to (11-29), not only the hypothesis's section
     root = project.project.root  # in full, from the project's main checkout: a worktree does not have them (design 12-01, G1)

@@ -18,7 +18,7 @@ from pathlib import Path
 from . import documents, gitops, inbox, labels, refs
 from .cards import LIMITS as CARD_LIMITS, bug_reports_line, card
 from .flags import line as flagline, open_flags
-from .project import constraint_tiers
+from .project import constraint_tiers, usable_entries
 from .research import (STAGE, brief, last_final, parent_of, range_of, route_of, stages_of, task_design,
                        task_experiment, tree_lines)
 from .reviews import blocking, open_issues, open_notes, per_round, round_ended, target_text, task_rounds
@@ -392,15 +392,29 @@ def build(store: Store, actor: Actor) -> dict:
         else:
             raise RLError("INVALID", f"no pack for {actor.name}")
         blocks = body + _safe("Your inbox", "rl inbox", lambda: _inbox(tx, store, actor.name), KEEP)
+        subagents = subagent_line(store, tx, actor.name)
     from .launch import rl_command
     cli = rl_command(store.project)
     head = (f"# Pack · {actor.name} · {now_utc()[:16]} UTC\nRead from the records only; nothing was queried."
             + (f"\nThe CLI is {cli}: write that path wherever this pack says `rl`." if cli != "rl" else "")
-            + f"\n{bug_reports_line(store.project.root)}")
+            + (f"\n{subagents}" if subagents else "") + f"\n{bug_reports_line(store.project.root)}")
     top = head + "\n\n" + card(role) + "\n\n"
     # the whole pack is counted, head and card too; the savings of a short card are not given to the body
     text = top + _fit(blocks, min(BUDGETS[role], CAPS[role] - len(top)))
     return {"pack": text, "summary": text}
+
+
+def subagent_line(store: Store, tx: Tx, name: str) -> str | None:
+    """The model a session's subagents run on (the user, 2026-12-07): the first models.researcher entry of the
+    session's own host, as its latest session record names it. None before a session record names a host: a pack is
+    read by its session, which has one by then."""
+    rows = tx.all("Session", name=name)
+    host = rows[-1].get("host") if rows else None
+    if not host:
+        return None
+    mine = [e for e in usable_entries(store.project.config, "researcher") if e.entry == host]
+    return (f"Subagent model: {mine[0]}." if mine else
+            f"Subagent model: models.researcher has no {host} entry; use one smaller than yours.")
 
 
 # -- coordinator ----------------------------------------------------------------------------------------------

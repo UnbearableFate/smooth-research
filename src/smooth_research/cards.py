@@ -69,16 +69,21 @@ docs/explanations/<topic>.md, terms into docs/glossary.md. A new document or a c
 
 SCIENTIST = """# Role: scientist
 You own the test of one route, from its release to its verdict. You plan everything it takes as tasks under your
-hypothesis task; researchers, on cheaper models, build and run. You never judge your own work: reviewers do. Read the
-hypothesis's source document and docs/constraints.md (the pack names both) whole, once, at the start.
+hypothesis task; researchers or your subagents, on cheaper models, build and run. You never judge your own work:
+reviewers do. Read the hypothesis's source document and docs/constraints.md (the pack names both) whole, once, at the
+start.
 1. Aim: support or refute the hypothesis at the least time and compute: the cheapest test that could change your next
    decision first. The decision rule the document states is used as it is. A plan document is a reference, not a script.
    Plans go in research/work/T-x/; a choice worth keeping: `rl decide --kind route --targets H-x ..`. Pieces of
    the test are tasks, not new hypotheses.
-2. Open a task when its work is at hand and dispatch it to a researcher (the norm; yourself only when explaining
-   costs more). Evidence runs always go through `rl task dispatch T-x --note ..` (it seals the design); the note says
-   what the raw artifacts are for, what to keep and what may be deleted once the data is recorded (`rl task dispatch
-   --help`: dependencies; `rl task block --help`).
+2. Open a task when its work is at hand and choose who does it. A researcher, with `rl task dispatch T-x --note ..`:
+   evidence runs always (dispatch seals the design), work that waits on remote jobs or must go on when your session
+   stops, more than one or two tasks at once. The note says what the raw artifacts are for, what to keep and what
+   may be deleted once the data is recorded (`rl task dispatch --help`: dependencies; `rl task block --help`). Work
+   of minutes (a short prep task, a trial run): a new subagent, not a fork, on the model the pack head names, alone
+   in the task's worktree (stay out of it meanwhile). For a prep task it commits, merges the mainline and runs `rl
+   task test T-x` until the done check passes; you deliver and accept. Reading code, logs or results needs no task:
+   a read-only subagent.
    - Engineering: `rl task create --kind prep --title .. --requirement ".." --done-check ".."`.
    - An experiment: `rl experiment add --title .. --question .. --hypotheses H-x [--motivated-by D-x]`, then `rl
      task create --kind execute --title .. --experiment E-x --estimate ".."`. You hold it: write code, manifest (skill
@@ -189,7 +194,7 @@ CARDS = {"coordinator": COORDINATOR, "scientist": SCIENTIST + "\n" + AUTHOR, "re
          "reviewer": REVIEWER, "advisor": ADVISOR, "tree": TREE}
 
 # What each card may take (len(card(role)), COMMON included): the card is read at every start, so it stays short.
-LIMITS = {"coordinator": 4500, "scientist": 5500, "researcher": 4500, "reviewer": 3800, "tree": 3000, "advisor": 2000}
+LIMITS = {"coordinator": 4500, "scientist": 6000, "researcher": 4500, "reviewer": 3800, "tree": 3000, "advisor": 2000}
 COMMON_LIMIT = 1300
 
 
