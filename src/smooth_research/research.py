@@ -735,9 +735,16 @@ def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale:
                               "by": "cli", "stuck": f"the phase report of {recs[0]['id']} is on the research page"})
         fl.write(tx, dec)
         tx.event("decision.draft" if not final else "decision", dec, f"{kind} {', '.join(targets)}: {rationale}")
+    staged = kind in ("verdict", "stop") and all(r.get("kind") == STAGE for r in recs)  # a stage is its scientist's own step
+    if final:
+        nxt = []
+    elif staged:
+        nxt = [f"rl decide --final {dec}; a review (rl review request {dec}) is yours to ask for, and due before a "
+               "costlier stage"]
+    else:
+        nxt = [f"rl review request {dec} --kind conclusion; when it passes, rl decide --final {dec}"]
     return _result(dec, f"{dec} {kind} {'final' if final else 'draft'} on {', '.join(targets)}", fl,
-                   warnings=warnings, next=[] if final else [
-                       f"rl review request {dec} --kind conclusion; when it passes, rl decide --final {dec}"])
+                   warnings=warnings, next=nxt)
 
 
 def finalize(store: Store, actor: Actor, dec: str) -> dict:
@@ -783,8 +790,6 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
             if d["kind"] == "verdict" and h["disposition"] == "candidate":
                 changes["disposition"] = "active"
             tx.update(h["id"], changes)
-            if changes.get("evidence_status") == "supported" and h["evidence_status"] != "supported":
-                tx.event("hypothesis.gate_opened", h["id"], dec)
             for ev in supports:
                 tx.link("supports", ev, h["id"], revision=h["revision"])
             for ev in challenges:

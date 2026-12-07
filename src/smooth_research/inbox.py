@@ -23,8 +23,9 @@ from datetime import datetime, timezone
 
 from . import gitops
 from .project import limit, reviews_per_round
-from .research import task_design
-from .reviews import ended, open_issues, open_notes, pass_key, round_author, round_ended, target_text
+from .research import STAGE, route_of, task_design
+from .reviews import (decided, ended, open_issues, open_notes, pass_key, round_author, round_ended, same_hypotheses,
+                      target_text)
 from .roles import scientist_of, session_name, task_of
 from .runs import attempt_status, executing, hears, settled
 from .schema import TASK_DONE
@@ -118,10 +119,11 @@ class Rules:
         self.tasks = tx.all("Task")
         self.by_id = {t["id"]: t for t in self.tasks}
         self.tickets = tx.all("Ticket")  # in id order, as reviews.latest_round reads them
-        self.latest: dict[tuple, dict] = {}  # (task, review kind) -> its newest round, the same choice
+        self.rounds: dict[tuple, list[dict]] = {}  # (task, review kind) -> its rounds in id order
         for t in self.tickets:
             if t["kind"] == "review" and t.get("task_id"):
-                self.latest[(t["task_id"], t.get("review_kind"))] = t
+                self.rounds.setdefault((t["task_id"], t.get("review_kind")), []).append(t)
+        self._decided: dict[str, set[str]] = {}
         self.asks = tx.all("Ask")
         self.attempts = tx.all("Attempt")
         self.runs = {r["id"]: r for r in tx.all("Run")}
@@ -669,8 +671,8 @@ class Rules:
             if r.get("review_kind") not in ("design", "conclusion") or r["status"] == "escalated":
                 self.resting.add(r["id"])  # older records: tree rounds, escalated rounds
                 continue
-            newest = self.latest.get((r.get("task_id"), r.get("review_kind"))) if r.get("task_id") else None
-            if newest and newest["id"] != r["id"]:
+            d = decisions.get(p.get("target") or r.get("target_id") or "") if r["review_kind"] == "conclusion" else None
+            if self.superseded(r, d, decisions):
                 self.resting.add(r["id"])  # a newer round on the same work says what comes next
                 continue
             author = round_author(self.tx, r)
@@ -717,9 +719,9 @@ class Rules:
                              cmd="rl pack", note=self.with_flags(r, listed(left) if dispatch_wait(self.tx, task) else None),
                              extra={"pass": f"{r['id']}.{pass_key(r)}"})
                 continue
-            d = decisions.get(p.get("target") or r.get("target_id") or "")
             newer = [x for x in self.decisions if r.get("task_id") and x.get("task_id") == r["task_id"] and d
-                     and x["id"] != d["id"] and x["kind"] in ("verdict", "stop") and x["created_at"] > since]
+                     and x["id"] != d["id"] and x["kind"] in ("verdict", "stop") and x["created_at"] > since
+                     and same_hypotheses(self.draft_targets(x["id"]), self.draft_targets(d["id"]))]
             if not d or d["state"] != "draft" or newer or (task and task["state"] not in ("active", "blocked")):
                 self.resting.add(r["id"])  # finalized, superseded by a newer draft, or its task delivered
                 continue
@@ -739,6 +741,29 @@ class Rules:
                                                              "open a new round"),
                          cmd=f"rl decide --final {d['id']}", note=self.with_flags(r, None),
                          extra={"pass": f"{r['id']}.{pass_key(r)}"})
+
+    def draft_targets(self, decision_id: str) -> set[str]:
+        """The hypotheses a draft decides (its decides edges), read once for a pass."""
+        if decision_id not in self._decided:
+            self._decided[decision_id] = decided(self.tx, decision_id)
+        return self._decided[decision_id]
+
+    def superseded(self, r: dict, d: dict | None, decisions: dict[str, dict]) -> bool:
+        """Whether a newer round of the same task is on the same work. A design round's work is the task. A conclusion
+        round's is the hypotheses its draft decides: a task holds several stages, and a round on one stage's draft says
+        nothing of another's (review point 1, finding 1)."""
+        same_task = self.rounds.get((r.get("task_id"), r.get("review_kind")), [])
+        later = same_task[[x["id"] for x in same_task].index(r["id"]) + 1:] if r.get("task_id") else []
+        if r["review_kind"] != "conclusion":
+            return bool(later)
+        if not d:
+            return False
+        mine = self.draft_targets(d["id"])
+        for x in later:
+            theirs = decisions.get((x.get("passes") or [{}])[-1].get("target") or x.get("target_id") or "")
+            if theirs and same_hypotheses(mine, self.draft_targets(theirs["id"])):
+                return True
+        return False
 
     def went_on(self, task_id: str, rv: str) -> bool:
         """A non-test attempt was registered or first bound to a scheduler job after the last answer."""
@@ -940,25 +965,39 @@ class Rules:
                          frm=a.get("answered_by"), note=a.get("answer"))
 
     def upstream(self) -> None:
-        """A final decision changed a hypothesis that an undecided one assumes (4.7)."""
+        """A final decision changed a hypothesis that an undecided one assumes (4.7). A stage is tested under its route's
+        task: that task's holder is told, with the stage named (review point 1, finding 2). One change is told once to
+        a task, whichever of its stages assume it."""
         finals = [d for d in self.decisions if d["state"] == "final" and d["kind"] in ("verdict", "stop")]
+        found: dict[tuple[str, str], tuple[dict, dict, list[tuple[dict, str]]]] = {}
         for d in finals:
+            since = d.get("final_at") or d["created_at"]
             for e in self.tx.out(d["id"], "decides"):
                 for dep in self.tx.inc(e["id"], "assumes"):
                     h = self.tx.require(dep["id"])
                     if h["evidence_status"] != "untested" or h["disposition"] in ("paused", "retired"):
                         continue
-                    for t in self.hyp_tasks(h["id"]):
-                        if t["state"] != "active" or not t.get("holder"):
-                            continue
-                        later = [x for x in self.decisions if x.get("task_id") == t["id"]
-                                 and x["created_at"] >= (d.get("final_at") or d["created_at"])]
+                    stage = h.get("kind") == STAGE
+                    route = route_of(self.tx, h["id"]) if stage else h["id"]
+                    for t in self.hyp_tasks(route) if route else []:
+                        if t["state"] != "active" or not t.get("holder") or (stage and d.get("task_id") == t["id"]):
+                            continue  # (a stage assuming another stage of the route: its scientist made that decision)
+                        # a decision of the task since: for a stage, a route decision (another stage's verdict is no
+                        # answer to this one)
+                        later = [x for x in self.decisions if x.get("task_id") == t["id"] and x["created_at"] >= since
+                                 and (not stage or x["kind"] == "route")]
                         if not later:
-                            self.add(type="upstream-changed", to=t["holder"], subject=t["id"],
-                                     ask=f"{e['id']} changed ({d['id']}): continue, change the design or stop",
-                                     cmd="rl decide --kind route|stop ..", since=d.get("final_at") or now_utc(),
-                                     frm="cli", note=f"{h['id']} assumes {e['id']}",
-                                     extra={"rev": d["id"]})  # each decision that changed it is news (C1)
+                            found.setdefault((t["id"], d["id"]), (t, d, []))[2].append((h, e["id"]))
+        for t, d, hits in found.values():
+            changed = ", ".join(dict.fromkeys(e for _, e in hits))
+            staged = [f"{h['id']} (stage {h['label']})" for h, _ in hits if h.get("kind") == STAGE]
+            self.add(type="upstream-changed", to=t["holder"], subject=t["id"], cmd="rl decide --kind route|stop ..",
+                     ask=f"{changed} changed ({d['id']}): " + (
+                         f"{', '.join(staged)} of your route assume(s) it: continue, change the design, retire the "
+                         "stage or stop" if staged else "continue, change the design or stop"),
+                     since=d.get("final_at") or now_utc(), frm="cli",
+                     note="; ".join(f"{h['id']} assumes {e}" for h, e in hits),
+                     extra={"rev": d["id"]})  # each decision that changed it is news (C1)
 
     def usage(self) -> None:
         """Envelope lines (design 2026-12-01, C1): the item is about one crossing of a line, the instance being the

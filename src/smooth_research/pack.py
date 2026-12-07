@@ -237,7 +237,7 @@ def _tree_work(store: Store, tx: Tx) -> list[str]:
             other.append(f"retained tree draft: recorded by {owner}")
         else:
             other.append("tree draft: research/tree-draft/tree.yaml (awaiting approval; rl view draws it)")
-    if tx.events("tree.recorded") and repository_due(tx, store.project.config):
+    if repository_due(tx, store.project.config):
         other.append("rl compute repo is not done yet: once, before the first task (a warning from it is the user's; "
                      "the research does not wait)")
     other += [f"{t['id']} tree/{t['state']} (an older tree task)" for t in tx.all("Task", kind="tree")
@@ -401,13 +401,18 @@ def _stages(tx: Tx, routes: list[str]) -> tuple[list[str], list[str]]:
 
 def _gate_lines(tx: Tx, exp_id: str) -> list[str]:
     """For a design review: the stage an experiment tests, with its gate, and the nearest stage before it that has a
-    verdict (its state and decision), where one does (design 2026-12-07, 2.5)."""
+    verdict (its state and decision), where one does (design 2026-12-07, 2.5). The experiment tests the revision its
+    tests edge holds; only the current statement is kept, so a stage revised since says so (review point 1, finding 4)."""
     out = []
     for e in tx.out(exp_id, "tests"):
         k = tx.get(e["id"], "Hypothesis")
         if not k or k.get("kind") != STAGE:
             continue
-        out.append(f"tests the stage {labels.name(k)} ({k['id']}); its gate: {k['statement']}")
+        line = f"tests the stage {labels.name(k)} ({k['id']}); its gate: {k['statement']}"
+        if e.get("revision") is not None and e["revision"] != k["revision"]:
+            line += (f" (the experiment was designed against {k['id']}@{e['revision']}; the gate shown is "
+                     f"@{k['revision']}, changed since: rl history {k['id']})")
+        out.append(line)
         before, found = parent_of(tx, k["id"]), None
         while before and (a := tx.require(before, "Hypothesis")).get("kind") == STAGE:
             if a["evidence_status"] != "untested":
@@ -415,10 +420,14 @@ def _gate_lines(tx: Tx, exp_id: str) -> list[str]:
                 break
             before = parent_of(tx, before)
         if found:
+            # its state and its decision from the one verdict finalized last (event order), not the highest number
             verdicts = [d for x in tx.inc(found["id"], "decides") if (d := tx.require(x["id"], "Decision"))["kind"]
                         == "verdict" and d["state"] == "final"]
+            last = max(verdicts, key=lambda d: (max((v["seq"] for v in tx.events("decision", d["id"])), default=0),
+                                                d.get("final_at") or "", d["id"]), default=None)
             out.append(f"the nearest stage before it with a verdict: {labels.name(found)} ({found['id']}) "
-                       f"{found['evidence_status']}" + (f", {verdicts[-1]['id']}" if verdicts else ""))
+                       f"{(last or {}).get('evidence_status_set') or found['evidence_status']}"
+                       + (f", {last['id']}" if last else ""))
         else:
             out.append("no stage before it has a verdict")
     return out

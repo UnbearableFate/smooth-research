@@ -22,7 +22,7 @@ def test_the_tree_is_built_first_and_its_hypothesis_task_goes_to_its_scientist_a
     flow.tree(project, rl)
     assert types(project, c) == ["tree-approval"]  # one handoff for the whole tree: the routes are no items
     out = ok(rl("tree", "receive", "D-0001", who=c))  # they come with it: a table, and the repository still to make
-    assert "routes D-0001 covers: 1 (1 can start now)" in out and "H1 H-0001 Averaging helps · tier low" in out
+    assert "routes D-0001 covers: 1 (1 can start now)" in out and "H1 H-0001@1 Averaging helps · tier low" in out
     assert "rl compute repo is not done yet" in out
     assert types(project, c) == []
     ok(rl("phase", "create", "--title", "Phase 1", who=c))
