@@ -834,8 +834,8 @@ def _wake(store: Store, name: str, open_it: bool, closures: frozenset[str]) -> s
                 waiting = inbox.for_recipient(tx, store.project.config, name)
             if not waiting:
                 return f"{name}: nothing waits on it"
-            return (f"could not notify {name}: {problem}; remedy: rl session open {name} (in a herdr pane) or "
-                    "rl resume")
+            return (f"could not notify {name}: {problem}; remedy: rl session open {name} (in a herdr pane), rl session "
+                    f"open {name} --print for the command that starts it by hand in a terminal, or rl resume")
         s, pane, info = live(store, name)
         if s is not None and tree_is_closing(store.project, s):
             return f"{name}: its previous session is closing; the new request remains open"

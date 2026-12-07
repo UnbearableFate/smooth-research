@@ -1,0 +1,304 @@
+"""The pack is counted whole and cut by importance (design 2026-12-07, 4.2, 4.3): what a role must keep is never cut, what is
+useful goes after what can be dropped, a cut says whose lines and where to read them, a section that cannot be built is one
+line, and the inbox shows six items whole. The pressure tests build each role's heaviest day and hold the whole pack to its cap."""
+
+import json
+import re
+
+import flow
+from flow import ok
+
+from smooth_research import pack
+from smooth_research.pack import DROP, KEEP, USEFUL, Block
+
+C, S, R = "coordinator", "scientist-H1", "researcher-T-0002"
+CUT = re.compile(r"\(cut (\d+) lines?(?:: ([^;]*?))?; ([^)]+)\)")
+
+
+def lines(prefix: str, n: int, width: int = 80) -> list[str]:
+    return [f"{prefix}-{i:04d} " + "x" * width for i in range(1, n + 1)]
+
+
+# -- the fitting -----------------------------------------------------------------------------------------------------------
+
+
+def has(text: str, prefix: str, i: int) -> bool:
+    """Whether the line `prefix-000i xxxx` itself is in the text (a cut note may name the record)."""
+    return f"{prefix}-{i:04d} " + "x" * 80 in text
+
+
+def test_what_can_go_goes_first_then_what_is_useful_and_what_must_stay_is_never_cut():
+    blocks = [Block("Keep", lines("D", 10), KEEP), Block("Useful", lines("T", 10), USEFUL, "rl task list"),
+              Block("Drop", lines("H", 10), DROP, "rl tree")]
+    whole = pack._fit(blocks, 10_000)
+    assert "(cut" not in whole
+    some = pack._fit(blocks, len(whole) - 300)
+    assert not has(some, "H", 1) and has(some, "H", 10) and has(some, "T", 1)  # the drop block lost its oldest lines first
+    assert all(has(some, "D", i) for i in range(1, 11)) and "(cut" in some.split("## Drop")[1]
+    more = pack._fit(blocks, len(whole) - 1300)
+    assert not has(more, "H", 10) and not has(more, "T", 1)  # then the useful ones
+    assert all(has(more, "D", i) for i in range(1, 11))  # the kept block is whole
+    least = pack._fit(blocks, 1)
+    assert all(has(least, "D", i) for i in range(1, 11)) and not has(least, "T", 1) and not has(least, "H", 1)
+
+
+def test_within_a_level_the_largest_block_loses_its_oldest_lines_and_a_text_read_from_its_start_loses_its_end():
+    blocks = [Block("A", lines("A", 3, 20), USEFUL), Block("B", lines("B", 12, 80), USEFUL),
+              Block("C", ["first line", "second line", "third line", "fourth line"], USEFUL, "cat file", from_end=True)]
+    fitted = pack._fit(blocks, len(pack._render(blocks, [[], [], []])) - 600)
+    assert f"A-0001 {'x' * 20}" in fitted  # the small block was left alone
+    assert f"B-0001 {'x' * 80}" not in fitted and has(fitted, "B", 12)  # the oldest of the largest went
+    three = [f"{word} line " + "." * 20 for word in ("first", "second", "third")]
+    cut = pack._fit([Block("C", three, USEFUL, "cat file", from_end=True)], 70)
+    assert "first line" in cut and "second line" not in cut and "third line" not in cut  # from the end
+
+
+def test_a_cut_names_how_many_lines_whose_records_and_the_command_that_brings_them_back():
+    ids = [f"H-{i:04d} a hypothesis" for i in range(1, 15)]
+    fitted = pack._fit([Block("Tree", ids, USEFUL, "rl tree")], 150)
+    m = CUT.search(fitted)
+    assert m and int(m[1]) >= 11 and m[3] == "rl tree"
+    named = m[2].split()
+    assert named[:3] == ["H-0001", "H-0002", "H-0003"] and len(re.findall(r"H-\d{4}", m[2])) == 10 and m[2].endswith("…")
+    nothing = pack._fit([Block("Notes", ["a line without a record id"] * 30, USEFUL, "rl history")], 100)
+    assert re.search(r"\(cut \d+ lines; rl history\)", nothing)
+
+
+def test_blocks_of_one_title_are_one_section_and_an_empty_section_says_none():
+    text = pack._fit([Block("Project", ["plan"], KEEP), Block("Project", ["rules"], USEFUL), Block("Empty", [], USEFUL)],
+                     1000)
+    assert text.count("## Project") == 1 and "plan\nrules" in text and "## Empty\n(none)" in text
+
+
+def test_a_section_that_cannot_be_built_is_one_line_and_the_rest_of_the_pack_is_there():
+    def broken():
+        raise KeyError("a record the section needed")
+    [one] = pack._safe("The tree", "rl tree", broken)
+    assert one.level == KEEP and "this section could not be built" in one.lines[0] and "KeyError" in one.lines[0]
+    assert one.lines[0].endswith("; rl tree)")
+    fine = pack._safe("Other", "rl show", lambda: ["still here"])
+    assert pack._fit([*[one], *fine], 1000).count("## ") == 2 and "still here" in pack._fit([*[one], *fine], 1000)
+
+
+def test_a_failing_section_of_a_real_pack_does_not_take_the_pack_with_it(project, rl, monkeypatch):
+    flow.approved(project, rl)
+    monkeypatch.setattr(pack, "_received", lambda tx: (_ for _ in ()).throw(ValueError("boom")))
+    monkeypatch.setattr(pack, "_phase_lines", lambda tx: (_ for _ in ()).throw(RuntimeError("worse")))
+    out = ok(rl("pack", who=C))
+    assert "this section could not be built: ValueError: boom; rl show T-x" in out and "RuntimeError: worse" in out
+    assert "## Schedule: routes that can start now" in out and "## Your inbox" in out and "Role: coordinator" in out
+
+
+# -- the inbox ---------------------------------------------------------------------------------------------------------------
+
+
+def test_the_inbox_shows_six_items_whole_the_rest_a_line_each_and_a_tree_approval_first(project, rl):
+    flow.tree(project, rl)  # the coordinator has a tree approval waiting
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope",
+          "about 1 cpu·h", "--reason", "now", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    for n in range(12):
+        ok(rl("request", "--stuck", f"question {n}", "--options", "a | b", "--recommend", "a", "--task", "T-0001",
+              who=S))
+    text = ok(rl("pack", who=C)).split("## Your inbox")[1]
+    assert "13 item(s)" in text
+    whole = text.split("(rl inbox lists them")[0]
+    assert whole.count("  ask   ") == 6  # six whole
+    first = text.index("tree-approval")
+    assert first < text.index("decision-request")  # the handoff that cannot wait leads, with its own number
+    n = int(re.search(r"\n(\d+) tree-approval", text)[1])
+    assert "tree-approval" in ok(rl("inbox", "--item", n, who=C))  # the numbers are those of rl inbox --item N
+    rest = [x for x in text.splitlines() if re.match(r"\d+ decision-request  RQ-\d+: ", x)]
+    assert len(rest) == 7 and all("  ask   " not in x for x in rest)  # thirteen items: six whole, seven a line each
+    assert "(rl inbox lists them; rl inbox --item N shows one)" in text
+
+
+def test_a_long_inbox_is_cut_from_its_end_and_says_where_to_read_the_rest():
+    rest = [f"{n} question  MSG-{n:04d}: reply" for n in range(7, 31)]
+    fitted = pack._fit([Block("Your inbox", ["30 item(s)"], KEEP), Block("Your inbox", rest, USEFUL, "rl inbox", from_end=True)],
+                       400)
+    assert "7 question  MSG-0007: reply" in fitted and "30 question  MSG-0030: reply" not in fitted  # the end went first
+    assert re.search(r"\(cut \d+ lines?: MSG-0030", fitted) and "rl inbox)" in fitted
+
+
+# -- the whole pack, on each role's heaviest day ------------------------------------------------------------------------
+
+
+def within(rl, who: str) -> str:
+    text = ok(rl("pack", who=who))
+    role = who.split("-")[0]
+    assert len(text) <= pack.CAPS[role], f"{who}: {len(text)} of {pack.CAPS[role]}"
+    return text
+
+
+def cuts(text: str) -> list[tuple[int, str, str]]:
+    return [(int(n), ids or "", fetch) for n, ids, fetch in CUT.findall(text)]
+
+
+def many_routes(n: int) -> str:
+    out = "why: many routes.\nhypotheses:\n"
+    for k in range(1, n + 1):
+        out += (f"  - key: r{k}\n    kind: main\n    title: Claim {k} holds under condition {k} of the plan\n"
+                f"    statement: mean of 3 beats 1 in setting {k}; supported if it does, challenged if not\n"
+                f"    purpose: whether claim {k} holds\n    source: docs/plan.md § Averaging\n    cost: about 0.01 cpu·h\n"
+                "    tier: low\n")
+    return out
+
+
+def test_the_coordinators_heaviest_day_fits_whole_and_keeps_what_it_must(project, rl):
+    flow.tree(project, rl, draft=many_routes(40))  # forty routes, the approval not yet taken over
+    root = project.project.root
+    (root / "docs" / "constraints.md").write_text(
+        "# Constraints\n" + "\n".join(f"line {n} of the constraints, which are long and say a great deal about limits"
+                                     for n in range(120)) + "\n")
+    for n in range(1, 8):
+        ok(rl("phase", "create", "--title", f"Phase {n} with a long enough title to take room", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope", "about 1 cpu·h",
+          "--reason", "the first", "--phase", "PH-0001", who=C))
+    ok(rl("task", "release", "T-0001", who=C))
+    for n in range(30):  # a long inbox: thirty decision requests behind the tree approval
+        ok(rl("request", "--stuck", f"what to do about {n}: " + "because of the long reasons " * 6, "--options", "a | b",
+              "--recommend", "a", "--task", "T-0001", who=S))
+    text = within(rl, C)
+    assert re.search(r"plan: docs/plan.md", text) and "[cut here:" in text and "constraints.md]" in text  # where they are
+    assert text.count("can start now · D-0001, RQ-0001 covers") == 15 and "+24 more can start now: rl status names them" in text
+    inbox_text = text.split("## Your inbox")[1]
+    assert inbox_text.count("  ask   ") == 6 and inbox_text.index("tree-approval") < inbox_text.index("decision-request")
+    found = cuts(text)
+    assert found and all(fetch for _, _, fetch in found)
+    assert any(re.search(r"(H|T|RQ|MSG)-\d+", ids) for _, ids, _ in found)  # a cut names records
+    status = ok(rl("status"))
+    assert "can start now (the coordinator decides): H-0002" in status  # what the pack shows less of is a command away
+
+
+def test_the_scientists_heaviest_day_fits_whole_and_keeps_its_route_stages_tasks_and_latest_decisions(project, rl):
+    stages = "".join(f"""\
+  - key: s{n}
+    kind: stage
+    parent: {'route' if n == 1 else f's{n - 1}'}
+    title: Stage {n} with a title that is long enough to matter
+    statement: Gate {n} of the route, passed if the estimate holds across all of the seeds and failed if it does not
+    purpose: whether stage {n} passes
+    source: docs/plan.md § Averaging
+    cost: about 0.01 cpu·h
+""" for n in range(1, 25))
+    draft = f"""\
+why: one route with twenty-four stages
+hypotheses:
+  - key: route
+    kind: main
+    title: The route
+    statement: {"A long claim, with its decision rule. " * 30}
+    purpose: whether it holds
+    source: docs/plan.md § Averaging
+    cost: about 0.05 cpu·h
+    tier: low
+""" + stages
+    flow.approved(project, rl, draft=draft)
+    for n in range(1, 31):  # thirty decisions on the route and its stages
+        ok(rl("decide", "--kind", "route", "--targets", "H-0001" if n % 2 else f"H-{1 + n // 2 + 1:04d}", "--rationale",
+              f"decision number {n}: " + "a reason that is long enough to take room " * 4, who=S))
+    with project.write() as tx:  # twenty tasks under it that ended, and three that have not
+        for n in range(20):
+            tx.create("Task", {"id": f"T-{100 + n:04d}", "title": f"Ended task {n} with a long enough title", "kind": "prep",
+                               "state": "accepted", "revision": 1, "creator": S})
+            tx.link("part_of", f"T-{100 + n:04d}", "T-0001")
+        for n in range(3):
+            tx.create("Task", {"id": f"T-{200 + n:04d}", "title": f"Open task {n}", "kind": "prep", "state": "open",
+                               "revision": 1, "creator": S, "holder": S})
+            tx.link("part_of", f"T-{200 + n:04d}", "T-0001")
+    for n in range(12):
+        ok(rl("question", "--to", S, "--on", "T-0001", "--text", f"a question number {n} " + "that goes on " * 8, who=C))
+    text = within(rl, S)
+    section = text.split("## Stages of your route")[1].split("\n## ")[0]
+    assert section.count("[active]") + section.count("[untested]") >= 16 and "Stage 1 with a title" in section
+    decisions = text.split("## Decisions on this hypothesis and its ancestors")[1].split("\n## ")[0]
+    for latest in ("D-0031", "D-0030", "D-0024"):  # the latest eight are there, whatever was cut
+        assert latest in decisions
+    assert all(f"T-{200 + n:04d}" in text for n in range(3))  # the unfinished tasks are kept
+    found = cuts(text)
+    assert found and any("D-" in ids or "T-" in ids for _, ids, _ in found) and all(fetch for _, _, fetch in found)
+
+
+def test_the_researchers_heaviest_day_fits_whole_and_keeps_its_card_attempts_and_findings(project, rl):
+    flow.designed(project, rl)
+    brief = project.project.root / "brief.md"
+    brief.write_text("# Brief\n\n" + "A long design document that goes on and on about the experiment. " * 200)
+    ok(rl("experiment", "set", "E-0001", "--brief", str(brief), who=S))
+    ok(rl("review", "request", "T-0002", who=S))
+    found = [{"category": "method", "severity": "medium", "text": f"finding {n}: " + "it is wrong in this way " * 12,
+              "loc": "src/avg/sim.py"} for n in range(1, 9)]
+    ok(rl("review", "answer", "RV-0001", "--verdict", "fail", "--at", flow.head(project, "T-0002")[:12], "--findings",
+          json.dumps(found), who="reviewer-RV-0001"))
+    ok(rl("task", "dispatch", "T-0002", "--note", "both arms", who=S))
+    for n in range(10):  # ten attempts prepared and never submitted
+        ok(rl("run", "register", "--task", "T-0002", "--request-id", f"p{n}", "--trial", "--arm", "single", "--seed", n,
+              who=R))
+    for n in range(24):  # and a long inbox
+        ok(rl("question", "--to", R, "--on", "T-0002", "--text", f"question {n} " + "to the researcher " * 8, who=S))
+    text = within(rl, R)
+    assert "experiment E-0001@" in text and "design commit:" in text and "semantic tests:" in text  # the sealed design
+    running = text.split("## Jobs still running")[1].split("\n## ")[0]
+    assert running.count("prepared: rl has seen no submission") >= 4
+    open_findings = text.split("## Open review rounds and findings")[1].split("\n## ")[0]
+    assert open_findings.count("RV-0001#F") >= 5 and "finding 1:" in open_findings
+    assert text.split("## Your inbox")[1].count("  ask   ") == 6
+    assert cuts(text) and all(fetch for _, _, fetch in cuts(text))
+
+
+def test_the_reviewers_heaviest_day_fits_whole_and_keeps_the_tests_the_gate_and_the_open_findings(project, rl):
+    from test_routes import direction
+    flow.designed(project, rl, draft="why: a route with stages.\nhypotheses:\n" + direction("a", "A holds"),
+                  hypotheses="H-0003")  # the experiment tests stage P1, under P0
+    brief = project.project.root / "brief.md"
+    brief.write_text("# Brief\n\n" + "A long design document that goes on and on about the experiment. " * 200)
+    ok(rl("experiment", "set", "E-0001", "--brief", str(brief), who=S))
+    for round_ in range(2):  # a long review history: two ended rounds that left medium findings open
+        ok(rl("review", "request", "T-0002", who=S))
+        rv = f"RV-{round_ + 1:04d}"
+        for turn in range(2):
+            found = [{"category": "method", "severity": "medium", "text": f"round {round_} review {turn} finding {n}: "
+                      + "it is wrong in this way " * 10, "loc": "src/avg/sim.py"} for n in range(1, 4)]
+            ok(rl("review", "answer", rv, "--verdict", "fail", "--at", flow.head(project, "T-0002")[:12], "--findings",
+                  json.dumps(found), who=f"reviewer-{rv}"))
+            if turn == 0:
+                wt = flow.worktree(project, "T-0002")
+                (wt / f"n{round_}.txt").write_text("x\n")
+                flow.git(wt, "add", "-A")
+                flow.git(wt, "commit", "-qm", "fix")
+                ok(rl("task", "test", "T-0002", who=S))
+                ok(rl("review", "request", "T-0002", "--recheck-of", rv, who=S))
+    for _ in range(3):
+        ok(rl("task", "test", "T-0002", who=S))  # records at the commit the third round is of
+    ok(rl("review", "request", "T-0002", who=S))  # the third round, the one the reviewer has now
+    ok(rl("discuss", "RV-0003", "--text", "a long question " * 40, who=S))
+    text = within(rl, "reviewer-RV-0003")
+    assert "answer with --at" in text and "tests recorded at" in text and "tests the stage H1.1.1 (H-0003)" in text
+    assert "the nearest stage before it" in text or "no stage before it has a verdict" in text
+    assert text.count("\ntest pass:") == 2  # the latest two are whole
+    assert "open findings of earlier rounds of this task" in text and "RV-0001#F" in text
+    assert "semantic tests:" in text and "commit under review:" in text
+    assert all(fetch for _, _, fetch in cuts(text))
+
+
+def test_a_conclusion_review_keeps_what_the_draft_rests_on_that_no_longer_holds(project, rl):
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "simulated both arms " * 20, "--means", "averaging helps here " * 20, who=S))
+    ok(rl("review", "request", "D-0003", who=S))
+    with project.read() as tx:
+        result = next(r["id"] for r in tx.all("Result"))
+    ok(rl("run", "reject-result", result, "--reason", "the run's config was wrong", who="researcher-T-0002"))
+    text = within(rl, "reviewer-RV-0002")
+    assert "the draft rests on what no longer holds" in text and "sealed design E-0001@" in text
+    assert "answer with --at D-0003" in text
+
+
+def test_every_pack_is_within_its_cap_on_an_ordinary_day(project, rl):
+    flow.concluded(project, rl)
+    for who in (C, S, R, "reviewer-RV-0002"):
+        text = within(rl, who)
+        assert len(text) <= pack.CAPS[who.split("-")[0]]
+    assert pack.CAPS == {"coordinator": 10500, "scientist": 17500, "researcher": 11500, "reviewer": 9800, "advisor": 8000,
+                         "tree": 15000}

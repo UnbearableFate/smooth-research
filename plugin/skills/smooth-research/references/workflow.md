@@ -74,18 +74,25 @@ corrected), put before the conclusion reviewer, and flagged (`basis-broken`) whe
 
 ### Raw artifact handoff
 
-The experimenter records the experiment data and lists the raw files in `artifacts`, with each file's absolute
-local or shared `path` or its resource `uri`. Keep raw files out of Git. When an unsuccessful attempt leaves
-files, import a partial result before retrying or marking its end handled. The delivery's check lines show the
-result IDs and recorded addresses. Resolve any ambiguous older relative paths before deciding what to delete.
+What happens to the raw files of a run is written down when the work is dispatched, not asked about at every
+delivery.
 
-With the delivery, use `{{rl}} question --to <scientist> --on RES-x [--ref RES-y,RES-z] --text ..` to ask for a
-decision on those files and mention planned reuse. The supervising scientist replies on that question and names
-the files to delete or retain. Once the experiment data is recorded, delete large files such as checkpoints
-whenever possible. For each retained large file, record its address and the concrete follow-up that needs it.
-The experimenter carries out the decision after the job ends and closes the question. If the scientist ran the
-experiment on their own task, they hand the decision to the coordinator. The same handoff applies when a task is
-cancelled and leaves files. Resolve the disposition of raw files in the worktree before removing it.
+- The scientist's dispatch note (`{{rl}} task dispatch T-x --note ..`) says what to keep and for what, and what may be
+  deleted once the data is recorded. A trial of the scientist's own follows `docs/constraints.md`: nobody is asked.
+- The experimenter records the experiment data and lists every raw file in `artifacts`, failed attempts' too, each
+  with its absolute local or shared `path` or its resource `uri` (keep raw files out of Git; an unsuccessful attempt
+  that leaves files gets a partial result imported before a retry or `{{rl}} run handled`). It handles them as the
+  note says. A file the note does not cover stays as it is, and the delivery says where it is. Nothing is deleted
+  unless someone decided on those files. `{{rl}} task check` shows the recorded addresses and the dispatch note.
+- The scientist replies only on the files the note did not cover (`{{rl}} question --to <scientist> --on RES-x [--ref
+  RES-y,RES-z] --text ..` to ask; `{{rl}} reply MSG-x --text ..` to answer; the experimenter closes it once it has
+  carried the decision out). For a retained large file, record its address and the concrete follow-up that needs it.
+- A decision covers the files, the scope and the purpose it names, no more. What it leaves to someone with the
+  authority goes to them: another copy on a remote resource, space beyond a storage quota, files someone else may
+  need to replay, and what `docs/constraints.md` keeps for the user (the coordinator asks them). When it is not clear
+  who allowed what, keep the originals: the analysis goes on without deleting anything.
+- The same applies when a task is cancelled and leaves files. Resolve the disposition of raw files in a worktree
+  before removing it, and record the new address of anything preserved elsewhere.
 
 ## Compute resources and remote runs
 

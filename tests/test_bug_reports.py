@@ -1,6 +1,7 @@
 """Every role records plugin problems in the project's docs/bug-reports/ (design 2026-11-30 bugfix 010-012, 6)."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -13,11 +14,16 @@ from smooth_research.store import Store
 from conftest import git
 
 
-def test_every_role_card_carries_the_rule_without_naming_the_directory():
+def test_every_role_card_carries_the_rule_without_naming_the_directory_and_the_details_are_in_the_skill():
     for role in CARDS:
-        text = card(role)
-        assert "the pack head names for them" in text and "mkdir -p" in text, role
-        assert "Do not change" in text and "bug-report" not in text, role
+        text = " ".join(card(role).split())
+        assert "A plugin problem" in text and "in the directory the pack head names" in text, role
+        assert "set -C" in text and "references/team.md" in text and "bug-report" not in text, role
+    team = (Path(__file__).resolve().parents[1] / "plugin/skills/smooth-research/references/team.md").read_text()
+    team = " ".join(team.split())
+    for detail in ("the directory the pack head names", "mkdir -p", "NNN-<short-english-slug>.md", "set -C; cat > file",
+                   "Do not change the plugin", "who you are and when", "the symptom", "the plugin build"):
+        assert detail in team, detail
 
 
 def test_the_pack_names_the_main_checkouts_directory_from_a_task_worktree(project, monkeypatch, tmp_path):

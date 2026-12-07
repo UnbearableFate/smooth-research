@@ -90,8 +90,8 @@ def test_a_finding_of_an_older_record_that_is_low_is_read_as_a_note():
 def test_the_cards_say_what_a_review_is_for_and_what_severity_means():
     reviewer, author = " ".join(REVIEWER.split()), " ".join(AUTHOR.split())
     assert "What a review is for: that the research tests its hypotheses truthfully" in reviewer
-    assert "Pass when no medium or high finding stays open; low notes may stay." in reviewer
-    assert "a method finding, medium or higher (a test that did not run is not a note)" in reviewer
+    assert "Pass when no medium or high finding stays open (low notes may stay)" in reviewer
+    assert "a method finding, medium or higher" in reviewer and "test records in your pack" in reviewer
     assert "low, a note the author may skip" in reviewer
     assert "ends the round (low notes may stay)" in author and "low notes need no answer" in author
     assert "could not change the answer nor stop the runs may be rejected for that reason" in author

@@ -140,6 +140,8 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
                     artifacts.append(f"  {result['attempt_id']} {result['id']}{role} {key}: {address}")
     if artifacts:
         lines += ["run artifacts (recorded addresses):", *dict.fromkeys(artifacts)]
+        if task.get("dispatch_note"):  # what the dispatch said to do with them: only files it does not cover are asked about
+            lines.append(f"dispatch note (what to do with the raw artifacts): {task['dispatch_note']}")
     rounds = [r for r in task_rounds(tx, tid) if r.get("review_kind") == "design"]
     if rounds:
         r = rounds[-1]

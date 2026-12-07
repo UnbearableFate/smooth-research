@@ -99,5 +99,5 @@ draws it; the observer redraws it while it runs).
 ## References
 
 - Formats and recipes (manifest, result, observation, compute resources, cluster jobs): [references/workflow.md](references/workflow.md).
-- Sessions, notices, models, dialogs, the observer and subagents: [references/team.md](references/team.md).
+- Sessions, notices, the pack, models, dialogs, the observer, subagents and how to report a plugin problem: [references/team.md](references/team.md).
 - Host notes: [references/host.md](references/host.md).

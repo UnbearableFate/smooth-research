@@ -184,6 +184,72 @@ def flagged(tx: Tx) -> list[tuple[dict, dict]]:
     return sorted(out, key=lambda rf: rf[1].get("at") or "")
 
 
+ID_NUMBER = re.compile(r"([A-Z]+)-(\d+)")
+GROUP_IDS_SHOWN = 600  # characters of the members of one group a status line names
+
+
+def compress_ids(ids) -> str:
+    """Record ids as ranges: RUN-0119..0130, 0132..0300 (a run of three or more with one prefix and consecutive numbers
+    is a range; the prefix is said once for the ids after it that share it; others stay as they are). Long lists end
+    with how many more there are."""
+    found = sorted(set(ids), key=lambda i: ((m := ID_NUMBER.fullmatch(i)) is None, m[1] if m else i,
+                                            int(m[2]) if m else 0, i))
+    tokens: list[tuple[str, int]] = []  # (text, members)
+    prefix, i = None, 0
+    while i < len(found):
+        m = ID_NUMBER.fullmatch(found[i])
+        if not m:
+            tokens.append((found[i], 1))
+            prefix, i = None, i + 1
+            continue
+        j = i
+        while j + 1 < len(found) and (n := ID_NUMBER.fullmatch(found[j + 1])) and n[1] == m[1] \
+                and int(n[2]) == int(ID_NUMBER.fullmatch(found[j])[2]) + 1:
+            j += 1
+        first = found[i] if m[1] != prefix else m[2]
+        last = ID_NUMBER.fullmatch(found[j])[2]
+        tokens.append((f"{first}..{last}" if j - i >= 2 else ", ".join(
+            [first] + [ID_NUMBER.fullmatch(x)[2] for x in found[i + 1:j + 1]]), j - i + 1))
+        prefix, i = m[1], j + 1
+    text, shown = "", 0
+    for token, members in tokens:
+        if len(text) + len(token) > GROUP_IDS_SHOWN and text:
+            return f"{text}, … (+{len(found) - shown} more)"
+        text += (", " if text else "") + token
+        shown += members
+    return text
+
+
+def group_flags(tx: Tx, project, every: list[tuple[dict, dict]]):
+    """(the flags not settled, grouped by code and text, the latest group first; the flags settled since). One cause is
+    one group: the same code with another text is another group (design 2026-12-07, 7)."""
+    groups: dict[tuple[str, str], list[tuple[dict, dict]]] = {}
+    settled_later = []
+    for rec, f in every:
+        if settled(tx, project, rec, f):
+            settled_later.append((rec, f))
+        else:
+            groups.setdefault((f["code"], f.get("text") or ""), []).append((rec, f))
+    ordered = sorted(groups.values(), key=lambda g: max(x[1].get("at") or "" for x in g))
+    return ordered, settled_later
+
+
+def group_line(group: list[tuple[dict, dict]]) -> str:
+    """One line for a group of flags with the same code and text: how many, on which records, one record to look at. A flag
+    alone keeps its own line (who, when)."""
+    rec, f = group[-1]
+    if len(group) == 1:
+        return f"{rec['id']} {line(f)}"
+    ids = [r["id"] for r, _ in group]
+    return (f"[{f['code']}] {f.get('text')} — {len(group)} flags on {len(set(ids))} record(s): {compress_ids(ids)} "
+            f"(rl show {sorted(set(ids), key=_id_order)[0]})")
+
+
+def _id_order(i: str):
+    m = ID_NUMBER.fullmatch(i)
+    return (m[1], int(m[2])) if m else (i, 0)
+
+
 def is_flaggable(rec_id: str) -> bool:
     try:
         return label_of(rec_id) in FLAGGED

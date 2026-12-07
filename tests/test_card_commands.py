@@ -40,7 +40,7 @@ def argv_of(text: str) -> list[str] | None:
         words = shlex.split(text.replace("…", ".."))
     except ValueError:
         return None
-    return [w for w in words if w not in ("..", "...")]
+    return [w for w in words if w not in ("..", "...", "--help", "-h")]  # `rl task test --help`: the command must exist
 
 
 def commands() -> list[tuple[str, str, list[str]]]:

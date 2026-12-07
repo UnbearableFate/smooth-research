@@ -334,14 +334,15 @@ def status_lines(store: Store) -> list[str]:
         lines.append(f"waiting on you ({len(mine)}):")
         lines += [f"  {i.type} {i.subject}: {i.ask}" + (f" — {i.note}" if i.note else "") for i in mine]
         every = [(rec, f) for rec, f in flagmod.flagged(tx) if f["code"] in flagmod.CODES]  # older codes: rl show
-        flagged = [(rec, f) for rec, f in every if not flagmod.settled(tx, store.project, rec, f)]
-        lines.append(f"not done by the process ({len(flagged)}):")
-        lines += [f"  {rec['id']} {flagmod.line(f)}" for rec, f in flagged[-20:]]
-        if len(flagged) > 20:
-            lines.append(f"  … {len(flagged) - 20} earlier: rl show <id> on the records")
-        if len(every) > len(flagged):
-            later = sorted({rec["id"] for rec, f in every if not any(f is g for _, g in flagged)})
-            lines.append(f"  {len(every) - len(flagged)} settled later: rl show {' '.join(later[:6])}")
+        groups, settled_later = flagmod.group_flags(tx, store.project, every)  # one cause, one line (design 12-07, 7)
+        lines.append(f"not done by the process ({sum(len(g) for g in groups)}):")
+        lines += [f"  {flagmod.group_line(g)}" for g in groups[-20:]]
+        if len(groups) > 20:
+            lines.append(f"  … {len(groups) - 20} earlier group(s) of flags ({sum(len(g) for g in groups[:-20])}): "
+                         "rl show <id> on the records")
+        if settled_later:
+            later = sorted({rec["id"] for rec, _ in settled_later})
+            lines.append(f"  {len(settled_later)} settled later: rl show {' '.join(later[:6])}")
         opened = {x["name"]: x for x in tx.all("Session") if x["status"] == "open"}
         idle = sorted({i.to for i in inbox.has_work(items) if i.to not in opened and i.to != "user"})
         lines.append(f"work but no open session ({len(idle)}):")
@@ -1152,7 +1153,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--done-check")
     s.add_argument("--estimate")
     s.add_argument("--mandate", help="a mandate document file")
-    s.add_argument("--depends-on")
+    s.add_argument("--depends-on", help="tasks whose outputs it uses (T-x,T-y): it waits without a worktree until they "
+                   "are accepted, then its branch is made from the mainline; pieces that use each other's output are one "
+                   "task, or ordered like this, not dispatched side by side")
     for name in ("claim", "check"):
         ss.add_parser(name).add_argument("id")
     s = ss.add_parser("accept")
@@ -1163,16 +1166,29 @@ def build_parser() -> argparse.ArgumentParser:
         s = ss.add_parser(name)
         s.add_argument("id")
         s.add_argument("--reason", required=True)
-    s = ss.add_parser("test")
+    s = ss.add_parser("test", help="run the task's tests at its committed head and record the outcome",
+                      description="Runs the execute task's semantic tests (the prep task's done check) in its worktree at "
+                                  "the committed head and records the command, the result and the output tail: the "
+                                  "reviewer sees that record. It stops after 30 minutes: a longer test is a job "
+                                  "(rl run register --purpose design-test, then --record pass|fail --attempt ATT --log "
+                                  "<a file the reviewer can read>).")
     s.add_argument("id")
     s.add_argument("--record", choices=["pass", "fail"], help="the outcome of a test job (compute.tests: job)")
     s.add_argument("--attempt", help="the test job's attempt (registered with --purpose design-test)")
     s.add_argument("--commit", help="with --record: the commit the job tested (checked against its run)")
-    s.add_argument("--log")
-    s = ss.add_parser("dispatch")
+    s.add_argument("--log", help="with --record: where the job's log is (a local file the reviewer's pack reads the end of)")
+    s = ss.add_parser("dispatch", help="hand a task to its researcher; the evidence runs' design is sealed",
+                      description="Hands the task to its researcher (a session opens for it). The design is sealed here: "
+                                  "a changed design is a new revision. The note says what to do with the raw artifacts: "
+                                  "what to keep and for what, what may be deleted once the data is recorded. A task "
+                                  "that waits on tasks not accepted yet (--depends-on) records its researcher and opens "
+                                  "nothing: when the last is accepted its branch is made and the researcher told; to "
+                                  "start earlier, rl task claim T-x or rl session open researcher-T-x.")
     s.add_argument("id")
-    s.add_argument("--note")
-    s = ss.add_parser("block")
+    s.add_argument("--note", help="what to do with the raw artifacts, and anything the researcher needs besides the card")
+    s = ss.add_parser("block", description="Hand a blocker to its answerer (--reason), or pause the dispatch work while "
+                                           "the task waits on a request or another task (--waits-on): the review or next "
+                                           "step returns when that ends; --clear-wait resumes early.")
     s.add_argument("id")
     mode = s.add_mutually_exclusive_group(required=True)
     mode.add_argument("--reason", choices=["design", "mandate", "question"], help="hand a blocker to its answerer")
@@ -1287,7 +1303,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--request-id", required=True)
     s.add_argument("--arm")
     s.add_argument("--seed")
-    s.add_argument("--config", help="the run's configuration as JSON")
+    s.add_argument("--config", help="the run's configuration as JSON: the whole configuration, to change a parameter the "
+                                    "manifest lists under allowed; a deviation needs --deviation")
     s.add_argument("--split")
     s.add_argument("--commit")
     s.add_argument("--minutes", type=float, help="expected duration, for the overdue reminder (no cost estimate; runs sharing a "
@@ -1314,12 +1331,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--raw-state")
     s.add_argument("--source-ref")
     s.add_argument("--record-id")
-    s.add_argument("--exec-kind", choices=ENUMS["exec_kind"], default="local_process")
+    s.add_argument("--exec-kind", choices=ENUMS["exec_kind"], default="local_process",
+                   help="what ran it; a cluster job: hpc_job with --exec-namespace <the scheduler> and --exec-id <job id>")
     s.add_argument("--exec-namespace")
     s.add_argument("--exec-id")
     s.add_argument("--exec-locator")
     s.add_argument("--note")
-    s = ss.add_parser("import-result")
+    s = ss.add_parser("import-result", description="Imports what a run wrote (the skill's workflow.md, \"Result manifest\"). "
+                      "List every raw output, failed attempts' too, under artifacts; a result that does not say what it "
+                      "ran (arm, seed, commit, config) is not evidence.")
     s.add_argument("--attempt", required=True)
     s.add_argument("--manifest", required=True, help="the result manifest JSON: status, arm, seed, commit, config, "
                                                      "metrics, artifacts")

@@ -392,9 +392,11 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
     need(actor, *(("scientist", "researcher") if kind == "design" else ("scientist",)),
          what=f"asking for a {kind} review", flags=fl)
     warnings: list[str] = []
+    seen: list[str] = []  # what the reviewer will see of the tests at the commit (design 2026-12-07, 5.2)
+    untested: list[str] = []  # and the warning when that is nothing
     with store.write() as tx:
         if kind == "design":
-            task_id, entry = _design_target(store, tx, target, warnings)
+            task_id, entry = _design_target(store, tx, target, warnings, seen, untested)
         else:
             task_id, entry = _conclusion_target(tx, target, warnings)
         entry.update(requested_by=actor.name, requested_at=now_utc(), question=question)
@@ -421,14 +423,17 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
             else:
                 rv, what = _recheck(tx, current, entry)
         written = fl.write(tx, rv)
-    return {"id": rv, "summary": what, "flags": written, "warnings": warnings, "wake": [session_name("reviewer", rv)],
+    warnings += untested
+    return {"id": rv, "summary": what + "".join(f"\n{x}" for x in seen), "flags": written, "warnings": warnings,
+            "wake": [session_name("reviewer", rv)],
             "next": ["the reviewer's answer comes to you; meanwhile go on with other work. A newer "
                      + (f"commit before it answers: rl review request {target} --recheck-of {rv} moves the review "
                         "to it" if kind == "design" else f"draft before it answers (rl decide ..): rl review request "
                         f"D-y --recheck-of {rv} moves the review to it")]}
 
 
-def _design_target(store: Store, tx: Tx, target: str, warnings: list[str]) -> tuple[str, dict]:
+def _design_target(store: Store, tx: Tx, target: str, warnings: list[str], seen: list[str],
+                   untested: list[str]) -> tuple[str, dict]:
     task = tx.require(target, "Task")
     if task["kind"] not in ("execute", "prep"):
         raise RLError("INVALID", f"code is reviewed on an execute or preparation task; {target} is a {task['kind']} "
@@ -446,6 +451,15 @@ def _design_target(store: Store, tx: Tx, target: str, warnings: list[str]) -> tu
     entry = {"commit": commit, "target": target}
     if exp:
         entry.update(design=design_key(exp), design_snapshot=sealed_copy(exp))
+    from .tasks import test_record_lines, tests_at
+    mine, other = tests_at(task, commit, entry.get("design"))
+    if not mine:  # the reviewer's pack shows what was tested at this commit: say so when that is nothing (not refused)
+        untested.append(f"no test is recorded at {commit[:12]}" + (" for this design" if other else "")
+                        + f": the reviewer will see none. rl task test {target} records it (the pack reads the "
+                        "records, so a test recorded now is seen)")
+    else:
+        whole, older = test_record_lines(store.project, task, commit, entry.get("design"))
+        seen += [f"the reviewer will see these test records at {commit[:12]}:"] + whole + older
     return target, entry
 
 

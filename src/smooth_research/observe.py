@@ -278,8 +278,8 @@ def health(store: Store, opened: list[dict], by_to: dict[str, list[inbox.Item]],
         return [line + " (the coordinator is busy; rl status shows it)"]
     if sessions.user_talking(store, coord):
         return [line + " (the user talks to the coordinator; rl status shows it)"]
-    why = sessions.type_items(store, coord, pane, [], text=f"{sessions.NOTICE} {line}. Free space before jobs fail (rl "
-                              "status shows the disks).").issue
+    why = sessions.type_items(store, coord, pane, [], text=f"{sessions.NOTICE} {line}. Free space before jobs fail: ask whoever "
+                              "owns the files (rl status shows the disks).").issue
     if why is None:
         return [line + " (told the coordinator)"]
     return [line + (f" (the coordinator was {why})" if sessions.delivered(why) else f" (not told: {why})")]
@@ -304,4 +304,5 @@ def health_line(store: Store) -> str | None:
     disk = "disk ok" if not low else "low: " + "; ".join(_disk(d) for d in low)
     load = found.get("load")
     cores = found.get("cores")
-    return f"host: {disk}" + (f"; load {load:.1f} / {cores} cores" if load is not None else "") + f" (at {at} UTC)"
+    return (f"host: {disk}" + (f"; load {load:.1f} / {cores} cores" if load is not None else "") + f" (at {at} UTC)"
+            + (": free space before jobs fail, by asking whoever owns the files" if low else ""))

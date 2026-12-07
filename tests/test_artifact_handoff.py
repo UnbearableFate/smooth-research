@@ -39,7 +39,7 @@ def test_the_experimenter_hands_the_scientist_complete_and_partial_artifact_list
     ok(rl("task", "deliver", TASK, "--conclusion", "trial complete", "--limitations", "one trial", who=RESEARCHER))
     items = flow.items(project, SCIENTIST)
     position, delivery = next((n, it) for n, it in enumerate(items, 1) if it.type == "task-conclusion")
-    assert "decide what to delete or keep" in delivery.ask
+    assert "check the raw artifacts the dispatch note does not cover" in delivery.ask
     for command in (("task", "check", TASK), ("inbox", "--for", SCIENTIST, "--item", position)):
         text = ok(rl(*command, who=SCIENTIST))
         assert f"{first_attempt} {complete} (checkpoint) path: {checkpoint}" in text

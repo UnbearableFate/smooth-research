@@ -593,7 +593,7 @@ class Rules:
                     ask = ("its researcher merges the mainline into the branch and delivers again, or open a small "
                            "task to resolve it" if not public else f"{t['id']} did not merge: accept it again or return it")
                 elif t["kind"] == "execute":
-                    ask += "; check its run artifacts and decide what to delete or keep"
+                    ask += "; check the raw artifacts the dispatch note does not cover"
                 self.add(type="merge-conflict" if conflict else "task-conclusion", to=to, subject=t["id"],
                          extra={"rev": t["revision"]}, ask=ask,
                          cmd=f"rl task accept {t['id']} | rl task return {t['id']} --reason ..",

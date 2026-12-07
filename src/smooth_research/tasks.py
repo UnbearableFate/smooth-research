@@ -17,6 +17,7 @@ ended (result "close").
 
 from __future__ import annotations
 
+import re
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -514,9 +515,11 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
             if checked == "unverified":
                 fl.add("source-unverified", f"{attempt} ran in {tid}'s worktree and its source check files were not "
                                             "readable when its result was recorded", {"attempt": attempt})
+            tail = log_tail(store.project, log) if record and log else None  # what the log ended with, as recorded
             tests = list(task.get("tests") or []) + [{"commit": at, "command": command, "outcome": outcome,
                                                       "at": when, "by": actor.name, "detail": detail,
                                                       "design": design, **({"attempt": attempt} if attempt else {}),
+                                                      **({"log_tail": tail} if tail else {}),
                                                       **({"source_check": checked} if checked else {}),
                                                       **({"mainline": tip} if tip else {})}]
             tx.update(tid, {"tests": tests})
@@ -675,6 +678,76 @@ class TestState:
         return (f"passed at {_when(r)} by {r.get('by') or '?'}" + (f" (same tree as {self.commit[:12]})"
                                                                      if self.inferred else
                                                                      f" at {(self.commit or '')[:12]}"))
+
+
+LOG_TAIL = 240  # characters of a test job's log (and of a test's output) a reviewer's pack shows
+
+
+def tests_at(task: dict, commit: str | None, design: str | None = None) -> tuple[list[dict], list[dict]]:
+    """(the test records at this commit, of this design; those at this commit of another design), each oldest first
+    (the order they were recorded in). A record that names no design counts for the one asked (design 2026-12-07, 5):
+    the reviewer's pack shows what was tested at the commit actually reviewed, and says when it was another design."""
+    here = [t for t in task.get("tests") or [] if commit and t.get("commit") == commit]
+    mine = [t for t in here if not design or not t.get("design") or t["design"] == design]
+    return mine, [t for t in here if t not in mine]
+
+
+def log_tail(project, path: str) -> str | None:
+    """The end of a test job's log when it is a file this machine can read, as one line; None when it is not."""
+    try:
+        file = Path(path)
+        file = file if file.is_absolute() else project.root / file
+        with open(file, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    tail = " | ".join([x.strip() for x in text.strip().splitlines() if x.strip()][-6:])
+    return tail[-LOG_TAIL:] if tail else ""
+
+
+def test_record_lines(project, task: dict, commit: str | None, design: str | None = None, whole: int = 2,
+                      ) -> tuple[list[str], list[str]]:
+    """The test records at a commit for a reviewer (design 2026-12-07, 5.1): the latest `whole` of them in full (result,
+    command, who and when, the output tail, and for a test job the end of its log when the file is readable here, else
+    where the log is), the older ones in a line each; (those lines, the older ones' lines). Records of another design
+    are marked as such."""
+    mine, other = tests_at(task, commit, design)
+    order = {id(t): n for n, t in enumerate(task.get("tests") or [])}  # the order they were recorded in
+    every = sorted([(t, False) for t in mine] + [(t, True) for t in other], key=lambda x: order.get(id(x[0]), 0))
+    full, older = [], []
+    for n, (t, elsewhere) in enumerate(reversed(every)):
+        head = (f"{t['outcome']}{_source_label_of(t)}: {str(t.get('command'))[:160]} · {t.get('by') or '?'}, "
+                f"{(t.get('at') or '')[:16]}" + (f" (a test of another design, {t['design']}: not of the one under "
+                                                 "review)" if elsewhere else ""))
+        if n >= whole:
+            older.append("  " + head[:200])
+            continue
+        full.append(f"test {head}")
+        detail = str(t.get("detail") or "")
+        job = re.match(r"job (\S+), log (.*)$", detail)
+        if not job:
+            full.append(f"  output: {detail[-LOG_TAIL:]}" if detail else "  (no output was recorded)")
+            continue
+        where = job[2].strip()
+        if where in ("", "not given"):
+            full.append(f"  test job {job[1]}: no log was given")
+            continue
+        recorded = t.get("log_tail")  # the end of the log as it was when the result was recorded
+        tail = recorded or log_tail(project, where)  # else its end now (an older record)
+        full.append(f"  test job {job[1]}, log {where}{'' if recorded else ' (read now)'}: "
+                    + (f"…{tail}" if tail else "(empty)") if tail is not None else
+                    f"  test job {job[1]}, log {where} (not readable here: look at it where it is, or ask the author "
+                    "with rl discuss)")
+    return full, list(reversed(older))
+
+
+def _source_label_of(t: dict) -> str:
+    check = t.get("source_check")
+    if not check or check == "ok":
+        return ""
+    return " (source mismatch: not counted)" if refuted(check) else " (source unverified)"
 
 
 def _matching(tx: Tx, task: dict, target: tuple[str | None, str | None] | None = None) -> list[dict]:

@@ -40,6 +40,15 @@ When telling fails (no herdr, a timeout) the command still succeeds and prints `
 {{rl}} session open X or {{rl}} resume`. The item stays in X's inbox. Without herdr, `{{rl}} session open X --print`
 prints the command that starts the session in a terminal.
 
+## The pack
+
+`{{rl}} pack` is the head, the role's card and its sections, counted whole against one cap (the card's limit plus the
+section budget). What the role must keep is never cut: the task card with its design, the stages and decisions of a
+route, the test records at the commit a reviewer is reviewing, the open medium and high findings, the first six
+inbox items. What is useful goes after what can be dropped. A cut says how many lines, whose records and the command
+that brings them back, e.g. `(cut 12 lines: H-3 H-7 …; rl tree)`. A section that cannot be built is one line with the
+error and the command that reads the same; the rest of the pack is there.
+
 ## Holders and sessions
 
 - Release writes the holder (the scientist of the hypothesis) and makes the task's branch and worktree; a
@@ -104,3 +113,16 @@ The hypothesis tree is drafted by a session, not a subagent: the tree builder (`
 and the user talks to in its tab until they approve the draft (`{{rl}} tree prompt` tells it how). The coordinator
 runs `{{rl}} tree receive D-x` to acknowledge the approval and close its bound builder when it is idle. Retry the
 same command when the inbox reports a pending close.
+
+## Plugin problems
+
+An rl error or traceback, a refusal or output that is plainly wrong, a hook, the observer, notices and sessions,
+acceptance and merging: any session that meets one writes a file in the directory the pack head names for plugin
+problems (in the project's main checkout, not a task worktree): make the directory (`mkdir -p`), then
+`NNN-<short-english-slug>.md`, NNN one above the highest there, created without overwriting (`set -C; cat > file`;
+if it exists, take the next number). Write: `# NNN title`, who you are and when, the symptom (error type and message,
+with credentials, tokens and private text removed), what triggered it, the record ids (T-x, RV-x, ATT-x; unknown is
+fine), the plugin build and the part that failed, the effect, your workaround, optionally a suggestion. Keep no index;
+do not commit it on a task branch. If you cannot write the file, put the same in your next note or reply. Do not
+change the plugin; go on with your work. Errors of the research code, and refusals the rules in your card explain, are
+not plugin problems; when unsure, record it.

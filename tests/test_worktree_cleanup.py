@@ -136,16 +136,15 @@ def test_the_cards_say_what_to_test_before_review_merge_and_clean_up():
     from smooth_research import cards
     from smooth_research.cli import build_parser
     sci = " ".join(cards.SCIENTIST.split())
-    assert "manifest's own test arms" in sci and "deselected" in sci and "exit code alone" in sci
-    assert "2 of 581" in sci and "review request" in sci and "30 minutes" in sci
-    assert "merge-check" in sci and "clean up the task's worktree" in sci
+    # the run and skip counts are read from the test record in the reviewer's pack now (design 2026-12-07, 5.3)
+    assert "manifest's test arms" in sci and "review request" in sci and "30 minutes" in sci and "merge-check" in sci
+    assert "deselected" not in sci and "2 of 581" not in sci
     rev = " ".join(cards.REVIEWER.split())
-    assert "counts in the review request" in rev and "a method finding" in rev and '"ref": "RV-x#Fn"' in rev
+    assert "test records in your pack" in rev and "a method finding" in rev and "counts in the review request" not in rev
     res = " ".join(cards.RESEARCHER.split())
-    assert "merge the mainline into it" in res and "submodule update --init --recursive" in res
-    assert "Delivery and acceptance run no test" in res
+    assert "merge the mainline into the branch" in res and "Delivery and acceptance run no test" in res
     coord = " ".join(cards.COORDINATOR.split())
-    assert "merge-check" in coord and "clean up the task's worktree" in coord
+    assert "how to clean up the worktree" in coord  # the acceptance output says it (worktree_hint)
     p = build_parser()
     sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction)).choices["experiment"]
     sset = next(a for a in sub._actions if isinstance(a, argparse._SubParsersAction)).choices["set"]
