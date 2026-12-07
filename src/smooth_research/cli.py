@@ -251,12 +251,14 @@ def cmd_guide(args):
     actor = _actor(args)
     caller = actor if actor and actor.role != "user" else None
     host = None
-    if caller:
-        try:  # outside a project (a person at a shell) there is no host to ask: both hosts' lines print
-            with _store(args).read() as tx:
+    guide = guides.BY_TOPIC.get((args.topic or "").strip())
+    if caller and guide and guide.host:  # only a guide with lines for one host asks which host the session runs on
+        try:  # read-only: a guide opens no upgrade and writes nothing; whatever fails, both hosts' lines print
+            store = Store(find_project(args.project, read_only=True), caller.name, read_only=True)
+            with store.read() as tx:
                 row = sessions.latest_row(tx, caller.name)
             host = (row or {}).get("host")
-        except RLError:
+        except Exception:  # noqa: BLE001 -- a guide must print wherever the project cannot be read
             host = None
     role = args.role or (caller.role if caller else None)
     return {"summary": guides.show(args.topic, role, host).rstrip("\n"), "topic": args.topic, "role": role, "host": host}

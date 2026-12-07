@@ -1171,18 +1171,38 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                 for f in open_findings(o) if finding_target(o, f) == d["id"]]
         return _earlier_findings(left, "this draft", '[{"ref": "RV-x#Fn", "status": "fixed|withdrawn"}]')
 
-    def plan_core() -> list[str]:
+    def plan_core() -> list[Block]:
+        """The draft (kept whole) and what it rests on, a row each, which a tight pack shortens to the record's id."""
         d = tx.require(lp.get("target") or r["target_id"], "Decision")
         targets = [e["id"] for e in tx.out(d["id"], "decides") if e["label"] == "Hypothesis"]
-        out = [f"draft route decision {d['id']} ({d['state']}) by {d.get('author')}, on {', '.join(targets) or '-'}: "
-               "the stages it proposes are in the analysis below; they are not in the tree yet",
-               f"rationale: {_clip(d['rationale'], 400, f'rl show {d['id']}')}"]
-        return out + ["rests on " + brief(tx.require(e["id"]))[:200] for e in tx.out(d["id"], "based_on")]
+        head = [f"draft route decision {d['id']} ({d['state']}) by {d.get('author')}, on {', '.join(targets) or '-'}: "
+                "the stages it proposes are in the analysis below; they are not in the tree yet",
+                f"rationale: {_clip(d['rationale'], 400, f'rl show {d['id']}')}"]
+        based = [e["id"] for e in tx.out(d["id"], "based_on")]
+        rows = ["rests on " + brief(tx.require(i))[:200] for i in based]
+        return [Block(mat, head, KEEP)] + ([Block(mat, rows, KEEP, f"rl show {d['id']}", from_end=True, fold=True,
+                                                  short=[f"rests on {i}" for i in based])] if rows else [])
 
     def plan_analysis() -> list[Block]:
+        """The analysis the draft rests on, line by line: a tight pack gives up its last lines (the whole is one `rl show`
+        away), never the draft or the routes' standing."""
         d = tx.require(lp.get("target") or r["target_id"], "Decision")
-        lines = _doc_text(store, tx, d.get("rationale_ref"), 4500)
-        return [Block(mat, lines, KEEP, f"rl show {d.get('rationale_ref')}")] if lines else []
+        ref = d.get("rationale_ref")
+        got = _doc_text(store, tx, ref, 4500)
+        if not got:
+            return []
+        body = got[1].split("\n") if len(got) > 1 else []
+        return [Block(mat, got[:1], KEEP)] + ([Block(mat, body, KEEP, f"rl show {ref}", from_end=True, fold=True,
+                                                     short=body)] if body else [])
+
+    def earlier_plan() -> list[Block]:
+        """The findings earlier plan rounds on this draft left open: the card asks the reviewer to close them."""
+        from .reviews import earlier_round, finding_target, open_findings
+        d = tx.require(lp.get("target") or r["target_id"], "Decision")
+        left = [(o, f) for o in tx.all("Ticket") if o["kind"] == "review" and o.get("review_kind") == "plan"
+                and o["id"] != r["id"] and earlier_round(o, r) and round_ended(tx, o)
+                for f in open_findings(o) if finding_target(o, f) == d["id"]]
+        return _earlier_findings(left, "this draft", '[{"ref": "RV-x#Fn", "status": "fixed|withdrawn"}]')
 
     def plan_evidence() -> list[Block]:
         from . import evidence_view
@@ -1223,7 +1243,8 @@ def _reviewer(store: Store, tx: Tx, actor: Actor) -> list[Block]:
                    *_safe(mat, where, earlier_conclusion), *_safe(mat, ref, conclusion_useful)]
     elif kind == "plan":  # a scientist's proposal of stages for its route, from the evidence (design 2026-12-07, 5)
         ref = f"rl show {lp.get('target') or r.get('target_id')}"
-        blocks += [*_safe(mat, ref, plan_core, KEEP), *_safe(mat, ref, plan_analysis), *_safe(mat, ref, plan_evidence)]
+        blocks += [*_safe(mat, ref, plan_core, KEEP), *_safe(mat, ref, plan_analysis), *_safe(mat, where, earlier_plan),
+                   *_safe(mat, ref, plan_evidence)]
     elif kind == "tree":  # older records only
         blocks += _safe(mat, "rl tree", lambda: tree_lines(tx))
     blocks += _safe("Findings so far", where, findings)

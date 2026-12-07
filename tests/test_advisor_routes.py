@@ -9,6 +9,7 @@ from flow import ok
 from test_routes import two_directions
 
 from smooth_research import evidence_view, pack
+from smooth_research.research import route_idle
 
 C, S, AD, REVIEWER = "coordinator", "scientist-H1", "advisor-AD-0001", "reviewer-RV-0002"
 
@@ -96,6 +97,34 @@ def test_rl_hypothesis_evidence_reads_the_stages_their_verdicts_the_evidence_and
     assert "H-0001 claim:" in ok(rl("--read-only", "hypothesis", "evidence", "all", who=C))
 
 
+def test_the_evidence_no_verdict_rests_on_yet_is_listed_for_the_advisor_asked_before_the_verdict(project, rl):
+    flow.delivered(project, rl, draft=ROUTE_WITH_STAGE, hypotheses="H-0002")  # delivered: EV-0001 is written, no verdict yet
+    ok(rl("task", "accept", "T-0002", who=S))
+    out = ok(rl("hypothesis", "evidence", "H1", who=S))
+    row = next(line for line in out.splitlines() if line.startswith("EV-0001"))
+    assert "no final verdict on it yet; its experiment tests H-0002 (H1.1)" in row and "results RES-" in row
+    ok(rl("advise", "ask", "--question", "what do the results say?", "--routes", "H1", who=C))
+    assert row in ok(rl("pack", who=AD))  # the same row in the advisor's pack
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0002", "--status", "supported", "--rationale", "holds",
+          "--supports", "EV-0001", "--did", "d", "--means", "m", who=S))
+    assert "no final verdict on it yet" in ok(rl("hypothesis", "evidence", "H1", who=S))  # a draft is not one
+    ok(rl("decide", "--final", "D-0003", who=S))
+    out = ok(rl("hypothesis", "evidence", "H1", who=S))  # once a final verdict rests on it, it says where it bears
+    assert "no final verdict" not in out and "supports H-0002 (H1.1)" in out
+
+
+def test_a_design_that_ran_is_listed_as_it_was_sealed_after_the_experiment_is_revised(project, rl):
+    settled_stage(project, rl)
+    ok(rl("experiment", "set", "E-0001", "--question", "is the median of three better?", "--reason", "a second look",
+          who=S))
+    out = ok(rl("hypothesis", "evidence", "H1", who=S))
+    sealed = next(line for line in out.splitlines() if line.startswith("E-0001@1"))
+    assert "[sealed " in sealed and "ran for EV-0001" in sealed and "tests H-0002: is mean3 better?" in sealed
+    draft = next(line for line in out.splitlines() if line.startswith("E-0001@2"))
+    assert "[draft]" in draft and "tests H-0002: is the median of three better?" in draft
+    assert "· experiment E-0001@1" in next(line for line in out.splitlines() if line.startswith("EV-0001"))
+
+
 def test_evidence_beyond_what_is_shown_is_folded_into_its_ids():
     view = evidence_view.RouteView("H-0001", ["H-0001 claim: c"], ["EV-0001 a", "EV-0002 b", "EV-0003 c"], ["E-0001 e"])
     lines = view.lines(shown=1)
@@ -156,6 +185,17 @@ def test_the_scientist_who_asked_has_one_item_not_two(project, rl):
     out = json.loads(answered(project, rl, who=S, routes="H1"))
     assert out["wake"] == [S]
     assert len(advice_items(project, S)) == 1
+
+
+def test_the_scientist_who_asked_about_its_routes_keeps_the_item_until_a_decision_rests_on_the_advice(project, rl):
+    flow.approved(project, rl, draft=two_directions())
+    answered(project, rl, who=S, routes="H1")
+    assert len(advice_items(project, S)) == 1
+    ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--rationale", "an unrelated choice", who=S))
+    assert len(advice_items(project, S)) == 1  # a decision that does not rest on the advice does not settle it
+    ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--based-on", "AD-0001", "--rationale",
+          "adopt the five seeds; decline the rest: too costly", who=S))
+    assert not advice_items(project, S)
 
 
 def test_an_answer_the_coordinator_takes_to_the_tree_builder_clears_its_item(project, rl):
@@ -239,6 +279,84 @@ def test_a_plan_review_checks_the_stages_a_scientist_proposes_before_they_are_ad
           "passes when the gap holds on five seeds, fails when it does not", "--purpose", "robustness", "--cost",
           "about 0.05 cpu·h", "--motivated-by", "D-0005", who=S))
     assert "[plan]" not in ok(rl("pack", who=S)) and "No stage of H-0001" not in ok(rl("pack", who=S))
+
+
+def test_a_scientist_that_reported_after_a_failed_plan_review_is_not_asked_to_report_again(project, rl):
+    settled_stage(project, rl)
+    analysis = write("research/work/T-0001/analysis.md", "# Taking stock\n\nFive seeds.\n")
+    ok(rl("decide", "--kind", "route", "--draft", "--targets", "H-0001", "--rationale-file", analysis, "--based-on",
+          "EV-0001", who=S))
+    ok(rl("review", "request", "D-0004", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "fail", "--findings", json.dumps([
+        {"category": "method", "severity": "medium", "text": "no significant need", "loc": "D-0004"}]), "--at",
+        "D-0004", who=REVIEWER))
+    assert [i.type for i in flow.items(project, S) if i.type == "review-verdict"] == ["review-verdict"]
+    ok(rl("request", "--stuck", "the plan review found no significant need for more stages", "--options",
+          "decide on the evidence | one stage at its cost | another route", "--recommend", "decide on the evidence",
+          who=S))
+    assert not [i for i in flow.items(project, S) if i.type == "review-verdict"]  # it did what the item asked
+
+
+def test_a_plan_a_revised_one_replaced_does_not_hide_the_next_time_the_route_has_no_stage_left(project, rl):
+    settled_stage(project, rl)
+    first = write("research/work/T-0001/analysis.md", "# Taking stock\n\nFive seeds (EV-0001).\n")
+    ok(rl("decide", "--kind", "route", "--draft", "--targets", "H-0001", "--rationale-file", first, "--based-on",
+          "EV-0001", who=S))
+    ok(rl("review", "request", "D-0004", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "fail", "--findings", json.dumps([
+        {"category": "method", "severity": "medium", "text": "no cheaper test", "loc": "D-0004"}]), "--at", "D-0004",
+        who=REVIEWER))
+    second = write("research/work/T-0001/analysis2.md", "# Again\n\nThree seeds are cheaper.\n")
+    ok(rl("decide", "--kind", "route", "--draft", "--targets", "H-0001", "--rationale-file", second, "--based-on",
+          "EV-0001", who=S))
+    ok(rl("review", "request", "D-0005", "--recheck-of", "RV-0002", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", "D-0005", "--close",
+          json.dumps([{"n": 1, "status": "fixed"}]), who=REVIEWER))
+    ok(rl("decide", "--final", "D-0005", who=S))
+    ok(rl("hypothesis", "add", "--kind", "stage", "--parent", "H-0001", "--title", "three seeds", "--statement",
+          "passes when the gap holds on three seeds, fails when it does not", "--purpose", "robustness", "--cost",
+          "about 0.03 cpu·h", "--motivated-by", "D-0005", who=S))
+    with project.read() as tx:
+        assert tx.require("D-0004")["state"] == "draft"  # the replaced draft stays in the records, as history
+        assert not route_idle(tx, "H-0001")  # a stage to do
+    ok(rl("decide", "--kind", "stop", "--targets", "H-0003", "--status", "retired", "--rationale", "not worth it",
+          who=S))
+    out = ok(rl("decide", "--final", "D-0006", who=S))
+    assert "no stage of H-0001 is left to do" in out and "rl guide extend-route" in out
+    assert "No stage of H-0001 is left to do" in ok(rl("pack", who=S))
+
+
+def test_a_new_plan_round_on_the_same_draft_shows_the_reviewer_what_the_last_one_left_open(project, rl):
+    from test_reviews_v6 import reviews_per_round
+    settled_stage(project, rl)
+    reviews_per_round(project, 1)  # one review ends a round
+    analysis = write("research/work/T-0001/analysis.md", "# Taking stock\n\nFive seeds.\n")
+    ok(rl("decide", "--kind", "route", "--draft", "--targets", "H-0001", "--rationale-file", analysis, "--based-on",
+          "EV-0001", who=S))
+    ok(rl("review", "request", "D-0004", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "fail", "--findings", json.dumps([
+        {"category": "method", "severity": "high", "text": "the stage repeats the passed gate", "loc": "D-0004"}]),
+        "--at", "D-0004", who=REVIEWER))
+    ok(rl("review", "request", "D-0004", who=S))  # the same draft, a new round
+    text = ok(rl("pack", who="reviewer-RV-0003"))
+    assert "open findings of earlier rounds of this draft" in text and "RV-0002#F1 method/high" in text
+    assert "the stage repeats the passed gate" in text
+
+
+def test_a_plan_reviews_pack_stays_in_its_cap_with_a_long_analysis_and_many_decisions_behind_it(project, rl, monkeypatch):
+    settled_stage(project, rl)
+    for n in range(12):  # decisions the draft may rest on, each with a long rationale
+        ok(rl("decide", "--kind", "route", "--targets", "H-0001", "--rationale", f"choice {n}: " + "because " * 30, who=S))
+    analysis = write("research/work/T-0001/analysis.md", "# Taking stock\n\n" + "\n".join(
+        f"Paragraph {n}: " + "the first gate holds (EV-0001) and nothing else does. " * 4 for n in range(30)))
+    based = ",".join(["EV-0001"] + [f"D-{n:04d}" for n in range(4, 16)])
+    ok(rl("decide", "--kind", "route", "--draft", "--targets", "H-0001", "--rationale-file", analysis, "--based-on",
+          based, who=S))
+    ok(rl("review", "request", "D-0016", who=S))
+    text = ok(rl("pack", who=REVIEWER))
+    assert len(text) <= pack.CAPS["reviewer"], len(text)
+    assert "draft route decision D-0016" in text and "H-0001 standing:" in text  # what is reviewed, and the standing
+    assert "cut" in text and "rl show DOC-" in text  # the analysis gave up its last lines, and says where the whole is
 
 
 def test_a_route_decision_finalized_without_a_passing_plan_review_is_recorded_and_flagged(project, rl):

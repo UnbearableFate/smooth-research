@@ -49,7 +49,7 @@ enforced. Your pack's schedule lists every route, its tier and why it waits.""")
           "you want the evidence of routes read and new stages or main hypotheses proposed",
           """An advisor reads the evidence of the routes you name, explains why tests passed or failed, and proposes stages
 and main hypotheses. It records nothing: the owners decide.
-`rl advise ask --question "<the user's words>" --routes H-1,H-3` (or `--routes all`); a scientist who names no routes
+`rl advise ask --question "<the user's words>" --routes H1,H3` (or `--routes all`); a scientist who names no routes
 asks about its own. Any other question is a consultation as before: `rl advise ask --question ..`.
 The answer comes back to you as an advice item. The scientist of each route still being tested gets one too: the
 stages for that route are theirs to adopt. What concerns the rest (new main hypotheses, stages of a route not yet
@@ -72,9 +72,10 @@ the model the pack head names, at its @effort."""}),
           "a stage fails or will not be run, or a different claim comes up",
           """A stage that fails: go on from an earlier one, try another way, or stop. Retire the stages you will not run:
 `rl decide --kind stop --targets H-y --status retired --based-on D-x --rationale ..`, then `rl decide --final D-z`. A
-review before a costlier stage: `rl review request D-x` on the route decision that records the choice. A different
-claim is no stage: `rl hypothesis add --parent H-x ..` proposes a route of its own, a candidate in the coordinator's
-schedule. The envelope is the route's budget: before going past it, `rl request --stuck "<what more, why>" ..`."""),
+review before a costlier stage: `rl review request D-x` on the draft verdict or stop of the stage you are leaving, then
+`rl decide --final D-x`. A different claim is no stage: `rl hypothesis add --parent H-x ..` proposes a route of its
+own, a candidate in the coordinator's schedule. The envelope is the route's budget: before going past it, `rl request
+--stuck "<what more, why>" ..`."""),
     Guide("tree-edits", ("scientist",),
           "the user changes the tree in your pane",
           """What the user decides in your pane, you record with their words ("the user: .." in --reason or --rationale).

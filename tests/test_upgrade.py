@@ -117,6 +117,22 @@ def test_format_12_upgrades_a_format_11_project_and_leaves_its_consultations_and
     assert code == 0 and "AD-0001 waits for an advisor, about H-0001" in out, err
 
 
+def test_a_guide_prints_in_a_project_of_the_older_format_without_upgrading_it(tmp_path, rl, monkeypatch):
+    root = tmp_path / "old"
+    with monkeypatch.context() as older:  # restored in format 11, as the format 11 plugin leaves it
+        for module in (schema, snapshot, store_mod, upgrade):
+            older.setattr(module, "SCHEMA_VERSION", 11)
+        snapshot.restore(str(FROZEN / "schema-11"), str(root))
+    monkeypatch.chdir(root)
+    code, out, err = rl("guide", "subagents", who="scientist-H1")  # a guide with lines for each host
+    assert code == 0 and "Claude Code:" in out and "Codex:" in out, err  # the session's host is not read: both print
+    code, out, err = rl("guide", "extend-route", who="scientist-H1")
+    assert code == 0 and "plan review" in out, err
+    assert not list((root / "research/state/backups").glob("schema-*"))  # nothing was upgraded or copied
+    code, out, err = rl("upgrade")
+    assert code == 0 and "from format 11 to 12 in place" in out, err  # it was still in format 11
+
+
 def test_the_frozen_format_12_project_holds_a_consultation_on_routes_and_a_plan_review(tmp_path, monkeypatch):
     _, data = restored("schema-12", tmp_path, monkeypatch)
     tickets = {t["id"]: t for t in data["nodes"]["Ticket"]}

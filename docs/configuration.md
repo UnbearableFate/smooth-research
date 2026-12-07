@@ -420,7 +420,7 @@ compute:
 - 记录格式 12（尚未发布，版本号随发布定）的升级说明：设计 2026-12-07 的顾问与直接改树，和同一份设计里的角色卡缩短。存储格式不变（LatticeDB 0.18），只是记录格式升级。
   1. **什么时候升级、怎么备份。** 与 0.9.0 的第 1、2 点相同：有 pin 的项目继续在原构建上运行，用新插件的 `<plugin>/bin/rl upgrade --use-this` 升级一次；没有 pin 的项目在新插件的第一条命令升级。备份在 `research/state/backups/schema-11-<时间>-<pid>/`，升级单向；之后格式 11 的构建读得了这个项目，写入被拒绝。不预备回退用的构建，出了问题向前修。
   2. **各角色看到的变化。**
-     - 咨询和顾问：`rl advise ask --routes H1,H-x|all`（科学家不指名时默认自己的路线）；顾问 pack 多一段“路线：stage、判定、证据”（正文预算 12,000），逐条路线写明各 stage 的判定或停止；`rl hypothesis evidence [H-x…|all]` 打印同一份账（科学家不指名时是自己的路线），太长时把证据行折叠成编号和取回命令。
+     - 咨询和顾问：`rl advise ask --routes H1,H3|all`（科学家不指名时默认自己的路线）；顾问 pack 多一段“路线：stage、判定、证据”（正文预算 12,000），逐条路线写明各 stage 的判定或停止；`rl hypothesis evidence [H-x…|all]` 打印同一份账（科学家不指名时是自己的路线），太长时把证据行折叠成编号和取回命令。
      - 顾问答复后：给范围内、假说任务还开着的路线的科学家各一条 advice 交接（科学家会话关着时，答复命令打开它）；记下基于该答复（`--based-on AD-x`）的决定后消失；提问的协调者已把答复交给建树者（`rl tree open --from`）时，协调者那条也消失。
      - 没有可做的 stage：最后一个 stage 判定或停止后，定稿的输出和科学家的 pack 写明“没有可做的 stage”，指向 `rl guide extend-route`（不加待办）。科学家复盘证据后，把拟加的 stage 写成路线决定草稿（`rl decide --kind route --draft --targets H-x --rationale-file <分析> --based-on EV-..`），`rl review request D-x` 请求评审（种类 `plan`），通过后 `rl decide --final D-x`，再用 `rl hypothesis add --kind stage --parent H-x --motivated-by D-x` 添加。没有通过的 plan 评审就定稿，照样记，打 `unreviewed` 旗标；没有显著必要时，评审不通过，科学家停下并经协调者问用户。
      - `rl guide [主题] [--role R]`：把少见情况的做法放在命令里，卡的末尾只有一行 “When: <情况>: rl guide <主题>”（由同一份清单生成）；主题不存在时打印列表；不写记录。

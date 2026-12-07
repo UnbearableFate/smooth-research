@@ -871,8 +871,10 @@ def route_idle(tx: Tx, route: str) -> bool:
     if not stages or open_stages(tx, route):
         return False
     for hid in [route] + [k["id"] for _, k in stages]:
-        if any(tx.require(e["id"], "Decision")["state"] == "draft" for e in tx.inc(hid, "decides")):
-            return False  # a verdict, a stop or a plan is being worked on
+        decisions = [tx.require(e["id"], "Decision") for e in tx.inc(hid, "decides")]
+        newest_plan = max((d["id"] for d in decisions if d["kind"] == "route"), default=None)
+        if any(d["state"] == "draft" and (d["kind"] != "route" or d["id"] == newest_plan) for d in decisions):
+            return False  # a verdict, a stop or a plan is being worked on (a plan a newer one replaced is history)
     for e in tx.inc(route, "targets"):
         if e["label"] != "Task":
             continue

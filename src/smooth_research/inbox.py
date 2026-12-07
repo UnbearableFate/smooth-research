@@ -754,6 +754,9 @@ class Rules:
         the route has nothing left to do (rl guide extend-route)."""
         route = next(iter(sorted(self.draft_targets(d["id"]))), "H-x")
         report = "add no stage and report: rl request --stuck .. --options .. --recommend .. (rl guide extend-route)"
+        if r["status"] != "passed" and self.reported(author, task, since):
+            self.resting.add(r["id"])  # it did what the item says: its report is with the coordinator and the user
+            return
         if r["status"] == "passed":  # (the last review of a round passes it with findings still open: flagged)
             self.task_action(task, type="review-verdict", to=author, subject=d["id"], frm=reviewer, since=since,
                      ask=f"{how}: rl decide --final {d['id']}" + (" (the flags go with it)" if left else "")
@@ -774,6 +777,12 @@ class Rules:
                          f"finalize {d['id']} (the flags go with it) and add them all the same",
                      cmd="rl request --stuck .. --options .. --recommend ..",
                      note=self.with_flags(r, listed(left)), extra={"pass": f"{r['id']}.{pass_key(r)}"})
+
+    def reported(self, author: str, task: dict | None, since: str) -> bool:
+        """Whether the author put a request on its task to the coordinator since `since` (rl request --stuck): the report
+        a failed plan review asks for."""
+        return bool(task) and any(a["by"] == author and a.get("task_id") == task["id"] and a["created_at"] >= since
+                                  for a in self.asks)
 
     def draft_targets(self, decision_id: str) -> set[str]:
         """The hypotheses a draft decides (its decides edges), read once for a pass."""
@@ -864,10 +873,13 @@ class Rules:
                 later = [d for d in self.decisions if d.get("author") == t["requested_by"]
                          and d["created_at"] > (t.get("answered_at") or "")]
                 task = self.by_id.get(t.get("task_id") or "")
+                live = bool(task) and task["state"] not in TASK_DONE + ("delivered",)
                 if task is None and not t.get("task_id"):
                     pending = not self.based_on(t, t["requested_by"]) and not self.taken_forward(t)
+                elif t.get("routes"):  # on routes, whoever asked: until a decision rests on it, as for the others
+                    pending = live and not self.based_on(t, t["requested_by"])
                 else:
-                    pending = not later and task and task["state"] not in TASK_DONE + ("delivered",)
+                    pending = not later and live
                 if pending:
                     self.add(type="advice", to=t["requested_by"], subject=t["id"], ask="read the advice and decide "
                              "(a short route decision)", cmd=f"rl show {t['answer_ref']}",

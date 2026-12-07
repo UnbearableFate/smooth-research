@@ -285,11 +285,15 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 第 8 节的每一项都已实现。记录格式 12，冻结场景 `tests/fixtures/projects/schema-12`（`make_schema_12.py` 做出：把格式 11 的冻结项目升级，再写入一条指名路线的咨询 AD-0001 和一轮通过的 plan 评审 RV-0002）。下面是和设计不同、或设计没有写清的地方。
 
 1. **证据视图是一个新模块 `evidence_view.py`。** `rl hypothesis evidence [H-x…|all]`（只读；科学家不带参数时是自己的路线）、顾问的 pack 和 plan 评审员的 pack 都用它。每条路线分三部分：核心（路线行、陈述、判定行、各 stage 的行、门槛和判定）、证据行、实验行。`rl hypothesis evidence` 最多打印 40 行证据，其余折叠成编号和 `rl show EV-x`。
+   - 证据行包括还没有最终判定依靠它的证据（研究员写了证据，科学家还没定稿判定：这正是最该问顾问的时候）：它们靠 `about` 指向的实验归到被测的节点，行里写“no final verdict on it yet”。（第一次审查发现：原来只沿判定的 supports 和 challenges 边找，交付后、定稿前读不到任何证据。）
+   - 实验部分先列已经跑过的设计，按运行时存下的样子：实验、修订、设计提交和封存时的问题（运行没存问题时，取任务封存的设计或同一修订的实验），再列现在的实验（另一个修订，或还没跑出证据）。实验修订之后，证据仍对得上当时检验的问题。
 2. **pack 在预算不够时的顺序。** 先裁证据行和实验行（每处裁剪写明编号和取回命令 `rl hypothesis evidence H-x`），再把核心缩成每个节点的“头行”：路线行、stage 行和各自的判定行，每行最多 96 字符，陈述和门槛行先走；最后才折叠。判定行不会因为证据多而丢（`tests/test_advisor_routes.py` 用两档预算验证）。
-3. **plan 评审。** `rl review request D-x` 对路线决定的草稿推断评审种类为 `plan`；定稿 `rl decide --final D-x` 不改任何假说的状态。没有通过的 plan 评审就定稿，照样记，打 `unreviewed` 旗标；评审留着未结的发现时打 `open-findings`。不拒绝：评审只是引导，记录如实说明发生了什么。科学家的待办（`review-verdict`）：通过后写 `rl decide --final D-x` 再加 stage；没通过且还能再审时，改草稿再请求复审，或不加 stage 并用 `rl request --stuck ..` 汇报；轮次用完仍没通过时，汇报，或带着旗标照样定稿。
+3. **plan 评审。** `rl review request D-x` 对路线决定的草稿推断评审种类为 `plan`；定稿 `rl decide --final D-x` 不改任何假说的状态。没有通过的 plan 评审就定稿，照样记，打 `unreviewed` 旗标；评审留着未结的发现时打 `open-findings`。不拒绝：评审只是引导，记录如实说明发生了什么。科学家的待办（`review-verdict`）：通过后写 `rl decide --final D-x` 再加 stage；没通过且还能再审时，改草稿再请求复审，或不加 stage 并用 `rl request --stuck ..` 汇报；轮次用完仍没通过时，汇报，或带着旗标照样定稿。科学家已经按待办汇报（答复之后，在它自己的任务上提了请求）后，这条待办不再出现。评审员的 pack 里有前几轮留下的未结发现（和结论评审一样，卡要求它们关掉），有很长的分析和很多依据时，分析的最后几行和依据行先让出位置，路线的判定行留着（上限 `CAPS['reviewer']`）。
 4. **advice 交接给路线科学家。** `evidence_view.route_scientists` 找出范围内“假说任务（路线或它的 stage 上的）在 open、active 或 blocked”的路线，每位科学家一条 advice 待办；提问者本人已有一条，不再给第二条。待办在科学家记下基于该答复（`--based-on AD-x`）的决定后消失。
+   - 带范围的咨询，提问的科学家也按这条规则结清：只有基于该答复的决定才算（原来提问者按“后来写过任意决定”结清，一条无关的决定就会让待办消失）。没有范围的旧咨询照旧。
+   - 待办按现在的任务现算：答复之后才开始测的路线，它的科学家也会看到这条建议（答复时没有人可叫醒；建议里写给它的路线的 stage 本来就归它）。第一次审查认为这算换了负责人；没有采纳：路线开测之后它的 stage 归这位科学家，`rl tree check` 也会提醒别人不要往它下面挂 stage。
    - 设计只写了科学家那一条。实现里补了协调者那一条的结清条件：答复文档已出现在某个建树请求的文档里（协调者运行了 `rl tree open --from <答复>`），用户已经把它交给建树者，协调者的条目就不再挂着。防的是：用户明确要推进后，协调者收件箱里的同一条建议还在。
-5. **“没有可做的 stage”不产生待办。** 只有两处写出：定稿输出的下一步，和科学家 pack 的“Stages of your route”一段，都指向 `rl guide extend-route`。理由：这个时刻科学家刚记下判定，输出就在它眼前，会话重开时 pack 又写一次；再加一条待办，只是把同一句话说第三遍（AGENTS.md 规则 4：要防的损失已经由这两处防住）。
+5. **“没有可做的 stage”不产生待办。** 只有两处写出：定稿输出的下一步，和科学家 pack 的“Stages of your route”一段，都指向 `rl guide extend-route`。理由：这个时刻科学家刚记下判定，输出就在它眼前，会话重开时 pack 又写一次；再加一条待办，只是把同一句话说第三遍（AGENTS.md 规则 4：要防的损失已经由这两处防住）。“没有可做的 stage”的判断（`research.route_idle`）里，判定和停止的草稿都算正在做的事；路线决定的草稿只算最新的一份，被改稿取代的旧草稿留在记录里，不再压住这个提示。
 6. **`rl guide` 的清单。** `plugin-problem`（所有角色）、`budget`（协调者）、`ask-advisor`（协调者、科学家）、`subagents`、`stages`、`tree-edits`、`extend-route`（科学家）、`review-talk`（科学家、研究员）、`remote-runs`、`artifacts`、`blockers`（研究员）、`tree-inplace`（建树者）。卡末尾的 “When:” 行出自同一份清单（`guides.when_lines`）。`subagents` 按调用者会话的宿主给 Claude 或 Codex 的几行。
 7. **卡由 pack 按种类拼。** `cards.card(role, kind)` = 主卡 + 种类段落 + 公共段 + When 行。评审员的种类是评审的 `review_kind`（设计或代码、结论、plan），顾问的是 `routes`（咨询带范围）或 `other`；`pack.card_kind` 从会话的单子读出。
 8. **“could not notify” 和 “could not open”** 的输出都带 `sessions.SAVED`：“your record is saved, and X finds the item in rl inbox”。
