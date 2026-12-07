@@ -1182,3 +1182,17 @@ def test_a_review_of_a_draft_on_a_route_and_a_stage_names_each_by_its_kind(proje
                             "supported", "--rationale", "r", "--did", "d", "--means", "m", who=S)))["id"]
     ask_review(rl, both)
     assert page.collect(project)["steps"]["T-0001"].endswith("结论审核中（路线 H-0001, 阶段 H-0002）")
+
+
+def test_a_trial_run_on_the_routes_own_task_shows_before_and_after_delivery(project, rl):  # L
+    from smooth_research import page
+    flow.approved(project, rl, draft=two_directions())  # T-0001 on the route, held by scientist-H1, no child task
+    assert page.collect(project)["steps"]["T-0001"] == "设计中"
+    ok(rl("run", "register", "--task", "T-0001", "--trial", "--request-id", "trial", "--minutes", 90, who=S))
+    ok(rl("run", "record", "--attempt", "ATT-0001-1", "--state", "running", who=S))
+    assert page.collect(project)["steps"]["T-0001"].startswith("运行 0/1")  # on the task itself, not a child's
+    ok(rl("decide", "--final", draft(rl, "H-0001"), who=S))
+    ok(rl("review", "request", draft(rl, "H-0002", "supported"), who=S))  # a stage goes to review
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "A holds so far", who=S))
+    step = page.collect(project)["steps"]["T-0001"]
+    assert step.startswith("结论已交付，等协调者接收；运行 0/1") and step.endswith("结论审核中（阶段 H-0002）")

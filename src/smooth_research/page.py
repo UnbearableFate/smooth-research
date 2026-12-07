@@ -61,14 +61,15 @@ def _step(tx: Tx, t: dict) -> str:
     review = f"结论审核中（{'；'.join(x for x in waiting if x)}）" if waiting else ""
     kids = [tx.require(e["id"]) for e in tx.inc(t["id"], "part_of")]
     live = [k for k in kids if k["state"] not in TASK_DONE]
+    runs = _runs(tx, [t] + live)  # the task's own runs (a trial on the route) and those of its unfinished tasks
     if t["state"] == "delivered":
-        return "；".join(x for x in ("结论已交付，等协调者接收", _runs(tx, live), review) if x)
-    return "；".join(x for x in (_runs(tx, live) or _work(tx, kids, live), review) if x)
+        return "；".join(x for x in ("结论已交付，等协调者接收", runs, review) if x)
+    return "；".join(x for x in (runs or _work(tx, kids, live), review) if x)
 
 
 def _runs(tx: Tx, live: list[dict]) -> str:
-    """The progress of the runs of a task's unfinished tasks: from their attempts, whoever holds them (a scientist's own
-    trial run is a run); empty when none is running."""
+    """The progress of the runs of these tasks (the route's own and its unfinished ones): from their attempts, whoever
+    holds them (a scientist's own trial run is a run); empty when none is running."""
     atts = [a for k in live for r in tx.all("Run", task_id=k["id"]) for a in tx.all("Attempt", run_id=r["id"])]
     running = [a for a in atts if executing(a)]
     if not running:
