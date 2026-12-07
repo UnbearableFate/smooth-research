@@ -753,8 +753,9 @@ class Rules:
         add its stages; when it did not, revise the proposal and ask again, or add no stage and report to the user that
         the route has nothing left to do (rl guide extend-route)."""
         route = next(iter(sorted(self.draft_targets(d["id"]))), "H-x")
-        report = "add no stage and report: rl request --stuck .. --options .. --recommend .. (rl guide extend-route)"
-        if r["status"] != "passed" and self.reported(author, task, since):
+        asking = f'rl request --stuck "{r["id"]}: .." --options .. --recommend ..'  # the review's id says what it is about
+        report = f"add no stage and report: {asking} (rl guide extend-route)"
+        if r["status"] != "passed" and self.reported(author, task, since, (r["id"], d["id"])):
             self.resting.add(r["id"])  # it did what the item says: its report is with the coordinator and the user
             return
         if r["status"] == "passed":  # (the last review of a round passes it with findings still open: flagged)
@@ -775,14 +776,14 @@ class Rules:
             self.task_action(task, type="review-verdict", to=author, subject=d["id"], frm=reviewer, since=since,
                      ask=f"{how}: the stages are not accepted as proposed. {report[0].upper() + report[1:]}; or "
                          f"finalize {d['id']} (the flags go with it) and add them all the same",
-                     cmd="rl request --stuck .. --options .. --recommend ..",
-                     note=self.with_flags(r, listed(left)), extra={"pass": f"{r['id']}.{pass_key(r)}"})
+                     cmd=asking, note=self.with_flags(r, listed(left)), extra={"pass": f"{r['id']}.{pass_key(r)}"})
 
-    def reported(self, author: str, task: dict | None, since: str) -> bool:
-        """Whether the author put a request on its task to the coordinator since `since` (rl request --stuck): the report
-        a failed plan review asks for."""
+    def reported(self, author: str, task: dict | None, since: str, refs: tuple[str, ...]) -> bool:
+        """Whether the author put a request to the coordinator on its task since `since` that names the review or its
+        draft (rl request --stuck "RV-x: .."): the report a failed plan review asks for. Another request on the task is
+        about something else."""
         return bool(task) and any(a["by"] == author and a.get("task_id") == task["id"] and a["created_at"] >= since
-                                  for a in self.asks)
+                                  and any(ref in (a.get("stuck") or "") for ref in refs) for a in self.asks)
 
     def draft_targets(self, decision_id: str) -> set[str]:
         """The hypotheses a draft decides (its decides edges), read once for a pass."""
@@ -888,18 +889,24 @@ class Rules:
                     self.route_advice(t)
 
     def based_on(self, t: dict, who: str) -> bool:
-        """Whether a decision of this session rests on the advice (rl decide --based-on AD-x)."""
-        return any(self.tx.require(e["id"], "Decision").get("author") == who for e in self.tx.inc(t["id"], "based_on"))
+        """Whether a decision of this session rests on the advice (rl decide --based-on AD-x): one that stood after the
+        answer, not one written while the answer was awaited ("wait for this consultation")."""
+        answered = t.get("answered_at") or ""
+        return any((d := self.tx.require(e["id"], "Decision")).get("author") == who
+                   and (d.get("final_at") or d["created_at"]) >= answered for e in self.tx.inc(t["id"], "based_on"))
 
     def taken_forward(self, t: dict) -> bool:
         """Whether the advisor's answer went to the tree builder: a tree request names its document (rl tree open
-        --from <the answer>), which is what the user taking it forward comes to."""
+        --from <the answer>), which is what the user taking it forward comes to. A request that ended before the
+        consultation was asked for was about an earlier use of the file."""
         from . import documents, tree
         try:
             path = documents.resolve(self.tx, t["answer_ref"])["source_path"]
         except (RLError, KeyError):
             return False
-        return any(path in (r.get("documents") or []) for r in tree.requests(self.tx))
+        began = t.get("created_at") or ""
+        return any(path in (r.get("documents") or []) and (r.get("recorded_at") or began) >= began
+                   for r in tree.requests(self.tx))
 
     def route_advice(self, t: dict) -> None:
         """Advice on routes reaches the scientist of each route still being tested (design 2026-12-07, 3.4): the stages it

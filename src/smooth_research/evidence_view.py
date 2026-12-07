@@ -2,9 +2,10 @@
 
 A scientist taking stock of its route (`rl hypothesis evidence H-x`) and an advisor asked about routes (its pack) read the
 same account. Per route: its claim, its stages with their gates and what stands for each (a verdict, or the stop that
-retired it), then the evidence, a row each led by its id (also the evidence no verdict rests on yet: the time to ask is
-before the verdict), and the experiments: each design that ran, as it was sealed, with the question it was sealed with,
-and the experiment as it stands. The first part is what an explanation cannot do without; the evidence and the
+retired it), then the evidence, a row each led by its id (what a verdict does with it: supports, challenges or only
+cites it; also the evidence no verdict rests on yet: the time to ask is before the verdict; its flags and where it
+came from), and the experiments: each design that ran, as it was sealed, with the question it was sealed with, and the
+experiment as it stands. The first part is what an explanation cannot do without; the evidence and the
 experiments are what a pack folds first, and each row names where the whole is (`rl show EV-x`). Pure: it reads the
 records and writes nothing."""
 
@@ -12,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from . import labels
+from . import flags, labels
 from .research import STAGE, last_final, parent_of, route_of, stages_of
 from .store import Tx
 
@@ -125,14 +126,25 @@ def _core(tx: Tx, route: dict, stages: list[tuple[int, dict]]) -> tuple[list[str
 
 
 def _bearing(tx: Tx, nodes: list[dict]) -> tuple[dict[str, list[tuple[str, dict]]], list[str]]:
-    """The evidence on the nodes: each record once, in tree order of the first node it bears on, with what it does to each
-    (supports, challenges); and, apart, the evidence about an experiment that tests one of the nodes but supports or
-    challenges none yet (the verdict that says which is written after the evidence is read)."""
+    """The evidence on the nodes: each record once, in tree order of the first node it bears on, with what the final
+    verdicts do with it on each (supports, challenges; or only "cited by D-x": the verdict or stop rests on it without a
+    direction, as an inconclusive verdict does, or a baseline another route ran); and, apart, the evidence about an
+    experiment that tests one of the nodes that no final verdict rests on yet (the verdict that says which is written
+    after the evidence is read)."""
     found: dict[str, list[tuple[str, dict]]] = {}
     for h in nodes:
         for rel in ("supports", "challenges"):
             for e in tx.inc(h["id"], rel):
                 found.setdefault(e["id"], []).append((rel, h))
+    for h in nodes:
+        cited: dict[str, str] = {}  # the evidence a final verdict or stop on the node rests on, by its newest such decision
+        for e in tx.inc(h["id"], "decides"):
+            d = tx.require(e["id"], "Decision")
+            if d["state"] == "final" and d["kind"] in ("verdict", "stop"):
+                cited.update({c["id"]: d["id"] for c in tx.out(d["id"], "based_on") if c["label"] == "Evidence"})
+        for eid, did in cited.items():
+            if not any(x["id"] == h["id"] for _, x in found.get(eid, [])):
+                found.setdefault(eid, []).append((f"cited by {did} on", h))
     pending: dict[str, None] = {}
     for h in nodes:
         for x in tx.inc(h["id"], "tests"):
@@ -179,8 +191,9 @@ def _designs(tx: Tx, evidence_ids: list[str]) -> tuple[dict[tuple, dict], dict[s
 
 def _evidence(tx: Tx, found: dict[str, list[tuple[str, dict]]], pending: list[str],
               by_evidence: dict[str, list[tuple]]) -> list[str]:
-    """A row for each evidence record: where it bears (or that no final verdict is on it yet), the results it came from and
-    the design it ran under (the experiment, revision), else the experiment it is about."""
+    """A row for each evidence record: where it bears (or that no final verdict is on it yet), the results and attempts it
+    came from, the design it ran under (the experiment, revision) else the experiment it is about, and the flags written
+    on it that are not settled (a trial's observation says `not-evidence` here, whatever its summary reads like)."""
     out = []
     for eid in [*found, *pending]:
         ev = tx.require(eid, "Evidence")
@@ -192,10 +205,14 @@ def _evidence(tx: Tx, found: dict[str, list[tuple[str, dict]]], pending: list[st
             on = "no final verdict on it yet; its experiment tests " + (
                 "; ".join(f"{h['id']} ({labels.name(h)})" for h in tests) or "-")
         results = [e["id"] for e in tx.out(eid, "from_result")]
+        attempts = [e["id"] for e in tx.out(eid, "from_attempt")]
         exps = [f"{k[0]}@{k[1]}" for k in by_evidence.get(eid, [])] or [e["id"] for e in tx.out(eid, "about")]
+        notes = [f["code"] for f in flags.open_flags(tx, None, ev)]  # what the record says was skipped (not-evidence ..)
         out.append(f"{eid} [{ev['evidence_level']}/{ev['validity']}] {on}: {_cut(ev['summary'], SUMMARY)}"
-                   + (f" · results {','.join(results)}" if results else "") + (f" · experiment {','.join(exps)}"
-                                                                              if exps else ""))
+                   + (f" · results {','.join(results)}" if results else "")
+                   + (f" · attempts {','.join(attempts)}" if attempts else "")
+                   + (f" · experiment {','.join(exps)}" if exps else "")
+                   + (f" · flags {','.join(dict.fromkeys(notes))}" if notes else ""))
     return out
 
 
@@ -212,8 +229,9 @@ def _experiments(tx: Tx, nodes: list[dict], ran: dict[tuple, dict]) -> list[str]
         shown.add((xid, rev))
         question = (_cut(one["question"], QUESTION) if one["question"] else
                     f"(the question of that design cannot be confirmed: rl show {one['task']})")
+        tests = [e["id"] for e in tx.out(xid, "tests")]  # what the experiment tests, not what this route reads it for
         out.append(f"{xid}@{rev} ({labels.name(x) if x else '-'}) [sealed {(commit or '-')[:10]}] ran for "
-                   f"{', '.join(one['evidence'])}; tests {', '.join(tested.get(xid, [])) or '-'}: {question}")
+                   f"{', '.join(one['evidence'])}; tests {', '.join(tests) or '-'}: {question}")
     for xid, at in tested.items():
         x = tx.require(xid, "Experiment")
         if (xid, x["revision"]) in shown:

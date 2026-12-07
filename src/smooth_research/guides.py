@@ -105,9 +105,9 @@ decide it as usual: the verdict, a review, `rl task deliver`. If it does not, ta
 4. Passed: `rl decide --final D-x`, then each stage with `rl hypothesis add --kind stage --parent H-x .. --motivated-by
    D-x`, and test on.
 5. The review finds no significant need: add no stage. The route then has nothing left to do: stop and report with `rl
-   request --stuck "<what you found>" --options ".." --recommend ..`; the coordinator forwards it to the user and
-   their answer comes back to you. The options are usually three: decide on the present evidence (mostly
-   inconclusive); go on with one stage at the cost you state; take another route.
+   request --stuck "RV-x: <what you found>" --options ".." --recommend ..` (RV-x: the review that did not pass); the
+   coordinator forwards it to the user and their answer comes back to you. The options are usually three: decide on
+   the present evidence (mostly inconclusive); go on with one stage at the cost you state; take another route.
 Only a stage you devised from the evidence takes this review. A stage in the plan document, or one the user asked
 for, does not."""),
     Guide("review-talk", ("scientist", "researcher"),
