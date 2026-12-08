@@ -351,7 +351,7 @@ def test_a_successor_started_early_is_told_every_target_it_lacks_not_only_the_la
     out = ok(rl("task", "deliver", "T-0003", "--conclusion", "s", "--limitations", "none", who="researcher-T-0003"))
     _, branch = route(project)
     t4 = gitops.branch_name(project.project, "T-0004")
-    assert f"T-0004 (scientist-H1) was started before T-0003 was accepted: merge " in out or "was started before" in out
+    assert "T-0004 (scientist-H1) was started before T-0003 was accepted: merge " in out
     assert f"the mainline and the route's branch {branch} into {t4}" in out
 
 
@@ -426,3 +426,49 @@ def test_a_delivery_is_recorded_when_the_main_checkout_cannot_name_its_branch(pr
     git(top, "checkout", "-q", "--detach")  # the mainline cannot be named: the note is best effort
     out = ok(rl("task", "deliver", "T-0002", "--conclusion", "u", "--limitations", "none", who="researcher-T-0002"))
     assert "T-0002 delivered" in out
+
+
+# -- code review of 761755c, round 3 ---------------------------------------------------------------------------
+
+
+def test_the_fast_forward_of_the_scientists_worktree_does_not_overwrite_its_ignored_output(project, rl):
+    released(project, rl)
+    prep(rl, "child")  # T-0002
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    commit_in(project, "T-0002", "report.json", "from the child\n")
+    ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "none", who="researcher-T-0002"))
+    wt, _ = route(project)
+    commit_in(project, "T-0001", ".gitignore", "report.json\n")
+    (wt / "report.json").write_text("local experiment output\n")  # ignored, so the worktree is clean
+    assert git(wt, "status", "--porcelain") == ""
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "NOT merged" in out and "refused the merge" in out
+    assert (wt / "report.json").read_text() == "local experiment output\n"
+    (wt / "report.json").rename(wt / "report.keep")  # moved aside: the same delivery goes in
+    assert "accepted and merged" in ok(rl("task", "accept", "T-0002", who=S))
+    assert (wt / "report.json").read_text() == "from the child\n"
+
+
+def test_a_route_delivered_with_an_accepted_childs_merge_check_still_open_is_flagged(project, rl):
+    flow.delivered(project, rl)
+    commit_in(project, "T-0001", "route.txt")  # the merge commit is a real merge, untested
+    ok(rl("task", "accept", "T-0002", who=S))
+    out = ok(rl("task", "deliver", "T-0001", "--conclusion", "c", who=S))
+    assert "[open-children]" in out and "T-0002 (its merge check is open)" in out
+
+
+def test_accepting_a_child_into_the_mainline_says_what_it_carried_of_a_route_that_ended_meanwhile(project, rl):
+    released(project, rl)
+    commit_in(project, "T-0001", "route.txt")
+    prep(rl, "under")  # T-0002
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    commit_in(project, "T-0002", "under.txt")
+    ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "u", "--limitations", "none", who="researcher-T-0002"))
+    assert "carries" not in out  # the route was live: the delivery goes into it
+    ok(rl("task", "cancel", "T-0001", "--reason", "ended", who=C))
+    _, branch = route(project)
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert f"the acceptance carried 1 commit(s) of the route's branch {branch} (the route is cancelled) into the mainline" in out
+    assert (gitops.top(project.project) / "route.txt").is_file()

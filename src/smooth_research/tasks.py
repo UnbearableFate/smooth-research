@@ -1031,6 +1031,39 @@ def _add_after(out: dict, after: dict) -> None:
         out["summary"] += "\n" + "\n".join(after["notes"])
 
 
+def _inherited_lines(store: Store, commit: str, routes: list[tuple[str, str]], base: str | None = None) -> list[str]:
+    """What a commit that goes into the mainline carries of the branches of routes that no longer take it (they ended or
+    were delivered): the commits the mainline lacks, which publishing it publishes too. base: the mainline before the
+    acceptance that did publish it. A note only: best effort."""
+    out = []
+    for branch, state in routes:
+        try:
+            carried = gitops.shared_commits(store.project, commit, branch, base)
+        except RLError:
+            break
+        if carried and base:
+            out.append(f"the acceptance carried {carried} commit(s) of the route's branch {branch} (the route is {state}) "
+                       f"into the mainline with {commit[:12]}: take them back if they were not meant to go")
+        elif carried:
+            out.append(f"{commit[:12]} carries {carried} commit(s) of the route's branch {branch} (the route is {state}) "
+                       "that the mainline does not have: accepting it publishes them to the mainline with it; "
+                       "deliver a narrower commit if they are not meant to go")
+    return out
+
+
+def _inherited_after(store: Store, tid: str, delivered: str, accepted: str, target: str | None) -> str:
+    """After an acceptance into the mainline: what the delivery carried of the branch of a route that ended or was
+    delivered since the delivery's own note was written (the destination is asked when the acceptance happens)."""
+    if target:
+        return ""
+    parents = gitops.parents_of(store.project, accepted)
+    if not parents or len(parents) != 2 or parents[0] != delivered:  # the mainline held it already, or no merge was made
+        return ""
+    with store.read() as tx:
+        routes = _routes_above(tx, tx.require(tid, "Task"))
+    return "".join(f"; {x}" for x in _inherited_lines(store, delivered, routes, parents[1]))
+
+
 def _routes_above(tx: Tx, task: dict) -> list[tuple[str, str]]:
     """(branch, state) of the tasks above this one (part_of) that have a branch: the routes its own branch may have been
     started from."""
@@ -1631,15 +1664,7 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
         routes = [] if target else _routes_above(tx, tx.require(tid, "Task"))
     tip = gitops.target_tip(store.project, target)
     nxt = []
-    for branch, state in routes:  # no route takes it (it ended, or was delivered): the mainline gets what it started from
-        try:
-            carried = gitops.shared_commits(store.project, head, branch)
-        except RLError:  # a note only: the delivery is recorded without it
-            break
-        if carried:
-            nxt.append(f"{head[:12]} carries {carried} commit(s) of the route's branch {branch} (the route is {state}) "
-                       "that the mainline does not have: accepting it publishes them to the mainline with it; "
-                       "deliver a narrower commit if they are not meant to go")
+    nxt += _inherited_lines(store, head, routes)
     if tip and gitops.contains(store.project, tip, head) is False:
         nxt.append(f"{head[:12]} does not hold {target_label(target)}: the acceptance merges it again and the merge commit "
                    f"is to be tested then (merge {target_label(target)} into {gitops.branch_name(store.project, tid)}, "
@@ -1745,6 +1770,11 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
             if bare:
                 fl.add("no-verdict", f"{', '.join(bare)} lacks its interpretation (--did, --means)")
             unfinished = [e["id"] for e in tx.inc(tid, "part_of") if tx.require(e["id"])["state"] not in TASK_DONE]
+            for e in tx.inc(tid, "part_of"):  # an accepted child whose merge into this branch is still to be tested
+                kid = tx.require(e["id"])
+                ks = merge_state(tx, store.project, kid) if kid["state"] == "accepted" else None
+                if ks and ks.outcome in ("none", "fail"):
+                    unfinished.append(f"{kid['id']} (its merge check is open)")
             if unfinished:
                 fl.add("open-children", f"tasks still open under it: {', '.join(unfinished)}")
         phase = None
@@ -1867,7 +1897,8 @@ def _merge(store: Store, tid: str, seen: int, by: str, how: str) -> str:
         if text is not MOVED:
             break
         seen, attempt = rnd, 1
-    return text + (_later_commits(store, tid, commit) if text.startswith("accepted") else "")
+    return text + (_later_commits(store, tid, commit) if text.startswith("accepted") else "") \
+        + (_inherited_after(store, tid, delivered, commit, target) if text.startswith("accepted") else "")
 
 
 def _later_commits(store: Store, tid: str, accepted: str) -> str:

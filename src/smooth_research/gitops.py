@@ -178,10 +178,11 @@ def checked_out_branch(project: Project, task_id: str) -> str | None:
     return out or None
 
 
-def shared_commits(project: Project, commit: str, branch: str) -> int:
-    """How many commits the mainline lacks that commit and a branch both have: what a delivery carries of a branch that
-    is not the mainline's own (a route's work its task started from). Raises when the mainline cannot be named."""
-    root, main = top(project), mainline(project)
+def shared_commits(project: Project, commit: str, branch: str, base: str | None = None) -> int:
+    """How many commits the base (the mainline when none) lacks that commit and a branch both have: what a delivery
+    carries of a branch that is not the mainline's own (a route's work its task started from). Raises when the mainline
+    cannot be named."""
+    root, main = top(project), base or mainline(project)
     here = set(git(root, "rev-list", f"{main}..{commit}", check=False).split())
     there = set(git(root, "rev-list", f"{main}..refs/heads/{branch}", check=False).split())
     return len(here & there)
@@ -497,7 +498,8 @@ def move_target(project: Project, commit: str, target: str | None = None) -> tup
         out = subprocess.run(["git", "update-ref", f"refs/heads/{target}", commit, now], cwd=top(project),
                              capture_output=True, text=True, timeout=120)
     else:
-        out = subprocess.run(["git", "merge", "--ff-only", commit], cwd=here, capture_output=True, text=True, timeout=120)
+        out = subprocess.run(["git", "merge", "--ff-only", "--no-overwrite-ignore", commit], cwd=here,  # (ignored output stays)
+                             capture_output=True, text=True, timeout=120)
     if out.returncode == 0:
         after = target_tip(project, target)
         if after and is_ancestor(project, commit, after):  # (a hook may have gone on from it)
