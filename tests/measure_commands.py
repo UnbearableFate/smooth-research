@@ -95,43 +95,55 @@ def pack_commands(pack: str) -> set[str]:
     return found
 
 
-def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set], dict[str, set]]:
-    """The whole hypothesis flow through `run` (a rl runner: (args, who=) -> (code, out, err)), with every call kept, the
-    handoffs each role is seen to have after each one, and the commands those items name (a card need not spell out
-    what `rl inbox --item N` prints: design 2026-12-07, advisor and direct tree edits, 6.1)."""
+def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set], dict[str, list]]:
+    """The whole hypothesis flow of tests/flow.py through `run` (a rl runner: (args, who=) -> (code, out, err)), with every
+    call kept, the handoffs each role is seen to have after each one, and the commands each role was shown, each with the
+    number of calls made when it was shown (so that tally credits a command only with what came before it):
+      - the `next:` lines a command printed to the role that ran it (what a session reads in its own output);
+      - the `cmd` of an item the role has in its inbox (a card need not spell out what `rl inbox --item N` prints:
+        design 2026-12-07, advisor and direct tree edits, 6.1);
+      - the commands in the pack's "Next" block and schedule line, of the role's first pack that has any: one `rl pack`
+        at the start of its session. Later packs are not read: what comes after is in the outputs of its own commands."""
     calls: list[tuple[str | None, list[str]]] = []
     seen: dict[str, set] = {who: set() for who in ROLES}
-    named: dict[str, set] = {who: set() for who in ROLES}
+    named: dict[str, list] = {who: [] for who in ROLES}
+    packed: set[str] = set()
 
     def rl(*args, who=None):
         calls.append((who, [str(a) for a in args]))
         out = run(*args, who=who)
-        if who in named:  # what the command printed as next steps is shown to the role as a card would show it
-            named[who].update(commands_in(out[1]))
+        stamp = len(calls)  # what is shown from here on is known to the calls after this one
+        if who in named:  # what the command printed as next steps is shown to the role that ran it
+            named[who] += [(stamp, c) for c in sorted(commands_in(out[1]))]
         flow.gitops.new_epoch()
         flow.gitops.warm(store)
         with store.read() as tx:
             for name in ROLES:
                 for item in inbox.for_recipient(tx, store.project.config, name):
                     seen[name].add((item.type, item.subject))
-                    named[name].add(item.cmd)
-        for name in ROLES:  # a session that reads its pack here sees the "Next" block and the schedule line
+                    named[name].append((stamp, item.cmd))
+        for name in ROLES:
+            if name in packed:
+                continue
             code, text, _ = run("pack", who=name)
-            if code == 0:
-                named[name].update(pack_commands(text))
+            shown = pack_commands(text) if code == 0 else set()
+            if shown:  # its first pack with a next step: the one it reads at the start of its session
+                packed.add(name)
+                named[name] += [(stamp, c) for c in sorted(shown)]
         return out
     flow.concluded(store, rl)
     return calls, seen, named
 
 
-def tally(calls, seen, cards: types.ModuleType, named: dict[str, set] | None = None) -> dict:
-    """The counts of a driven flow against the cards: per role and in all. A command an item of the role names (its
-    `cmd`) is shown to it as the card would show it."""
+def tally(calls, seen, cards: types.ModuleType, named: dict[str, list] | None = None) -> dict:
+    """The counts of a driven flow against the cards: per role and in all. A command is covered when, at the call that
+    runs it, the card spells it out with those options or the role had been shown it before (drive: `named`)."""
     out: dict[str, dict] = {}
     for who, role in ROLES.items():
-        text = card_text(cards, role) + " " + " ".join(f"`{c}`" for c in sorted((named or {}).get(who, ())) if c)
+        card = card_text(cards, role)
         commands: dict[tuple[str, str | None], set[str]] = {}
-        for caller, args in calls:
+        every: set[str] = set()
+        for index, (caller, args) in enumerate(calls):
             if caller != who:
                 continue
             words = [a for a in args if a != "--json"]
@@ -139,12 +151,14 @@ def tally(calls, seen, cards: types.ModuleType, named: dict[str, set] | None = N
                 continue
             action = words[1] if words[0] in GROUPS_WITH_ACTIONS and len(words) > 1 and not words[1].startswith("-") \
                 else None
-            commands.setdefault((words[0], action), set()).update(a for a in words if a.startswith("--"))
-        every = sorted(f"rl {g}{' ' + a if a else ''}" for (g, a), opts in commands.items()
-                       if not covered(text, g, a, opts))
-        uncovered = [c for c in every if c.split()[1] not in LEFT_OFF]
+            options = {a for a in words if a.startswith("--")}
+            commands.setdefault((words[0], action), set()).update(options)
+            shown = " ".join(f"`{c}`" for c in sorted({c for stamp, c in (named or {}).get(who, ()) if stamp <= index and c}))
+            if not covered(card + " " + shown, words[0], action, options):
+                every.add(f"rl {words[0]}{' ' + action if action else ''}")
+        uncovered = [c for c in sorted(every) if c.split()[1] not in LEFT_OFF]
         out[who] = {"pack": 1, "inbox_item": len(seen[who]), "help": len(uncovered), "commands": len(commands),
-                    "uncovered": uncovered, "left_off_the_card": [c for c in every if c not in uncovered]}
+                    "uncovered": uncovered, "left_off_the_card": [c for c in sorted(every) if c not in uncovered]}
     out["total"] = {k: sum(v[k] for v in out.values() if k in v) for k in ("pack", "inbox_item", "help", "commands")}
     return out
 

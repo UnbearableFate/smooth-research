@@ -428,7 +428,7 @@ compute:
      - `rl tree check` 对挂在在测路线下的 stage 给出提醒，指名那位科学家，不拒绝；“could not notify”的各种输出补上“记录已保存”。
 - 记录格式 13（尚未发布，版本号随发布定）的升级说明：设计 2026-12-08 的下一步提示、分支清理和产物清理。
   1. **各角色看到的变化（已实现的部分：下一步提示，记录格式不变）。**
-     - 关键命令（`rl task create|claim|dispatch|test|deliver|accept`、`rl experiment add|set`、`rl run register|record|import-result`、`rl evidence add`、`rl decide --final`、`rl review answer`、`rl advise answer`）在自己的结果后面多打印最多 3 条 `next:`，写明下一条命令，ID 已填好；`--json` 的 `next` 数组里是同样的行。这些行从记录现算（`progress.py` 的 `next_steps`），只给提示：不记录、不拒绝，算不出来（git 没回答、出错）就一行也不打。
+     - 关键命令（`rl task create|claim|dispatch|test|deliver|accept`、`rl experiment add|set`、`rl run register|record|import-result`、`rl evidence add`、`rl decide --final`、`rl review answer`、`rl advise answer`）在自己的结果后面多打印最多 3 条 `next:`，写明下一条命令，ID 已填好；`--json` 的 `next` 数组里是同样的行。这些行从记录现算（`progress.py` 的 `next_steps`），只给提示：不记录、不拒绝；它在命令自己的记录写完、交接发出之后才算，总共最多 `progress.HINT_SECONDS`（8）秒，git 的提问在记录锁之外；算不出来（git 没回答、超时、出错）就一行也不打。researcher 只看自己持有的任务，测试作业（带 `--purpose` 的运行）不算它的；`compute.tests: job` 时测试一步是登记测试作业，不是裸的 `rl task test`。
      - `rl pack`：researcher 和 scientist 的 pack 多一个 “Next” 块（必留），内容是同一个函数给出的同样的行，重启后的会话不翻卡也知道做到哪一步；协调者的排程表上方多一行建任务的命令（`rl task create --kind hypothesis …`、`rl task release T-x`）。
      - 角色卡改成骨架（核心流程的各步名称，不再抄命令的选项），上限：协调者 3,050 字符，科学家 4,500，研究员 3,000，评审 3,300，建树者 2,450，顾问 2,000，公共段 900；`tests/measure_commands.py` 把 `next:` 行和 pack 的 “Next” 块里点名的命令也算作角色看到的命令，pack、inbox_item、help 的数目不增。
 - 开发规则。改记录格式时提高 `SCHEMA_VERSION`，在 `upgrade.MIGRATIONS` 里加迁移，并在 `tests/fixtures/projects/schema-<n>` 冻结一份旧格式的项目；已有的冻结项目都保留，测试用每一份恢复项目、运行命令。不要删除读取格式 5 及以后项目的能力，也不要用一次性脚本代替迁移。

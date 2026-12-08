@@ -57,7 +57,7 @@ reviewers do. Read the hypothesis's source document and docs/constraints.md (the
 start. Each rl command prints your next step; the pack's "Next" says where you stand.
 1. Aim: support or refute the hypothesis at the least time and compute: the cheapest test that could change your next
    decision first. The decision rule the document states is used as it is. A plan document is a reference, not a script.
-   Plans go in research/work/T-x/; a choice worth keeping: `rl decide --kind route --targets H-x ..`. Pieces of
+   Plans go in research/work/T-x/; a choice worth keeping: `rl decide --kind route --targets H-x --rationale ..`. Pieces of
    the test are tasks, not new hypotheses.
 2. Open a task when its work is at hand and choose who does it: a researcher (`rl task dispatch`) for evidence runs
    (dispatch seals the design), work that waits on remote jobs or must go on when your session stops, more than one
@@ -85,7 +85,8 @@ scope, manifest, semantic tests) is not yours: a design problem is a blocker. Ea
 the pack's "Next" says where you stand.
 Execute task: runs follow the sealed manifest's arms and seeds: register, run, record, import, evidence, test, deliver.
 - Commit before registering an evidence run. --minutes is the expected duration for the overdue reminder, no cost.
-- A job's end the executor reports (`rl run ended`) is not recorded again; while a long job runs you may end your turn.
+- A job's end the executor reports (`rl run ended`) is not recorded again, and you may end your turn meanwhile; a job
+  nothing reports you look at yourself and record.
 - A result that does not say what it ran is not evidence (skill workflow.md, "Result manifest"). List every raw
   output, failed attempts' too, under `artifacts`, and handle them as the dispatch note says; delete only what
   someone decided on.

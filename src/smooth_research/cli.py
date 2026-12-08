@@ -1523,13 +1523,6 @@ def _main(args) -> int:
         return 3 if exc.code in CONFLICT_CODES else 1
     warnings = list(getattr(args, "config_warnings", None) or [])
     store = getattr(args, "store", None)
-    if store is not None and not store.read_only and args.command in progress.COMMANDS and isinstance(result, dict):
-        try:  # the next step of the one who ran a key command (design 2026-12-08, 2): guidance, never a failure
-            steps = progress.after(store, _actor(args), args, result)
-        except Exception:  # noqa: BLE001
-            steps = []
-        if steps:
-            result = {**result, "next": [*(result.get("next") or []), *steps]}
     pin_warning = []
     if store is not None and not store.read_only and _writes(args):
         try:  # the first command that writes records chooses this rl when the project has no usable choice
@@ -1540,6 +1533,13 @@ def _main(args) -> int:
             warnings += pin_warning
     if store is not None and isinstance(result, dict) and (result.get("wake") or result.get("close")):
         result["notified"] = handoff(store, args, result)
+    if store is not None and not store.read_only and args.command in progress.COMMANDS and isinstance(result, dict):
+        try:  # the next step of the one who ran a key command (design 2026-12-08, 2), after the handoffs were made
+            steps = progress.after(store, _actor(args), args, result)
+        except Exception:  # noqa: BLE001 -- guidance, never a failure
+            steps = []
+        if steps:
+            result = {**result, "next": [*(result.get("next") or []), *steps]}
     upgraded = getattr(store, "upgraded", None) if store is not None and args.command != "hook" else None
     if upgraded and isinstance(result, dict):
         result = {**result, "upgraded": upgraded}  # --json says what the open did, the text says it below
