@@ -196,15 +196,15 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
         result = {"run": run_id, "attempt": attempt, "category": category, "deviates": bool(deviates)}
         tx.remember("run.register", request_id, payload, result)
         tx.event("run.register", attempt, f"{run_id} {category}{' (deviates)' if deviates else ''} attempt {index}")
-    note = (f"\nresource {res.name}: how to stage, run and fetch: rl compute steps --attempt {attempt}" if res and
-            res.remote else "")
+    note = ""
     if loose:
         note += (f"\nnote: files git does not track in {task_id}'s worktree ({gitops.untracked_text(loose)}) are not "
                  f"part of {commit[:12]}: if the run uses them, commit them first; a run is recorded at a commit")
+    # what to do next (nothing was started; how to start and record it) is printed after this by progress.after
     return {**result, **({"flags": fl.items} if fl else {}),
             "summary": f"{run_id} {attempt} {category}" + (" DEVIATES (not evidence)" if deviates else "")
                                  + f" at {commit[:12]}" + (f", expected end {expected[11:16]} UTC" if expected else "")
-                                 + ". Nothing was started: start it with your own tool, then rl run record" + note}
+                                 + note}
 
 
 def _review_flag(tx: Tx, task: dict, commit: str, fl: Flags, project: Project | None = None) -> None:

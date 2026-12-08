@@ -1013,6 +1013,8 @@ def _after_accept(store: Store, tid: str) -> dict:
                 # the rows as the coordinator's pack gives them: their premises and the route decisions on them too
                 nxt += [("can start now (yours to schedule): " if i == 0 else "  ") + r.line()
                         for i, r in enumerate(ready[:8])]
+                nxt.append("  to schedule one: rl task create --kind hypothesis --targets H-x --priority N --reason "
+                           "\"<why now>\", then rl task release T-y")
                 if len(ready) > 8:
                     nxt.append(f"  +{len(ready) - 8} more: rl pack")
             if len(rows) > len(ready):

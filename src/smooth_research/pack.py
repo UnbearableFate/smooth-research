@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from pathlib import Path
 
-from . import documents, gitops, inbox, labels, refs
+from . import documents, gitops, inbox, labels, progress, refs
 from .cards import LIMITS as CARD_LIMITS, bug_reports_line, card
 from .flags import line as flagline, open_flags
 from .project import constraint_tiers, usable_entries
@@ -375,7 +375,9 @@ def _inbox(tx: Tx, store: Store, who: str) -> list[Block]:
 
 def build(store: Store, actor: Actor) -> dict:
     role = actor.role
-    gitops.warm(store)
+    # the to-do rules and the "Next" steps both ask git outside the lock, in one warm-up
+    gitops.warm(store, scan=lambda tx: (inbox.all_items(tx, store.project.config),
+                                        progress.pack_lines(tx, store.project, actor)))
     with store.read() as tx:
         if role == "coordinator":
             body = _coordinator(store, tx)
@@ -392,6 +394,8 @@ def build(store: Store, actor: Actor) -> dict:
         else:
             raise RLError("INVALID", f"no pack for {actor.name}")
         blocks = body + _safe("Your inbox", "rl inbox", lambda: _inbox(tx, store, actor.name), KEEP)
+        if role in ("researcher", "scientist"):  # where you stand: the step the commands print, for a new or compacted session
+            blocks = _safe("Next", "rl inbox", lambda: progress.pack_lines(tx, store.project, actor) or None, KEEP) + blocks
         subagents = subagent_line(store, tx, actor.name)
         kind = card_kind(tx, actor)
     from .launch import rl_command
@@ -449,6 +453,8 @@ def _constraints_lines(path: Path) -> tuple[list[str], list[str]]:
 
 
 READY_SHOWN = 15  # routes that can start now shown whole; more are named in rl status
+SCHEDULE_COMMAND = ('to schedule one: rl task create --kind hypothesis --targets H-x --priority N --reason "<why now>", '
+                    "then rl task release T-y")
 ROW_TITLE = 100  # characters of a route's title in the schedule; SHORT_TITLE when the pack has no room for more
 SHORT_TITLE = 32
 
@@ -472,8 +478,9 @@ def _schedule_blocks(store: Store, tx: Tx) -> list[Block]:
     rows = schedule_rows(tx, store.project)  # one row per route: what holds it back (stages are their scientists')
     ready = [r for r in rows if r.ready]
     more = [f"+{len(ready) - READY_SHOWN} more can start now: rl status names them"] if len(ready) > READY_SHOWN else []
-    shown = [r.line(width=ROW_TITLE) for r in ready[:READY_SHOWN]] + more
-    short = [r.line(width=SHORT_TITLE) for r in ready[:READY_SHOWN]] + more  # the same rows, when there is no room
+    how = [SCHEDULE_COMMAND] if ready else []  # said once, above the rows that can start: the card does not carry it
+    shown = how + [r.line(width=ROW_TITLE) for r in ready[:READY_SHOWN]] + more
+    short = how + [r.line(width=SHORT_TITLE) for r in ready[:READY_SHOWN]] + more  # the same rows, when there is no room
     waiting = [r.line(width=ROW_TITLE) for r in rows if not r.ready]
     waiting += schedule_lines(tx, skip={r.task for r in rows if r.task})  # tasks of routes decided or not shown above
     return [Block("Schedule: routes that can start now (yours to schedule)", shown, KEEP, "rl status", fold=True,

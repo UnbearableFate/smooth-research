@@ -69,6 +69,32 @@ def covered(text: str, group: str, action: str | None, options: set[str]) -> boo
     return bool(spans) and options <= shown
 
 
+def commands_in(output: str) -> set[str]:
+    """The `rl ..` commands a command's output names as next steps (design 2026-12-08, 2.6): the `next:` lines of its text,
+    or the `next` list of its JSON; each from `rl` to the next ; ( ) or the end of the line."""
+    try:
+        data = json.loads(output)
+        lines = [f"next: {x}" for x in data.get("next") or []] if isinstance(data, dict) else []
+    except ValueError:
+        lines = output.splitlines()
+    found = set()
+    for line in lines:
+        if line.startswith("next: "):
+            found.update(m.strip() for m in re.findall(r"\brl [a-z][^;()\n]*", line))
+    return found
+
+
+def pack_commands(pack: str) -> set[str]:
+    """The commands the "Next" block of a pack and its schedule line name (what a session that reads its pack is shown)."""
+    found, in_next = set(), False
+    for line in pack.splitlines():
+        if line.startswith("## "):
+            in_next = line == "## Next"
+        if in_next or line.startswith("to schedule one:"):
+            found.update(m.strip() for m in re.findall(r"\brl [a-z][^;()\n]*", line))
+    return found
+
+
 def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set], dict[str, set]]:
     """The whole hypothesis flow through `run` (a rl runner: (args, who=) -> (code, out, err)), with every call kept, the
     handoffs each role is seen to have after each one, and the commands those items name (a card need not spell out
@@ -80,6 +106,8 @@ def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set
     def rl(*args, who=None):
         calls.append((who, [str(a) for a in args]))
         out = run(*args, who=who)
+        if who in named:  # what the command printed as next steps is shown to the role as a card would show it
+            named[who].update(commands_in(out[1]))
         flow.gitops.new_epoch()
         flow.gitops.warm(store)
         with store.read() as tx:
@@ -87,6 +115,10 @@ def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set
                 for item in inbox.for_recipient(tx, store.project.config, name):
                     seen[name].add((item.type, item.subject))
                     named[name].add(item.cmd)
+        for name in ROLES:  # a session that reads its pack here sees the "Next" block and the schedule line
+            code, text, _ = run("pack", who=name)
+            if code == 0:
+                named[name].update(pack_commands(text))
         return out
     flow.concluded(store, rl)
     return calls, seen, named

@@ -825,9 +825,12 @@ def finalize(store: Store, actor: Actor, dec: str) -> dict:
     from .inbox import recipients
     with store.read() as tx:  # the holders of tasks on hypotheses that assume these (3.2: upstream changed)
         tell = recipients(tx, store.project.config, ("upstream-changed",))
+    failed = [h["id"] for h in hyps if h.get("kind") == STAGE] if d.get("evidence_status_set") == "challenged" else []
     return _result(dec, f"{dec} final; {', '.join(h['id'] for h in hyps)} -> "
                         f"{d.get('evidence_status_set') or d.get('disposition_set')}", fl, wake=tell,
-                   next=[IDLE_NEXT.format(route=r) for r in idle])
+                   next=[IDLE_NEXT.format(route=r) for r in idle]
+                   + ([f"{', '.join(failed)} failed: go on from an earlier stage, try another way, or stop and retire "
+                       "the stages you will not run: rl guide stages"] if failed else []))
 
 
 def _finalize_route(tx: Tx, store: Store, fl: Flags, d: dict) -> dict:

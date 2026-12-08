@@ -14,8 +14,8 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, observe, pack, page, refs,
-               research, reviews, runs, sessions, snapshot, tasks, upgrade, usage, verify, watch)
+from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, observe, pack, page, progress,
+               refs, research, reviews, runs, sessions, snapshot, tasks, upgrade, usage, verify, watch)
 from .project import ENV_PROJECT, constraint_tiers, find_project
 from .roles import Actor, current
 from . import schema
@@ -1523,6 +1523,13 @@ def _main(args) -> int:
         return 3 if exc.code in CONFLICT_CODES else 1
     warnings = list(getattr(args, "config_warnings", None) or [])
     store = getattr(args, "store", None)
+    if store is not None and not store.read_only and args.command in progress.COMMANDS and isinstance(result, dict):
+        try:  # the next step of the one who ran a key command (design 2026-12-08, 2): guidance, never a failure
+            steps = progress.after(store, _actor(args), args, result)
+        except Exception:  # noqa: BLE001
+            steps = []
+        if steps:
+            result = {**result, "next": [*(result.get("next") or []), *steps]}
     pin_warning = []
     if store is not None and not store.read_only and _writes(args):
         try:  # the first command that writes records chooses this rl when the project has no usable choice

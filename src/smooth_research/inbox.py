@@ -706,8 +706,8 @@ class Rules:
                 if not over:
                     self.task_action(task, type="review-verdict", to=author, subject=r["id"], frm=reviewer, since=since,
                              ask=(f"{len(left)} finding(s) open: fix them (or reject one with its reason: rl review "
-                                  f"reject {r['id']}#Fn --reason ..), then ask for the recheck; or go on, and they "
-                                  "stay on the record") if left else
+                                  f"reject {r['id']}#Fn --reason ..; rl guide review-talk), then ask for the recheck; "
+                                  "or go on, and they stay on the record") if left else
                              "it failed with only low notes (which may be skipped): read the answer, then ask for "
                              "the recheck or go on" if notes and not left else
                              "it failed without findings: read the answer, fix, then ask for the recheck",
@@ -741,7 +741,7 @@ class Rules:
                 self.task_action(task, type="review-verdict", to=author, subject=r["id"], frm=reviewer, since=since,
                          ask=(f"{len(left)} finding(s) open: write the revised draft (rl decide ..) and ask for the "
                               f"recheck, or reject a finding with its reason (rl review reject {r['id']}#Fn --reason "
-                              "..); or go on, and they stay on the record") if left else
+                              "..; rl guide review-talk); or go on, and they stay on the record") if left else
                              "it failed with only low notes (which may be skipped): read the answer, then write the "
                              "revised draft and ask for the recheck, or go on",
                          cmd=f"rl review request D-y --recheck-of {r['id']}",
@@ -1146,7 +1146,7 @@ class Rules:
                          "decision request", cmd="rl decide --kind route .. | rl request ..", since=since,
                          frm="cli", note=f"past {top:.0%} of the envelope", extra=line)
             if top >= shares[-1] and not env_changed:
-                self.add(type="usage-line", to="coordinator", subject=t["id"], ask="look at the envelope",
+                self.add(type="usage-line", to="coordinator", subject=t["id"], ask="look at the envelope (rl guide budget)",
                          cmd=f"rl task set {t['id']} --envelope ..", since=since, frm="cli",
                          note=f"past {top:.0%} of the envelope", extra=line)
 
