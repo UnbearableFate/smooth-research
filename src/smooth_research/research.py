@@ -749,6 +749,8 @@ def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale:
                               "by": "cli", "stuck": f"the phase report of {recs[0]['id']} is on the research page"})
         fl.write(tx, dec)
         tx.event("decision.draft" if not final else "decision", dec, f"{kind} {', '.join(targets)}: {rationale}")
+        from .reviews import live_rounds  # a round open on this work goes on with a revised draft (rl review request --recheck-of)
+        live = live_rounds(tx, "conclusion", task["id"] if task else None, dec) if kind in ("verdict", "stop") else []
     staged = kind in ("verdict", "stop") and all(r.get("kind") == STAGE for r in recs)  # a stage is its scientist's own step
     if final:
         nxt = []
@@ -759,6 +761,9 @@ def decide(store: Store, actor: Actor, kind: str, targets: list[str], rationale:
     elif staged:
         nxt = [f"rl decide --final {dec}; a review (rl review request {dec}) is yours to ask for, and due before a "
                "costlier stage"]
+    elif live:
+        nxt = [f"rl review request {dec} --recheck-of {live[-1]['id']} ({live[-1]['id']} is open on this work: it goes on "
+               f"with this draft); when it passes, rl decide --final {dec}"]
     else:
         nxt = [f"rl review request {dec} --kind conclusion; when it passes, rl decide --final {dec}"]
     return _result(dec, f"{dec} {kind} {'final' if final else 'draft'} on {', '.join(targets)}", fl,

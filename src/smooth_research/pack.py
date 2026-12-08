@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import time
 from dataclasses import dataclass
 
 from pathlib import Path
@@ -375,9 +376,11 @@ def _inbox(tx: Tx, store: Store, who: str) -> list[Block]:
 
 def build(store: Store, actor: Actor) -> dict:
     role = actor.role
-    # the to-do rules and the "Next" steps both ask git outside the lock, in one warm-up
-    gitops.warm(store, scan=lambda tx: (inbox.all_items(tx, store.project.config),
-                                        progress.pack_lines(tx, store.project, actor)))
+    gitops.warm(store, scan=lambda tx: inbox.all_items(tx, store.project.config))  # the to-do rules ask git outside the lock
+    if role in ("researcher", "scientist"):  # so do the "Next" steps, in the time of a hint: past it the pack has none
+        deadline = time.monotonic() + progress.HINT_SECONDS
+        with gitops.within(deadline):
+            gitops.warm(store, scan=lambda tx: progress.pack_lines(tx, store.project, actor), deadline=deadline)
     with store.read() as tx:
         if role == "coordinator":
             body = _coordinator(store, tx)

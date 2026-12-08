@@ -143,16 +143,25 @@ def _resource_option(project) -> str:
 
 def _test_how(tx: Tx, project, task: dict, head: str | None, changed: list[str]) -> str:
     """How the task is tested: where the tests run is the project's (compute.tests, a login node always job). A test job
-    already out at the committed head is recorded when it ends, not registered again."""
+    of the holder's already out at the committed head is followed (started, watched, recorded), not registered again."""
     tid = task["id"]
     if tests_mode(project.config) != "job":
         return f"rl task test {tid}"
     if head and not changed:
+        recorded = {t.get("attempt") for t in task.get("tests") or [] if t.get("attempt")}
         out = [a for r in tx.all("Run", task_id=tid) if r.get("purpose") == "design-test" and r.get("code_commit") == head
-               for a in tx.all("Attempt", run_id=r["id"]) if a["execution_state"] != "ended"]
+               for a in tx.all("Attempt", run_id=r["id"])
+               if a.get("submitted_by") in (None, task.get("holder")) and a["id"] not in recorded]
         if out:
-            return (f"its test job {out[0]['id']} is {attempt_status(out[0])}: when it ends, rl task test {tid} --record "
-                    f"pass|fail --attempt {out[0]['id']}")
+            a = out[0]
+            record = f"rl task test {tid} --record pass|fail --attempt {a['id']}"
+            if a["execution_state"] == "prepared":
+                return (f"its test job {a['id']} is registered, not started: look first whether the executor has it "
+                        f"already (rl compute steps --attempt {a['id']}), else start it with your own tool, then rl run "
+                        f"record --attempt {a['id']} --state running --source <tool>")
+            if a["execution_state"] == "ended":
+                return f"its test job {a['id']} ended ({a['outcome']}): record what it showed: {record}"
+            return f"its test job {a['id']} is {attempt_status(a)}: when it ends, {record}"
     return (f"test it as a job (compute.tests: job): rl run register --task {tid} --request-id <unique> --purpose "
             f"design-test --commit <the commit> --minutes <N>{_resource_option(project) or ' [--resource <R>]'}; rl "
             f"compute steps --attempt <ATT>; then rl task test {tid} --record pass|fail --attempt <ATT>")
@@ -231,8 +240,9 @@ def _work(tx: Tx, project, task: dict) -> list[str]:
         if _unsettled_ends(tx, task):  # each is a job-ended item: the import command is its own
             return returned
         if not tx.all("Evidence", task_id=tid):
-            results = [x["id"] for r, a in _attempts(tx, task) if r["category"] == "evidence" and not r.get("deviates")
-                       for x in tx.all("Result", attempt_id=a["id"]) if x.get("usable")]
+            results = [x["id"] for r in tx.all("Run", task_id=tid) if r["category"] == "evidence" and not r.get("deviates")
+                       and not r.get("purpose") for a in tx.all("Attempt", run_id=r["id"])  # (whoever ran it: evidence is
+                       for x in tx.all("Result", attempt_id=a["id"]) if x.get("usable")]  # the task's, not a session's)
             if results:
                 return returned + [
                     f"write the evidence (no direction, just the fact): rl evidence add --task {tid} --summary \"..\" "
@@ -349,21 +359,22 @@ def _drafts(tx: Tx, hid: str, tid: str) -> list[dict]:
 
 
 def _draft_step(tx: Tx, d: dict) -> list[str]:
-    """A draft verdict or stop: a decision on stages only is the scientist's own step (a review is asked for before a
-    costlier stage); one on a route is reviewed before it is final, as finalize flags it otherwise."""
+    """A draft verdict or stop: a review is asked for before a route's decision is final (finalize flags it otherwise)
+    and is the scientist's to ask for on a stage; once one is asked, where it stands is the step."""
     from .reviews import conclusion_judgement, live_rounds
     dec = d["id"]
     nodes = [tx.require(e["id"]) for e in tx.out(dec, "decides") if e["label"] == "Hypothesis"]
-    if nodes and all(n.get("kind") == STAGE for n in nodes):
-        return [f"rl decide --final {dec} (a review first if you want one: rl review request {dec})"]
+    staged = bool(nodes) and all(n.get("kind") == STAGE for n in nodes)
     j = conclusion_judgement(tx, dec)
+    live = live_rounds(tx, "conclusion", d.get("task_id"), dec)
     if j["passed"]:
         if j["issues"]:
             return [f"{dec} passed its conclusion review with {len(j['issues'])} finding(s) open: answer them and ask "
                     f"for a recheck, or finalize with them flagged: rl decide --final {dec}"]
         return [f"{dec} passed its conclusion review: rl decide --final {dec}"]
-    live = live_rounds(tx, "conclusion", d.get("task_id"), dec)
     if not live:
+        if staged and j["round"] is None:
+            return [f"rl decide --final {dec} (a review first if you want one: rl review request {dec})"]
         return [f"rl review request {dec} --kind conclusion; when it passes, rl decide --final {dec}"]
     r = live[-1]
     at = ((r.get("passes") or [{}])[-1]).get("target") or r.get("target_id")
@@ -373,7 +384,30 @@ def _draft_step(tx: Tx, d: dict) -> list[str]:
     if r["status"] == "waiting":
         return [f"{r['id']} is with its reviewer: the answer comes as an item, so you may end your turn"]
     return [f"{r['id']} did not pass the conclusion: revise it (rl decide ..) or answer its findings, then rl review "
-            f"request {dec} --recheck-of {r['id']}"]
+            f"request {dec} --recheck-of {r['id']}" + (f" (or rl decide --final {dec} to go on with its findings visible)"
+                                                        if staged else "")]
+
+
+def _waits(steps: list[str]) -> bool:
+    return any("you may end your turn" in line for line in steps)
+
+
+def _children_steps(tx: Tx, project, children: list[dict]) -> list[str]:
+    """The step of the first unfinished task under a route that has one of its own to take (a task of the scientist's
+    comes before one with its researcher, and a step to take before one that only waits); a wait if that is all there
+    is. A delivered task is an item (to accept or return), and no step here."""
+    live = [t for t in children if t["state"] != "delivered"]
+    wait: list[str] = []
+    for t in [t for t in live if not _is_dispatched(t)] + [t for t in live if _is_dispatched(t)]:
+        steps = next_steps(tx, project, t, "scientist")
+        if steps and not _waits(steps):
+            return steps
+        wait = wait or steps
+    return wait
+
+
+def _tasks_of(tx: Tx, eid: str) -> list[dict]:
+    return [tx.require(e["id"]) for e in tx.inc(eid, "targets") if e["label"] == "Task"]
 
 
 def _stage_steps(tx: Tx, project, hyp_task: dict, hid: str) -> list[str]:
@@ -382,18 +416,18 @@ def _stage_steps(tx: Tx, project, hyp_task: dict, hid: str) -> list[str]:
     drafts = _drafts(tx, hid, tid)
     if drafts:  # a decision already written comes before new work
         return _draft_step(tx, drafts[-1])
-    experiments = [tx.require(e["id"]) for e in tx.inc(hid, "tests") if e["label"] == "Experiment"]
-    mine = {e["id"] for e in experiments}
     under = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")]
+    # the experiments that are this task's to run: ones it has a task for, and ones nobody has (an earlier task's own
+    # experiments are its, not this task's)
+    experiments = [e for e in (tx.require(x["id"]) for x in tx.inc(hid, "tests") if x["label"] == "Experiment")
+                   if not _tasks_of(tx, e["id"]) or any(t["id"] in {u["id"] for u in under} for t in _tasks_of(tx, e["id"]))]
+    mine = {e["id"] for e in experiments}
     children = [t for t in under if t["state"] not in TASK_DONE and (t["kind"] == "prep" or (
         t["kind"] == "execute" and (task_experiment(tx, t["id"]) or {}).get("id") in mine))]
-    # a task of the scientist's own to do comes before one waiting on its researcher; a delivery is an item
-    for t in [t for t in children if t["state"] != "delivered" and not _is_dispatched(t)] \
-            + [t for t in children if t["state"] != "delivered" and _is_dispatched(t)]:
-        steps = next_steps(tx, project, t, "scientist")
-        if steps:
-            return steps
-    if any(t["state"] == "delivered" for t in children):  # to accept or return: that may change the verdict
+    steps = _children_steps(tx, project, children)
+    if steps:
+        return steps
+    if children:  # a delivery to accept or return, or a question to answer: items, and they may change the verdict
         return []
     if not experiments:
         return [f"{hid} has no experiment yet: {_add_experiment(hid)}"]
@@ -434,33 +468,40 @@ def _route(tx: Tx, project, task: dict) -> list[str]:
     targets = list(dict.fromkeys(e["id"] for e in tx.out(tid, "targets") if e["label"] == "Hypothesis"))
     if not targets:
         return []
-    undecided: list[str] = []
-    for hid in targets:  # the task's own range: its stages, and the stage it targets itself (delivery asks the same)
-        for _, k in range_of(tx, hid):
-            if k["id"] != hid and k["evidence_status"] == "untested" and k["disposition"] != "retired":
-                undecided.append(k["id"])
-        h = tx.require(hid, "Hypothesis")
-        if h.get("kind") == STAGE and h["evidence_status"] == "untested" and h["disposition"] != "retired":
-            undecided.insert(0, hid)
-    if undecided:
-        return _step_on(tx, project, task, undecided[0])
-    for r in targets:  # a route the task targets: with stages they are done, so wait for its verdict or take stock
-        node = tx.require(r, "Hypothesis")
-        if node.get("kind") == STAGE:
-            continue
-        decided = node["evidence_status"] != "untested" or node["disposition"] == "retired" \
-            or last_final(tx, r) is not None
-        if decided:
-            continue
+    nodes = {h: tx.require(h, "Hypothesis") for h in targets}
+    routes = [h for h in targets if nodes[h].get("kind") != STAGE]
+    for r in routes:  # a decision the task drafted on a route comes before work on its stages
         drafts = _drafts(tx, r, tid)
         if drafts:
             return _draft_step(tx, drafts[-1])
-        if stages_of(tx, r):
-            return [IDLE_NEXT.format(route=r), _judge_line(tx, r)] if route_idle(tx, r) else []
-        return _step_on(tx, project, task, r)  # a route with no stages is tested by experiments on itself
+    undecided: list[str] = []
+    for hid in targets:  # the task's own range: its stages, and the stage it targets itself (delivery asks the same)
+        h = nodes[hid]
+        if h["disposition"] == "retired":  # retired: its stages go with it
+            continue
+        for _, k in range_of(tx, hid):
+            if k["id"] != hid and k["evidence_status"] == "untested" and k["disposition"] != "retired":
+                undecided.append(k["id"])
+        if h.get("kind") == STAGE and h["evidence_status"] == "untested":
+            undecided.insert(0, hid)
+    if undecided:
+        return _step_on(tx, project, task, undecided[0])
     # delivery asks for a verdict or stop of this task on each target (an earlier task's does not stand for it)
     finals = {e["id"] for d in tx.all("Decision", task_id=tid) if d["state"] == "final" and d["kind"] in ("verdict", "stop")
               for e in tx.out(d["id"], "decides")}
+    for r in routes:  # a route the task targets and has not judged: its work, then its verdict
+        if r in finals:
+            continue
+        node = nodes[r]
+        if not stages_of(tx, r):
+            return _step_on(tx, project, task, r)  # a route with no stages is tested by experiments on itself
+        if node["evidence_status"] == "untested" and node["disposition"] != "retired" and last_final(tx, r) is None:
+            if route_idle(tx, r):  # its stages are done: the verdict, or stock-taking
+                return [IDLE_NEXT.format(route=r), _judge_line(tx, r)]
+            return []
+        under = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")]
+        children = [t for t in under if t["state"] not in TASK_DONE and t["kind"] in ("prep", "execute")]
+        return _children_steps(tx, project, children) or ([] if children else [_judge_line(tx, r)])  # (a retest)
     missing = [h for h in targets if h not in finals]
     if missing:
         return [_judge_line(tx, missing[0])]

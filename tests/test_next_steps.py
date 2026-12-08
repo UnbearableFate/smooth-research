@@ -381,15 +381,21 @@ def test_a_job_another_session_submitted_is_not_the_researchers_to_start_in_next
     assert f"{att} prepared by {S}" in pack and f"{att} prepared: rl has seen no submission" not in pack
 
 
-def test_a_retest_of_a_decided_hypothesis_is_judged_by_its_own_task_not_by_the_earlier_verdict(project, rl):
+def test_a_retest_of_a_decided_hypothesis_does_its_own_work_before_its_own_verdict(project, rl):
     flow.concluded(project, rl)
     ok(rl("task", "accept", "T-0001", who=C))
     ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope", "about 1 cpu·h",
           "--reason", "retest with more seeds", who=C))
     ok(rl("task", "release", "T-0003", who=C))
-    step = pack_next(rl, S)
-    assert "every hypothesis of T-0003 is decided" not in step and "rl task deliver T-0003" not in step
-    assert "rl decide --kind verdict --targets H-0001" in step  # the new task's own verdict is what delivery asks for
+    step = pack_next(rl, S)  # the earlier task's verdict and experiment are background: no delivery, no judgement yet
+    assert "rl task deliver T-0003" not in step and "rl decide --kind verdict" not in step
+    assert "H-0001 has no experiment yet" in step
+    ok(rl("experiment", "add", "--title", "More seeds", "--question", "still?", "--hypotheses", "H-0001", "--motivated-by",
+          "D-0002", who=S))
+    out = ok(rl("task", "create", "--kind", "execute", "--title", "Run more", "--experiment", "E-0002", "--estimate",
+                "0.01 cpu·h", who=S))
+    assert "T-0004's worktree write the code" in nexts(out)
+    assert pack_next(rl, S).startswith("in T-0004's worktree write the code")  # its own work, not the old EV-0001's verdict
 
 
 def test_a_verdict_on_a_stage_and_its_route_is_reviewed_before_it_is_final(project, rl):
@@ -483,8 +489,15 @@ def test_a_test_job_already_out_at_the_head_is_recorded_not_registered_again(pro
     ok(rl("run", "register", "--task", "T-0002", "--request-id", "tj", "--purpose", "design-test", "--commit",
           flow.head(project, "T-0002"), "--minutes", 1, who=S))
     step = pack_next(rl, S)
-    assert "its test job ATT-" in step and "when it ends, rl task test T-0002 --record pass|fail --attempt ATT-" in step
+    assert "its test job ATT-" in step and "is registered, not started" in step  # nobody started it: not "when it ends"
     assert "rl run register --task T-0002 --request-id" not in step
+    att = step.split("its test job ")[1].split(" ")[0]
+    ok(rl("run", "record", "--attempt", att, "--state", "running", "--source", "t", who=S))
+    running = " ".join(pack_next(rl, S).split())
+    assert f"{att} is running" in running and f"when it ends, rl task test T-0002 --record pass|fail --attempt {att}" in running
+    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", "--source", "t", who=S))
+    assert f"{att} ended (success): record what it showed: rl task test T-0002 --record pass|fail --attempt {att}" in \
+        pack_next(rl, S)  # not a fresh registration either
 
 
 def test_a_route_with_no_stage_left_is_told_the_verdict_command_and_its_draft_is_not_lost(project, rl):
@@ -515,3 +528,63 @@ def test_a_stage_planned_ahead_waits_for_the_choice_after_a_failed_gate(project,
 def test_an_arm_named_like_an_option_is_attached_to_its_flag(project):
     line = progress._register_line(project.project, "T-0002", [("--special", "-1")])
     assert "--arm=--special --seed=-1" in line
+
+
+# -- the findings of the last review round of the hints (review point 1, round 3) --------------------------------------------
+
+
+def test_the_pack_is_built_without_its_next_block_when_the_hint_time_is_spent(project, rl, monkeypatch):
+    flow.designed(project, rl)
+    assert "rl review request T-0002" in pack_next(rl, S)
+    monkeypatch.setattr(progress, "HINT_SECONDS", -1)
+    text = ok(rl("pack", who=S))  # the pack is whole: only its Next block is left out
+    assert "## Next" not in text and "T-0002" in text
+
+
+def test_a_failed_review_of_a_stage_verdict_is_revised_or_answered_before_it_is_final(project, rl):
+    from test_advisor_routes import ROUTE_WITH_STAGE
+    from test_reviews_v6 import FAIL_METHOD
+    flow.delivered(project, rl, draft=ROUTE_WITH_STAGE, hypotheses="H-0002")
+    ok(rl("task", "accept", "T-0002", who=S))
+    d = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0002", "--status", "supported",
+                         "--rationale", "r", "--supports", "EV-0001", "--did", "d", "--means", "m", who=S)))["id"]
+    assert pack_next(rl, S).startswith(f"rl decide --final {d} (a review first if you want one: rl review request {d})")
+    rv = json.loads(ok(rl("--json", "review", "request", d, who=S)))["id"]
+    ok(rl("review", "answer", rv, "--verdict", "fail", "--at", d, "--findings", FAIL_METHOD, who=f"reviewer-{rv}"))
+    step = pack_next(rl, S)
+    assert step.startswith(f"{rv} did not pass the conclusion: revise it") and f"rl review request {d} --recheck-of {rv}" in step
+    assert not step.startswith("rl decide --final")  # a stage's own call to go on with the findings is the last words, not the first
+
+
+def test_a_retired_route_is_not_told_to_start_a_stage_but_to_deliver(project, rl):
+    from test_routes import two_directions
+    flow.approved(project, rl, draft=two_directions())
+    assert "H-0002 has no experiment yet" in pack_next(rl, S)
+    d = json.loads(ok(rl("--json", "decide", "--kind", "stop", "--targets", "H-0001", "--status", "retired", "--rationale",
+                         "not worth it", who=S)))["id"]
+    ok(rl("decide", "--final", d, who=S))
+    step = pack_next(rl, S)
+    assert "no experiment yet" not in step and "rl experiment add" not in step
+
+
+def test_the_command_that_writes_a_revised_draft_names_the_recheck_of_the_round_open_on_the_earlier_one(project, rl):
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    out = ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+                "--supports", "EV-0001", "--did", "d", "--means", "m", who=S))
+    assert "rl review request D-0003 --kind conclusion" in nexts(out) and "--recheck-of" not in nexts(out)  # no round yet
+    ok(rl("review", "request", "D-0003", who=S))
+    out = ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "inconclusive", "--rationale", "revised",
+                "--supports", "EV-0001", "--did", "d", "--means", "m", who=S))
+    assert "rl review request D-0004 --recheck-of RV-0002" in nexts(out)  # the same line as the pack's
+
+
+def test_a_blocked_task_under_the_hypothesis_holds_back_the_verdict_it_may_change(project, rl):
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    assert "judge H-0001" in pack_next(rl, S)
+    ok(rl("experiment", "add", "--title", "Sim 2", "--question", "again?", "--hypotheses", "H-0001", "--motivated-by", "D-0002",
+          who=S))
+    ok(rl("task", "create", "--kind", "execute", "--title", "Run 2", "--experiment", "E-0002", "--estimate", "0.01 cpu·h", who=S))
+    ok(rl("task", "block", "T-0003", "--reason", "question", "--note", "which seed?", who=S))
+    assert "judge H-0001" not in pack_next(rl, S)  # a question of its own is open: the verdict waits for its answer
