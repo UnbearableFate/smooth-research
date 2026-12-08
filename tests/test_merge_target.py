@@ -230,11 +230,11 @@ def test_a_route_whose_branch_was_deleted_is_passed_over_and_an_interrupted_acce
         task = tx.require("T-0002")
         assert tasks.merge_target(tx, task, exists=tasks.has_branch(project.project)) == branch  # (it recorded it)
         assert tasks.merge_target(tx, task, fresh=True, exists=tasks.has_branch(project.project)) is None
-    assert tasks._interrupted_on(project, task) == (None,)
+    assert tasks._interrupted_on(project, task)
     out = ok(rl("task", "accept", "T-0002", who=S))
-    assert out.startswith("T-0002: accepted") and "the mainline" in out
-    with project.read() as tx:
-        assert tx.require("T-0002")["state"] == "accepted" and tx.require("T-0002").get("merge_into") is None
+    assert out.startswith("T-0002: accepted")
+    with project.read() as tx:  # finished as it was recorded: it went into the route, which has gone into the mainline since
+        assert tx.require("T-0002")["state"] == "accepted" and tx.require("T-0002").get("merge_into") == branch
 
 
 def test_a_result_at_another_destinations_merge_commit_does_not_decide_a_merge_check_one_at_its_own_does(project, rl):
@@ -286,9 +286,14 @@ def test_the_revert_command_names_where_the_route_branch_is_checked_out_or_how_t
     git(wt, "switch", "-q", "-c", "elsewhere")  # no worktree has the route's branch now
     gitops.new_epoch()
     cmd = inbox.revert_command(project.project, task, m, True)
-    where = shlex.quote(str(wt))
+    where = shlex.quote(str(wt) + "-revert")  # (the route's directory has the other branch: another one is named)
     assert f"git worktree add {where} {branch} && git -C {where} revert -m 2 {m[:12]}" in cmd
     assert f"no worktree has {branch} now" in cmd
+    git(wt, "switch", "-q", "--detach")
+    git(gitops.top(project.project), "worktree", "remove", "--force", str(wt))
+    gitops.new_epoch()
+    where = shlex.quote(str(wt))
+    assert f"git worktree add {where} {branch} && git -C {where} revert" in inbox.revert_command(project.project, task, m, True)
 
 
 def test_an_acceptance_the_target_could_not_take_is_not_asked_of_the_researcher_as_a_merge_conflict(project, rl):
@@ -348,3 +353,76 @@ def test_a_successor_started_early_is_told_every_target_it_lacks_not_only_the_la
     t4 = gitops.branch_name(project.project, "T-0004")
     assert f"T-0004 (scientist-H1) was started before T-0003 was accepted: merge " in out or "was started before" in out
     assert f"the mainline and the route's branch {branch} into {t4}" in out
+
+
+# -- code review of 761755c, round 2 ---------------------------------------------------------------------------
+
+
+def test_a_test_taken_at_the_tip_of_another_destination_does_not_clear_a_merge_check(project, rl):
+    flow.delivered(project, rl)
+    commit_in(project, "T-0001", "route.txt")
+    ok(rl("task", "accept", "T-0002", who=S))
+    wt, branch = route(project)
+    commit_in(project, "T-0001", "later.txt")  # the route goes on: its tip holds the merge commit, and is no task's
+    tip = git(wt, "rev-parse", "HEAD")
+
+    def seen(outcome, into):
+        """A result recorded while some target was at `tip`: the route's, or (into unset) the mainline's."""
+        with project.write() as tx:
+            t = tx.require("T-0002")
+            command, design = tasks.test_target(tx, t)
+            tx.update("T-0002", {"tests": (t.get("tests") or []) + [
+                {"commit": tip, "outcome": outcome, "command": command, "design": design, "by": "test",
+                 "at": "2099-01-01T00:00:00+00:00", "target_tip": tip, **({"into": into} if into else {})}]})
+        with project.read() as tx:
+            return tasks.merge_state(tx, project.project, tx.require("T-0002")).outcome
+
+    assert seen("pass", None) == "none"  # the mainline's tip: not what T-0002's acceptance went into
+    assert seen("fail", branch) == "fail"  # the route's own tip counts
+
+
+def test_a_hook_that_commits_on_the_route_right_after_the_fast_forward_does_not_undo_the_merge(project, rl):
+    flow.delivered(project, rl)
+    wt, branch = route(project)
+    hooks = gitops.top(project.project) / ".git" / "hooks"
+    hooks.mkdir(exist_ok=True)
+    hook = hooks / "post-merge"
+    hook.write_text("#!/bin/sh\ngit commit --allow-empty -qm hook\n")
+    hook.chmod(0o755)
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "accepted and merged" in out and "NOT merged" not in out
+    with project.read() as tx:
+        task = tx.require("T-0002")
+    assert task["state"] == "accepted" and gitops.is_ancestor(project.project, task["merge_commit"],
+                                                              gitops.rev(project.project, f"refs/heads/{branch}"))
+
+
+def test_a_registration_whose_directory_is_gone_has_nothing_checked_out_and_the_acceptance_goes_on(project, rl):
+    flow.delivered(project, rl)
+    wt, branch = route(project)
+    import shutil
+    shutil.rmtree(wt)  # the directory is gone, git still registers it (prunable)
+    assert gitops.checked_out_in(project.project, branch) is None
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "accepted and merged" in out
+
+
+def test_a_delivery_from_a_worktree_on_another_branch_says_so(project, rl):
+    flow.dispatched(project, rl)
+    git(flow.worktree(project, "T-0002"), "switch", "-q", "-c", "scratch")
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "none", who="researcher-T-0002"))
+    assert "worktree is on scratch, not on its branch" in out
+
+
+def test_a_delivery_is_recorded_when_the_main_checkout_cannot_name_its_branch(project, rl):
+    released(project, rl)
+    commit_in(project, "T-0001", "route.txt")
+    prep(rl, "under")  # T-0002
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    commit_in(project, "T-0002", "under.txt")
+    ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
+    ok(rl("task", "cancel", "T-0001", "--reason", "ended", who=C))
+    top = gitops.top(project.project)
+    git(top, "checkout", "-q", "--detach")  # the mainline cannot be named: the note is best effort
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "u", "--limitations", "none", who="researcher-T-0002"))
+    assert "T-0002 delivered" in out

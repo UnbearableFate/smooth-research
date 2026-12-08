@@ -1509,7 +1509,10 @@ def revert_command(project, task: dict, m: str, made: bool | None) -> str:
             return f"{look} (git cannot say here where {into} is checked out: revert -m 2 {m[:12]} there)"
         if held[0] is not None:
             return f"git -C {shlex.quote(str(held[0]))} revert -m 2 {m[:12]}"
-        where = shlex.quote(str(gitops.branch_worktree(project, into)))
+        spot = gitops.branch_worktree(project, into)
+        if spot.exists():  # (its directory has another branch checked out now: this one is for the revert)
+            spot = spot.with_name(spot.name + "-revert")
+        where = shlex.quote(str(spot))
         return f"git worktree add {where} {into} && git -C {where} revert -m 2 {m[:12]} (no worktree has {into} now)"
     return f"{look} (the records do not say whether the acceptance made {m[:12]}: look before reverting)"
 

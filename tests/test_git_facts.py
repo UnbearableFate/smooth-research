@@ -91,8 +91,9 @@ def test_a_pass_at_a_later_target_tip_that_holds_the_merge_settles_it(project, r
     with project.write() as tx:  # a result recorded while the merge target was at that very commit
         t = tx.require("T-0002")
         later = {**t["tests"][-1], "commit": tip, key: tip, "outcome": "pass", "at": "2099-01-01T00:00:00Z",
-                 "by": S}
-        tx.update("T-0002", {"tests": [*t["tests"], later]})
+                 "by": S, **({"into": t["merge_into"]} if key == "target_tip" else {})}
+        # (an older record has only the mainline: the acceptance it belongs to went into the mainline too)
+        tx.update("T-0002", {"tests": [*t["tests"], later], **({"merge_into": None} if key == "mainline" else {})})
     _forget(project)
     watched.clear()
     ok(rl("status"))

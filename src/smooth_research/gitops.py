@@ -162,7 +162,7 @@ def checked_out_in(project: Project, branch: str) -> Path | None:
         if line.startswith("worktree "):
             here = Path(line[len("worktree "):])
         elif line == f"branch refs/heads/{branch}":
-            return here
+            return here if here and here.is_dir() else None  # (a registration whose directory is gone has nothing checked out)
     return None
 
 
@@ -172,9 +172,15 @@ def checked_out_known(project: Project, branch: str) -> tuple[Path | None] | Non
     return probe(f"checked-out {branch}", lambda: _quietly(lambda: (checked_out_in(project, branch),)))
 
 
+def checked_out_branch(project: Project, task_id: str) -> str | None:
+    """The branch a task's worktree is on now (None: detached, or git cannot say)."""
+    out = git(worktree_path(project, task_id), "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+    return out or None
+
+
 def shared_commits(project: Project, commit: str, branch: str) -> int:
     """How many commits the mainline lacks that commit and a branch both have: what a delivery carries of a branch that
-    is not the mainline's own (a route's work its task started from)."""
+    is not the mainline's own (a route's work its task started from). Raises when the mainline cannot be named."""
     root, main = top(project), mainline(project)
     here = set(git(root, "rev-list", f"{main}..{commit}", check=False).split())
     there = set(git(root, "rev-list", f"{main}..refs/heads/{branch}", check=False).split())
@@ -493,7 +499,8 @@ def move_target(project: Project, commit: str, target: str | None = None) -> tup
     else:
         out = subprocess.run(["git", "merge", "--ff-only", commit], cwd=here, capture_output=True, text=True, timeout=120)
     if out.returncode == 0:
-        if target_tip(project, target) == commit:
+        after = target_tip(project, target)
+        if after and is_ancestor(project, commit, after):  # (a hook may have gone on from it)
             return None
         return "other", (f"{here} was not on {target} when the merge ran: its branch is where it was" if here else
                          f"{target} is not at {commit[:12]} after the move")
