@@ -19,6 +19,11 @@ def nexts(out: str) -> str:
     return "\n".join(line for line in out.splitlines() if line.startswith("next: "))
 
 
+def steps_of(store, tid: str, who: str, role: str = "scientist"):
+    """What a command's hint works out for a task (progress._timed: git outside the lock, within the hint's time)."""
+    return progress._timed(store, lambda tx: progress.next_steps(tx, store.project, tx.require(tid, "Task"), role, who))
+
+
 def pack_next(rl, who: str) -> str:
     """The "Next" block of a session's pack ('' when it has none)."""
     text = ok(rl("pack", who=who))
@@ -188,7 +193,7 @@ def test_a_hint_asks_git_outside_the_records_lock_even_for_a_design_changed_afte
     asked = []
     real = gitops.git
     monkeypatch.setattr(gitops, "git", lambda *a, **k: (asked.append(bool(LOCK_HELD.get())), real(*a, **k))[1])
-    steps = progress._steps_of(project, "T-0002", "scientist", S)
+    steps = steps_of(project, "T-0002", S)
     assert any("rl review request T-0002" in x for x in steps)
     assert asked and not any(asked)  # git was asked, and never while the lock was held
 
@@ -196,7 +201,7 @@ def test_a_hint_asks_git_outside_the_records_lock_even_for_a_design_changed_afte
 def test_a_hint_that_takes_too_long_is_left_out_not_waited_for(project, rl, monkeypatch):
     flow.designed(project, rl)
     monkeypatch.setattr(progress, "HINT_SECONDS", -1)
-    assert progress._steps_of(project, "T-0002", "scientist", S) == []
+    assert steps_of(project, "T-0002", S) is None
     out = ok(rl("task", "test", "T-0002", who=S))  # the command itself is whole
     assert "T-0002" in out
 
@@ -307,7 +312,7 @@ def test_a_stage_after_a_challenged_one_is_the_scientists_choice_and_a_delivery_
     assert "rl guide stages" in nexts(out) and "rl experiment add" not in nexts(out)  # the finalizing says how to go on
     step = pack_next(rl, S)
     assert "H-0002 was challenged: go on, try another way or stop and retire (rl guide stages)" in step
-    assert "to go on with H-0003: rl experiment add" in step  # the command is there if the choice is this stage
+    assert "to go on with H-0003: H-0003 has no experiment yet: rl experiment add" in step  # the command is there if the choice is this stage
 
 
 def test_in_job_mode_the_test_step_is_the_test_job_and_a_login_node_names_its_resource(project, rl):
@@ -330,3 +335,183 @@ def test_in_job_mode_the_test_step_is_the_test_job_and_a_login_node_names_its_re
         "kind": "remote", "connect": "local", "jobs": "mcp:miyabi-pbs", "workspace": "/w", "code": "archive"}}}
     path.write_text(yaml.safe_dump(config, sort_keys=False))  # a login node runs nothing itself: the executor is named
     assert "--minutes <N> --resource pbs;" in pack_next(rl, S)
+
+
+# -- review point 1, round 2 (reports/DOING/code_review/gpt-6.2-astra_c947e1b_s1r2_261208-0713.md) -----------------------
+
+
+def test_the_hint_waits_for_the_records_no_longer_than_its_time_and_git_status_is_asked_within_it(project, rl, monkeypatch):
+    import threading
+    import time
+
+    import pytest
+
+    from smooth_research.util import RLError
+    flow.designed(project, rl)
+    monkeypatch.setattr(progress, "HINT_SECONDS", 0.1)
+    held = threading.Event()
+
+    def hold():
+        with project.write():
+            held.set()
+            time.sleep(0.6)
+    thread = threading.Thread(target=hold)
+    thread.start()
+    held.wait()
+    began = time.monotonic()
+    assert steps_of(project, "T-0002", S) is None  # the lock was not free in the hint's time: no hint
+    assert time.monotonic() - began < 0.45
+    thread.join()
+    with gitops.within(time.monotonic() - 1):  # a status asked after the time is spent is not asked
+        with pytest.raises(RLError):
+            gitops._changed(flow.worktree(project, "T-0002"))
+    monkeypatch.setattr(gitops, "dirty_known", lambda *a, **k: None)  # git did not say what changed: no step, not a wrong one
+    monkeypatch.setattr(progress, "HINT_SECONDS", 8)
+    assert steps_of(project, "T-0002", S) == []
+
+
+def test_a_job_another_session_submitted_is_not_the_researchers_to_start_in_next_or_in_the_pack(project, rl):
+    flow.dispatched(project, rl)
+    code, out, err = rl("--json", "run", "register", "--task", "T-0002", "--request-id", "smoke", "--arm", "single", "--seed",
+                        9, "--trial", who=S)  # the scientist's own smoke run on the dispatched task
+    assert code == 0, err
+    att = json.loads(out)["attempt"]
+    assert att not in pack_next(rl, R) and "rl run register --task T-0002" in pack_next(rl, R)
+    pack = ok(rl("pack", who=R))
+    assert f"{att} prepared by {S}" in pack and f"{att} prepared: rl has seen no submission" not in pack
+
+
+def test_a_retest_of_a_decided_hypothesis_is_judged_by_its_own_task_not_by_the_earlier_verdict(project, rl):
+    flow.concluded(project, rl)
+    ok(rl("task", "accept", "T-0001", who=C))
+    ok(rl("task", "create", "--kind", "hypothesis", "--targets", "H-0001", "--priority", "1", "--envelope", "about 1 cpu·h",
+          "--reason", "retest with more seeds", who=C))
+    ok(rl("task", "release", "T-0003", who=C))
+    step = pack_next(rl, S)
+    assert "every hypothesis of T-0003 is decided" not in step and "rl task deliver T-0003" not in step
+    assert "rl decide --kind verdict --targets H-0001" in step  # the new task's own verdict is what delivery asks for
+
+
+def test_a_verdict_on_a_stage_and_its_route_is_reviewed_before_it_is_final(project, rl):
+    from test_advisor_routes import ROUTE_WITH_STAGE
+    flow.delivered(project, rl, draft=ROUTE_WITH_STAGE, hypotheses="H-0002")
+    ok(rl("task", "accept", "T-0002", who=S))
+    d = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0002,H-0001", "--status", "supported",
+                         "--rationale", "r", "--supports", "EV-0001", "--did", "d", "--means", "m", who=S)))["id"]
+    assert pack_next(rl, S).startswith(f"rl review request {d} --kind conclusion")  # the route is in it: not an optional review
+
+
+def test_a_revised_draft_goes_to_the_round_that_is_open_on_the_earlier_one(project, rl):
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "d", "--means", "m", who=S))
+    ok(rl("review", "request", "D-0003", who=S))
+    d = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0001", "--status", "inconclusive",
+                         "--rationale", "revised", "--supports", "EV-0001", "--did", "d", "--means", "m", who=S)))["id"]
+    assert pack_next(rl, S).startswith(f"rl review request {d} --recheck-of RV-0002")
+
+
+def test_a_review_waiting_at_the_head_is_moved_when_the_design_changed_at_the_same_commit(project, rl):
+    flow.designed(project, rl)
+    ok(rl("review", "request", "T-0002", who=S))
+    assert "RV-0001 is with its reviewer" in pack_next(rl, S)
+    ok(rl("experiment", "set", "E-0001", "--semantic-tests", "cd src/avg && python3 test_sim.py && true", who=S))
+    ok(rl("task", "test", "T-0002", who=S))
+    assert "rl review request T-0002 --recheck-of RV-0001" in pack_next(rl, S)
+
+
+def test_a_task_of_the_scientists_own_comes_before_waiting_for_a_researcher(project, rl):
+    flow.dispatched(project, rl)
+    ok(rl("experiment", "add", "--title", "Sim 2", "--question", "again?", "--hypotheses", "H-0001", "--motivated-by", "D-0002",
+          who=S))
+    out = ok(rl("task", "create", "--kind", "execute", "--title", "Run 2", "--experiment", "E-0002", "--estimate",
+                "0.01 cpu·h", who=S))
+    assert "T-0003's worktree write the code" in nexts(out)
+    assert pack_next(rl, S).startswith("in T-0003's worktree write the code")  # not "T-0002 is with .. you may end your turn"
+
+
+def test_a_returned_task_is_told_why_before_it_is_delivered_again(project, rl):
+    flow.delivered(project, rl)
+    ok(rl("task", "return", "T-0002", "--reason", "rerun the second arm with seed 1", who=S))
+    assert pack_next(rl, R).startswith("T-0002 was returned: rerun the second arm with seed 1")
+
+
+def test_evidence_written_while_an_end_waits_for_its_import_says_nothing_of_delivery(project, rl):
+    flow.dispatched(project, rl)
+    single = flow.run_arm(project, rl, "single")
+    code, out, err = rl("--json", "run", "register", "--task", "T-0002", "--request-id", "m3", "--arm", "mean3", "--seed", 0,
+                        "--config", json.dumps({"k": 3}), who=R)
+    att = json.loads(out)["attempt"]
+    ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who=R))  # ended, not imported
+    out = ok(rl("evidence", "add", "--task", "T-0002", "--summary", "single", "--level", "diagnostic", "--results", single,
+                who=R))
+    assert "rl task deliver" not in nexts(out) and "rl task deliver" not in pack_next(rl, R)
+
+
+def test_an_end_in_an_observation_file_is_told_and_one_already_imported_is_not(project, rl, tmp_path):
+    flow.dispatched(project, rl)
+    code, out, err = rl("--json", "run", "register", "--task", "T-0002", "--request-id", "o1", "--arm", "single", "--seed", 0,
+                        "--config", json.dumps({"k": 1}), who=R)
+    att = json.loads(out)["attempt"]
+    f = tmp_path / "obs.json"
+    f.write_text(json.dumps({"attempt_id": att, "execution_state": "ended", "outcome": "success", "source": "tool"}))
+    out = ok(rl("run", "record", "--observation", f"@{f}", who=R))
+    assert f"rl run import-result --attempt {att}" in nexts(out)
+    wt = flow.worktree(project, "T-0002")
+    done = wt / "research" / "work" / "T-0002" / "o.json"
+    done.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["python3", "sim.py", "--arm", "single", "--seed", "0", "--out", str(done)], cwd=wt / "src" / "avg", check=True)
+    ok(rl("run", "import-result", "--attempt", att, "--request-id", "i1", "--manifest", done.read_text(), who=R))
+    out = ok(rl("run", "record", "--attempt", att, "--state", "running", "--observed-at", "2020-01-01T00:00:00Z",
+                "--source", "late", who=R))  # an older observation arrives after the result was imported
+    assert "import-result" not in nexts(out)
+
+
+def test_a_test_job_already_out_at_the_head_is_recorded_not_registered_again(project, rl):
+    import yaml
+    flow.approved(project, rl)
+    path = project.project.root / "smooth-research.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["compute"] = {"tests": "job"}
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    ok(rl("task", "create", "--kind", "prep", "--title", "Helper", "--requirement", "a helper", "--done-check", "true", who=S))
+    wt = flow.worktree(project, "T-0002")
+    (wt / "helper.py").write_text("x = 1\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "helper")
+    ok(rl("run", "register", "--task", "T-0002", "--request-id", "tj", "--purpose", "design-test", "--commit",
+          flow.head(project, "T-0002"), "--minutes", 1, who=S))
+    step = pack_next(rl, S)
+    assert "its test job ATT-" in step and "when it ends, rl task test T-0002 --record pass|fail --attempt ATT-" in step
+    assert "rl run register --task T-0002 --request-id" not in step
+
+
+def test_a_route_with_no_stage_left_is_told_the_verdict_command_and_its_draft_is_not_lost(project, rl):
+    from test_advisor_routes import settled_stage
+    settled_stage(project, rl)  # the last stage is decided
+    step = pack_next(rl, S)
+    assert "no stage of H-0001 is left to do" in step and "rl decide --kind verdict --targets H-0001" in step
+    d = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported",
+                         "--rationale", "r", "--supports", "EV-0001", "--did", "d", "--means", "m", who=S)))["id"]
+    assert pack_next(rl, S).startswith(f"rl review request {d} --kind conclusion")  # it does not vanish until finalized
+
+
+def test_a_stage_planned_ahead_waits_for_the_choice_after_a_failed_gate(project, rl):
+    from test_routes import two_directions
+    flow.approved(project, rl, draft=two_directions())
+    ok(rl("decide", "--kind", "route", "--targets", "H-0002", "--rationale", "simulate", who=S))
+    ok(rl("experiment", "add", "--title", "S1", "--question", "q?", "--hypotheses", "H-0002", "--motivated-by", "D-0002", who=S))
+    ok(rl("task", "create", "--kind", "execute", "--title", "Run 1", "--experiment", "E-0001", "--estimate", "1", who=S))
+    ok(rl("experiment", "add", "--title", "S2", "--question", "q2?", "--hypotheses", "H-0003", "--motivated-by", "D-0002", who=S))
+    ok(rl("task", "create", "--kind", "execute", "--title", "Run 2", "--experiment", "E-0002", "--estimate", "1", who=S))
+    d = json.loads(ok(rl("--json", "decide", "--kind", "verdict", "--targets", "H-0002", "--status", "challenged",
+                         "--rationale", "r", "--did", "d", "--means", "m", who=S)))["id"]
+    ok(rl("decide", "--final", d, who=S))
+    step = pack_next(rl, S)
+    assert "H-0002 was challenged: go on, try another way or stop and retire (rl guide stages); to go on with H-0003:" in step
+
+
+def test_an_arm_named_like_an_option_is_attached_to_its_flag(project):
+    line = progress._register_line(project.project, "T-0002", [("--special", "-1")])
+    assert "--arm=--special --seed=-1" in line

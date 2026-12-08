@@ -142,8 +142,15 @@ def head(project: Project, task_id: str) -> str:
 def _changed(path: Path) -> list[str]:
     """The tracked files changed and not committed in the checkout in path (the whole checkout), by name. (git()
     strips its output, which would take the first status line's leading space and a letter of its name.)"""
-    out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=path, capture_output=True,
-                         text=True, errors="replace", timeout=120)
+    deadline = DEADLINE.get()  # a hint's or a hook's time: git status is asked within it too
+    left = 120 if deadline is None else min(120, deadline - time.monotonic())
+    if left <= 0:
+        raise RLError("GIT", f"git status in {path}: not asked, the time is spent")
+    try:
+        out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=path, capture_output=True,
+                             text=True, errors="replace", timeout=left)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RLError("GIT", f"git status in {path}: {exc}") from None
     if out.returncode != 0:
         raise RLError("INTERNAL", f"git status failed in {path}: {out.stderr.strip()[-200:]}")
     return [line[3:] for line in out.stdout.splitlines() if line.strip()]

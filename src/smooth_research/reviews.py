@@ -427,9 +427,7 @@ def request(store: Store, actor: Actor, target: str, kind: str | None = None, qu
                             "review(s) instead")
         if current is None:
             if not recheck_of:
-                live = [t for t in tx.all("Ticket", review_kind=kind) if t["kind"] == "review"
-                        and not round_ended(tx, t) and _same_work(t, kind, task_id, target)
-                        and (kind == "design" or _decides_alike(tx, t, target))]
+                live = live_rounds(tx, kind, task_id, target)
                 if live:
                     warnings.append(f"{live[-1]['id']} is still open on {task_id or target} ({live[-1]['status']}): "
                                     f"a recheck goes on in it (--recheck-of {live[-1]['id']}); this opens another "
@@ -508,6 +506,14 @@ def _conclusion_target(tx: Tx, target: str, warnings: list[str]) -> tuple[str | 
         warnings.append(f"{target} is final already: what the review finds changes nothing in it (a change is a new "
                         "decision)")
     return d.get("task_id"), {"commit": None, "target": target}
+
+
+def live_rounds(tx: Tx, kind: str, task_id: str | None, target: str) -> list[dict]:
+    """The rounds of a kind still open on the work a target is (a recheck of a revised draft goes on in one of them): the
+    same task's design, the same hypotheses' conclusion. request warns about them, progress points the author at one."""
+    return [t for t in tx.all("Ticket", review_kind=kind) if t["kind"] == "review"
+            and not round_ended(tx, t) and _same_work(t, kind, task_id, target)
+            and (kind == "design" or _decides_alike(tx, t, target))]
 
 
 def _same_work(t: dict, kind: str, task_id: str | None, target: str) -> bool:

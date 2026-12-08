@@ -110,7 +110,7 @@ def test_a_prepared_job_is_shown_as_prepared_not_as_running(project, rl):
     attempt = register_review_test(rl)
     assert page.collect(project)["running"]["E-0001"] is False
     pack = ok(rl("pack", "--for", R))
-    assert f"{attempt} prepared: rl has seen no submission of it" in pack and f"{attempt} prepared until" not in pack
+    assert f"{attempt} prepared by {RV}" in pack and f"{attempt} prepared until" not in pack  # the reviewer's job: its to submit
     ok(rl("run", "record", "--attempt", attempt, "--state", "running", who=RV))
     assert page.collect(project)["running"]["E-0001"] is True
 

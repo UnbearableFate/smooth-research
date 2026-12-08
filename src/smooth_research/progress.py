@@ -7,7 +7,8 @@ an item of the inbox already (a delivery to check, a job's end): handoffs are to
 
 Guidance only (AGENTS.md, principle 1): nothing is recorded, nothing is refused, and a failure to work a step out
 is no failure of the command it follows: no lines. A command's hint is worked out after its own records are written and
-its handoffs are made, within HINT_SECONDS (what git or the records' lock takes longer is left out: no lines).
+its handoffs are made, in one read of the records within HINT_SECONDS (git asked outside the lock, and within that time
+too): what takes longer is left out. Where the records do not say which step is next, no step is better than a wrong one.
 """
 
 from __future__ import annotations
@@ -17,9 +18,9 @@ import time
 
 from . import gitops
 from .project import compute_default, coordinator_is_login, tests_mode
-from .research import (IDLE_NEXT, STAGE, last_final, range_of, route_idle, route_of, stages_of, task_design,
+from .research import (IDLE_NEXT, STAGE, design_id, last_final, parent_of, range_of, route_idle, stages_of, task_design,
                        task_experiment)
-from .runs import attempt_status, executing, settled
+from .runs import attempt_status, executing, hears, settled
 from .schema import TASK_DONE
 from .store import Tx
 
@@ -39,10 +40,8 @@ def next_steps(tx: Tx, project, task: dict, role: str, who: str | None = None) -
             return []
         if task["kind"] == "hypothesis":
             lines = _route(tx, project, task) if role == "scientist" else []
-        elif role == "scientist" and not _is_dispatched(task):
-            lines = _design(tx, project, task)
         elif role == "scientist":
-            lines = _with_researcher(task)
+            lines = _with_researcher(task) if _is_dispatched(task) else _design(tx, project, task)
         else:
             lines = _work(tx, project, task)
     except Exception:  # noqa: BLE001 -- a hint never fails the command it follows
@@ -55,16 +54,22 @@ class _Unsaid(Exception):
 
 
 def _is_dispatched(task: dict) -> bool:
-    """A task handed to a researcher: its holder is the researcher's session, not its creator."""
-    return bool(task.get("holder")) and task["holder"] != task.get("creator")
+    """A task held by a researcher's session: handed out by the scientist that made it (a task one scientist took over
+    from another is held by a scientist still)."""
+    return str(task.get("holder") or "").startswith("researcher-")
 
 
 def _with_researcher(task: dict) -> list[str]:
     """A dispatched task at work: its delivery, and a question it is blocked on, come to the scientist as items."""
-    who = task.get("holder") or "its researcher"
     if task["state"] == "active":
-        return [f"{task['id']} is with {who}: its delivery comes to you as an item, so you may end your turn"]
+        return [f"{task['id']} is with {task['holder']}: its delivery comes to you as an item, so you may end your turn"]
     return []
+
+
+def _opt(name: str, value) -> str:
+    """An option and its value for a shell: quoted, and attached (--arm=--x) when the value starts with a dash."""
+    text = str(value)
+    return f"{name}={shlex.quote(text)}" if text.startswith("-") else f"{name} {shlex.quote(text)}"
 
 
 # -- a researcher's task: run, import, evidence, test, deliver ---------------------------------------------------
@@ -104,22 +109,29 @@ def _arms_to_register(tx: Tx, task: dict) -> list[tuple[str, str | None]]:
 
 
 def _attempts(tx: Tx, task: dict) -> list[tuple[dict, dict]]:
-    """The attempts of the task's own runs: a test job (a run with a purpose) is its tester's, not the researcher's."""
+    """The attempts of the task's own runs that its holder is the one to start and watch: not a test job (a run with a
+    purpose: its tester's), not what another session submitted (whoever hears its end: runs.hears)."""
     return [(r, a) for r in tx.all("Run", task_id=task["id"]) if not r.get("purpose")
-            for a in tx.all("Attempt", run_id=r["id"])]
+            for a in tx.all("Attempt", run_id=r["id"]) if hears(a, r, task) in (None, task.get("holder"))]
+
+
+def _unsettled_ends(tx: Tx, task: dict) -> list[dict]:
+    """Attempts that ended and still wait for their import or disposal: each is a job-ended item of its submitter."""
+    recorded = {t.get("attempt") for t in task.get("tests") or [] if t.get("attempt")}
+    return [a for r, a in _attempts(tx, task) if a["execution_state"] == "ended" and not settled(a, recorded, r)]
 
 
 def _tested_at_head(tx: Tx, project, task: dict) -> tuple[bool | None, list[str], str | None]:
     """(whether the task's tests pass at its worktree's HEAD, the tracked files changed there and not committed, that
     HEAD): (None, [], None) for a task that has no worktree or no test command; _Unsaid when git has not said where
-    HEAD is."""
+    HEAD is or what changed."""
     from .tasks import test_command, test_state
     if not task.get("worktree") or not test_command(tx, task):
         return None, [], None
     head = gitops.head_known(project, task["id"])
-    if not head:
-        raise _Unsaid(f"git has not said where {task['id']}'s worktree is")  # no step, rather than a wrong one
-    changed = gitops.dirty_known(project, task["id"]) or []
+    changed = gitops.dirty_known(project, task["id"])
+    if not head or changed is None:
+        raise _Unsaid(f"git has not said where {task['id']}'s worktree is or what changed in it")
     return test_state(tx, project, task, head).outcome == "pass", changed, head
 
 
@@ -129,39 +141,44 @@ def _resource_option(project) -> str:
         else ""
 
 
-def _test_how(project, tid: str) -> str:
-    """How the task is tested: where the tests run is the project's (compute.tests, a login node always job). Always
-    after a commit, which is the commit the job tests."""
+def _test_how(tx: Tx, project, task: dict, head: str | None, changed: list[str]) -> str:
+    """How the task is tested: where the tests run is the project's (compute.tests, a login node always job). A test job
+    already out at the committed head is recorded when it ends, not registered again."""
+    tid = task["id"]
     if tests_mode(project.config) != "job":
         return f"rl task test {tid}"
+    if head and not changed:
+        out = [a for r in tx.all("Run", task_id=tid) if r.get("purpose") == "design-test" and r.get("code_commit") == head
+               for a in tx.all("Attempt", run_id=r["id"]) if a["execution_state"] != "ended"]
+        if out:
+            return (f"its test job {out[0]['id']} is {attempt_status(out[0])}: when it ends, rl task test {tid} --record "
+                    f"pass|fail --attempt {out[0]['id']}")
     return (f"test it as a job (compute.tests: job): rl run register --task {tid} --request-id <unique> --purpose "
-            f"design-test --commit <the commit> --minutes <N>"
-            f"{_resource_option(project) or ' [--resource <R>]'}; rl compute steps --attempt <ATT>; then rl task test "
-            f"{tid} --record pass|fail --attempt <ATT>")
+            f"design-test --commit <the commit> --minutes <N>{_resource_option(project) or ' [--resource <R>]'}; rl "
+            f"compute steps --attempt <ATT>; then rl task test {tid} --record pass|fail --attempt <ATT>")
 
 
 def _commit_and_test(tx: Tx, project, task: dict, tested: tuple, merge: bool = True) -> list[str] | None:
     """The step before a delivery (or, for a design, before its review): commit what is to be tested, bring the mainline
     in (not for a design), test. None when the tests pass at the committed head (or none is asked)."""
-    passed, changed, _ = tested
+    passed, changed, head = tested
     if passed is None or (passed and not changed):
         return None
-    tid = task["id"]
     if changed:
         lead = f"commit what you changed ({', '.join(changed[:3])}{'…' if len(changed) > 3 else ''}), "
     elif task.get("tests"):
         lead = "commit what you changed since, "
     else:
         lead = "commit what is to be tested, "
-    how = _test_how(project, tid)
-    return [f"{lead}{'merge the mainline into your branch, ' if merge else ''}then {how}"]
+    return [f"{lead}{'merge the mainline into your branch, ' if merge else ''}then "
+            f"{_test_how(tx, project, task, head, changed)}"]
 
 
 def _register_line(project, tid: str, todo: list[tuple[str, str | None]], *, more: bool = False) -> str:
     arm, seed = todo[0]
     return (f"{'another arm is not registered' if more else 'register the next run'} ({len(todo)} arm/seed pair(s) of "
-            f"the sealed manifest are not registered): rl run register --task {tid} --request-id <unique> --arm "
-            f"{shlex.quote(arm)}" + (f" --seed {shlex.quote(seed)}" if seed is not None else "")
+            f"the sealed manifest are not registered): rl run register --task {tid} --request-id <unique> "
+            + _opt("--arm", arm) + (" " + _opt("--seed", seed) if seed is not None else "")
             + f" --minutes <expected>{_resource_option(project)}")
 
 
@@ -176,8 +193,8 @@ def _runs_left(tx: Tx, project, task: dict) -> list[str]:
     if prepared:
         a = prepared[0]
         return [f"{a['id']} is registered, not started: look first whether the executor has it already (rl compute "
-                f"steps --attempt {a['id']} says how it is staged and submitted), else start it with your own tool, then rl run "
-                f"record --attempt {a['id']} --state running --source <tool>"]
+                f"steps --attempt {a['id']} says how it is staged and submitted), else start it with your own tool, then "
+                f"rl run record --attempt {a['id']} --state running --source <tool>"]
     if flying:
         a = flying[0]
         return [f"{a['id']} is {attempt_status(a)}" + (f" (and {len(flying) - 1} more)" if len(flying) > 1 else "")
@@ -186,6 +203,11 @@ def _runs_left(tx: Tx, project, task: dict) -> list[str]:
                 "[--outcome success|failed] --source <tool>"] \
             + ([_register_line(project, tid, todo, more=True)] if todo else [])
     return [_register_line(project, tid, todo)] if todo else []
+
+
+def _short(text: str, most: int = 160) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= most else text[:most] + "…"
 
 
 def _work(tx: Tx, project, task: dict) -> list[str]:
@@ -200,51 +222,51 @@ def _work(tx: Tx, project, task: dict) -> list[str]:
                 "may end your turn"]
     if state != "active":
         return []  # open: it waits on prerequisites, and the prerequisite's acceptance tells its holder
+    returned = [f"{tid} was returned: {_short(task['return_note'])}: deal with that before delivering again"] \
+        if task.get("return_note") else []
     if task["kind"] == "execute":
         left = _runs_left(tx, project, task)
         if left:
-            return left
-        runs = _attempts(tx, task)
-        recorded = {t.get("attempt") for t in task.get("tests") or [] if t.get("attempt")}
-        waiting = [a for r, a in runs if a["execution_state"] == "ended" and not settled(a, recorded, r)]
-        if waiting:  # each is a job-ended item: the import command is its own
-            return []
+            return returned + left
+        if _unsettled_ends(tx, task):  # each is a job-ended item: the import command is its own
+            return returned
         if not tx.all("Evidence", task_id=tid):
-            results = [x["id"] for r, a in runs if r["category"] == "evidence" for x in tx.all("Result", attempt_id=a["id"])
-                       if x.get("usable")]
+            results = [x["id"] for r, a in _attempts(tx, task) if r["category"] == "evidence" and not r.get("deviates")
+                       for x in tx.all("Result", attempt_id=a["id"]) if x.get("usable")]
             if results:
-                return [f"write the evidence (no direction, just the fact): rl evidence add --task {tid} --summary "
-                        f"\"..\" --level <diagnostic|screening|exploratory|confirmatory> --results "
-                        f"{','.join(results[:8])}" + (f" ({len(results) - 8} more results: rl run show {tid})"
-                                                      if len(results) > 8 else "")]
+                return returned + [
+                    f"write the evidence (no direction, just the fact): rl evidence add --task {tid} --summary \"..\" "
+                    f"--level <diagnostic|screening|exploratory|confirmatory> --results {','.join(results[:8])}"
+                    + (f" ({len(results) - 8} more results: rl run show {tid})" if len(results) > 8 else "")]
     tested = _tested_at_head(tx, project, task)
     step = _commit_and_test(tx, project, task, tested)
     if step:
-        return step
-    return [f"deliver: rl task deliver {tid} --conclusion \"<one sentence, direction only>\" --limitations \"..\" "
-            "[--outputs ..]"]
+        return returned + step
+    return returned + [f"deliver: rl task deliver {tid} --conclusion \"<one sentence, direction only>\" --limitations "
+                       "\"..\" [--outputs ..] (commit the deliverables first: raw files stay out of Git)"]
 
 
 # -- a scientist's execute or preparation task, before it is handed out --------------------------------------------
 
 
 def _design_review(tx: Tx, tid: str, head: str | None) -> list[str]:
-    """The design review of the committed head: none yet (ask), one with its reviewer (wait; moved to the head if the head
-    moved on), one that did not pass (fix, then its recheck). [] when a review covers the head."""
-    from .reviews import review_flags, round_ended, task_rounds
+    """The design review of the committed head: none yet (ask), one with its reviewer (wait; moved to the head and the
+    design as it stands if either moved on), one that did not pass (fix, then its recheck). [] when a review covers the
+    head."""
+    from .reviews import live_rounds, review_flags
     if not head or not any(code == "unreviewed" for code, _ in review_flags(tx, tid, head, False)):  # (no project: no git)
         return []
-    live = [r for r in task_rounds(tx, tid) if r.get("review_kind") == "design" and not round_ended(tx, r)]
+    live = live_rounds(tx, "design", tid, tid)
     if not live:
         return [f"have the design reviewed: rl review request {tid} (the reviewer reads the recorded test output)"]
     r = live[-1]
-    at = ((r.get("passes") or [{}])[-1]).get("commit")
+    p = (r.get("passes") or [{}])[-1]
     if r["status"] == "waiting":
-        if at == head:
+        if p.get("commit") == head and p.get("design") in (None, design_id(tx, tid)):
             return [f"{r['id']} is with its reviewer at {head[:12]}: the answer comes as an item, so you may end your "
                     "turn"]
-        return [f"{r['id']} waits on its reviewer at {at[:12] if at else 'an older commit'}, the head is {head[:12]}: "
-                f"rl review request {tid} --recheck-of {r['id']} moves it"]
+        return [f"{r['id']} waits on its reviewer at {(p.get('commit') or 'an older commit')[:12]}, the head is "
+                f"{head[:12]} or the design changed: rl review request {tid} --recheck-of {r['id']} moves it"]
     return [f"{r['id']} did not pass the design: fix what it found, commit, test, then rl review request {tid} "
             f"--recheck-of {r['id']}"]
 
@@ -270,10 +292,14 @@ def _design(tx: Tx, project, task: dict) -> list[str]:
     step = _commit_and_test(tx, project, task, tested, merge=False)
     if step:
         return step
-    review = _design_review(tx, tid, tested[2] or gitops.head_known(project, tid))
+    review = _design_review(tx, tid, tested[2])
     if review:
         return review
-    return [f"dispatch it: rl task dispatch {tid} --note \"<what the raw artifacts are for, what may be deleted>\""]
+    from .reviews import review_flags
+    findings = tested[2] and any(code == "open-findings" for code, _ in review_flags(tx, tid, tested[2], False))
+    return [f"dispatch it: rl task dispatch {tid} --note \"<what the raw artifacts are for, what may be deleted>\""
+            + (" (findings are open on its design: rl inbox lists them; they are flagged if you dispatch)"
+               if findings else "")]
 
 
 # -- a scientist's route: its stages, their experiments, its verdict --------------------------------------------
@@ -289,79 +315,116 @@ def _evidence_of(tx: Tx, hid: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _judge_line(tx: Tx, hid: str) -> str:
+    evidence = _evidence_of(tx, hid)
+    return (f"judge {hid}: rl decide --kind verdict --targets {hid} --status supported|challenged|inconclusive "
+            f"--rationale \"..\" --supports|--challenges {','.join(evidence[:6]) or 'EV-x'} --did \"..\" --means \"..\"")
+
+
 def _add_experiment(hid: str) -> str:
     return (f"rl experiment add --title \"..\" --question \"..\" --hypotheses {hid} [--motivated-by D-x], or an "
             "engineering task first (rl task create --kind prep --title \"..\" --requirement \"..\" --done-check \"..\")")
 
 
 def _challenged_before(tx: Tx, hid: str) -> str | None:
-    """The first stage before this one in its route that was challenged and is not retired: going on past it is the
-    scientist's choice (rl guide stages), not a step to take for granted."""
-    route = route_of(tx, hid)
-    order = [k["id"] for _, k in stages_of(tx, route)] if route else []
-    if hid not in order:
-        return None
-    for before in order[:order.index(hid)]:
-        k = tx.require(before, "Hypothesis")
+    """The nearest stage above this one (its ancestry, not its siblings) that was challenged and is not retired: going
+    on past it is the scientist's choice (rl guide stages), not a step to take for granted."""
+    cur, seen = parent_of(tx, hid), set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        k = tx.require(cur, "Hypothesis")
+        if k.get("kind") != STAGE:
+            return None
         if k["evidence_status"] == "challenged" and k["disposition"] != "retired":
-            return before
+            return cur
+        cur = parent_of(tx, cur)
     return None
 
 
-def _conclusion_review(tx: Tx, dec: str) -> list[str]:
-    """A route's draft verdict or stop is reviewed before it is final (a stage's is not required to be)."""
-    from .reviews import conclusion_judgement, round_ended
+def _drafts(tx: Tx, hid: str, tid: str) -> list[dict]:
+    """The draft verdicts and stops on a hypothesis that this task wrote."""
+    found = [tx.require(e["id"], "Decision") for e in tx.inc(hid, "decides")]
+    return [d for d in found if d["state"] == "draft" and d["kind"] in ("verdict", "stop")
+            and d.get("task_id") in (None, tid)]
+
+
+def _draft_step(tx: Tx, d: dict) -> list[str]:
+    """A draft verdict or stop: a decision on stages only is the scientist's own step (a review is asked for before a
+    costlier stage); one on a route is reviewed before it is final, as finalize flags it otherwise."""
+    from .reviews import conclusion_judgement, live_rounds
+    dec = d["id"]
+    nodes = [tx.require(e["id"]) for e in tx.out(dec, "decides") if e["label"] == "Hypothesis"]
+    if nodes and all(n.get("kind") == STAGE for n in nodes):
+        return [f"rl decide --final {dec} (a review first if you want one: rl review request {dec})"]
     j = conclusion_judgement(tx, dec)
     if j["passed"]:
+        if j["issues"]:
+            return [f"{dec} passed its conclusion review with {len(j['issues'])} finding(s) open: answer them and ask "
+                    f"for a recheck, or finalize with them flagged: rl decide --final {dec}"]
         return [f"{dec} passed its conclusion review: rl decide --final {dec}"]
-    r = j["round"]
-    if r is None or round_ended(tx, r):
+    live = live_rounds(tx, "conclusion", d.get("task_id"), dec)
+    if not live:
         return [f"rl review request {dec} --kind conclusion; when it passes, rl decide --final {dec}"]
+    r = live[-1]
+    at = ((r.get("passes") or [{}])[-1]).get("target") or r.get("target_id")
+    if at != dec:  # the round is on an earlier draft of this work: the recheck takes this one to it
+        return [f"rl review request {dec} --recheck-of {r['id']} ({r['id']} is open on {at or 'an earlier draft'}: the "
+                "recheck gives it this draft)"]
     if r["status"] == "waiting":
         return [f"{r['id']} is with its reviewer: the answer comes as an item, so you may end your turn"]
-    return [f"{r['id']} did not pass {dec}: revise it (rl decide ..) or answer its findings, then rl review request "
-            f"{dec} --recheck-of {r['id']}"]
+    return [f"{r['id']} did not pass the conclusion: revise it (rl decide ..) or answer its findings, then rl review "
+            f"request {dec} --recheck-of {r['id']}"]
+
+
+def _stage_steps(tx: Tx, project, hyp_task: dict, hid: str) -> list[str]:
+    """What the scientist does on one undecided stage (or on the route itself when it has no stages)."""
+    tid = hyp_task["id"]
+    drafts = _drafts(tx, hid, tid)
+    if drafts:  # a decision already written comes before new work
+        return _draft_step(tx, drafts[-1])
+    experiments = [tx.require(e["id"]) for e in tx.inc(hid, "tests") if e["label"] == "Experiment"]
+    mine = {e["id"] for e in experiments}
+    under = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")]
+    children = [t for t in under if t["state"] not in TASK_DONE and (t["kind"] == "prep" or (
+        t["kind"] == "execute" and (task_experiment(tx, t["id"]) or {}).get("id") in mine))]
+    # a task of the scientist's own to do comes before one waiting on its researcher; a delivery is an item
+    for t in [t for t in children if t["state"] != "delivered" and not _is_dispatched(t)] \
+            + [t for t in children if t["state"] != "delivered" and _is_dispatched(t)]:
+        steps = next_steps(tx, project, t, "scientist")
+        if steps:
+            return steps
+    if any(t["state"] == "delivered" for t in children):  # to accept or return: that may change the verdict
+        return []
+    if not experiments:
+        return [f"{hid} has no experiment yet: {_add_experiment(hid)}"]
+    ended = []
+    for exp in experiments:
+        made = [t for t in under if t["kind"] == "execute" and (task_experiment(tx, t["id"]) or {}).get("id") == exp["id"]]
+        if not made:
+            return [f"{exp['id']} has no task yet: rl task create --kind execute --title \"..\" --experiment "
+                    f"{exp['id']} --estimate \"..\""]
+        ended += [t for t in made if t["state"] in TASK_DONE]
+    if not any(t["state"] == "accepted" for t in ended):
+        return []
+    return [_judge_line(tx, hid)]
+
+
+def _started(tx: Tx, hyp_task: dict, hid: str) -> bool:
+    """Whether work on a stage went past its scientist's desk: a task of its experiments delivered or accepted, or with a
+    researcher."""
+    mine = {e["id"] for e in tx.inc(hid, "tests") if e["label"] == "Experiment"}
+    return any(t["kind"] == "execute" and (task_experiment(tx, t["id"]) or {}).get("id") in mine
+               and (t["state"] in ("delivered", "accepted") or _is_dispatched(t))
+               for t in (tx.require(e["id"]) for e in tx.inc(hyp_task["id"], "part_of")))
 
 
 def _step_on(tx: Tx, project, hyp_task: dict, hid: str) -> list[str]:
-    """What the scientist does on one undecided stage (or on the route itself when it has no stages)."""
-    tid = hyp_task["id"]
-    experiments = [tx.require(e["id"]) for e in tx.inc(hid, "tests") if e["label"] == "Experiment"]
-    under = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")]
-    for t in under:  # an engineering task being worked on comes first: its test, its delivery, its researcher
-        if t["kind"] == "prep" and t["state"] in ("open", "active", "blocked"):
-            return next_steps(tx, project, t, "scientist")
-    if not experiments:
-        before = _challenged_before(tx, hid)
-        if before:  # a failed stage: how to go on is the scientist's choice, the command is there if it is this stage
-            return [f"{before} was challenged: go on, try another way or stop and retire (rl guide stages); to go on "
-                    f"with {hid}: {_add_experiment(hid)}"]
-        return [f"{hid} has no experiment yet: {_add_experiment(hid)}"]
-    kept, ended = [], []
-    for exp in experiments:
-        mine = [t for t in under if t["kind"] == "execute" and (task_experiment(tx, t["id"]) or {}).get("id") == exp["id"]]
-        if not mine:
-            return [f"{exp['id']} has no task yet: rl task create --kind execute --title \"..\" --experiment "
-                    f"{exp['id']} --estimate \"..\""]
-        for t in mine:
-            (ended if t["state"] in TASK_DONE else kept).append(t)
-    for t in kept:  # unfinished work first: a design to finish, a delivery to wait for
-        if t["state"] != "delivered":
-            return next_steps(tx, project, t, "scientist")
-    if kept:  # only deliveries are left: each is an item (to accept, or to return: that may change the verdict)
-        return []
-    if not any(t["state"] == "accepted" for t in ended):
-        return []
-    drafts = [tx.require(e["id"], "Decision") for e in tx.inc(hid, "decides")]
-    drafts = [d for d in drafts if d["state"] == "draft" and d["kind"] in ("verdict", "stop")]
-    if drafts:
-        d = drafts[-1]
-        if tx.require(hid, "Hypothesis").get("kind") == STAGE:
-            return [f"rl decide --final {d['id']} (a review first if you want one: rl review request {d['id']})"]
-        return _conclusion_review(tx, d["id"])
-    evidence = _evidence_of(tx, hid)
-    return [f"judge {hid}: rl decide --kind verdict --targets {hid} --status supported|challenged|inconclusive "
-            f"--rationale \"..\" --supports|--challenges {','.join(evidence[:6]) or 'EV-x'} --did \"..\" --means \"..\""]
+    steps = _stage_steps(tx, project, hyp_task, hid)
+    before = _challenged_before(tx, hid)
+    if before and steps and not _started(tx, hyp_task, hid):  # a stage that failed above: the choice is the scientist's
+        return [f"{before} was challenged: go on, try another way or stop and retire (rl guide stages); to go on with "
+                f"{hid}: {steps[0]}"]
+    return steps
 
 
 def _route(tx: Tx, project, task: dict) -> list[str]:
@@ -389,11 +452,18 @@ def _route(tx: Tx, project, task: dict) -> list[str]:
             or last_final(tx, r) is not None
         if decided:
             continue
+        drafts = _drafts(tx, r, tid)
+        if drafts:
+            return _draft_step(tx, drafts[-1])
         if stages_of(tx, r):
-            if route_idle(tx, r):
-                return [IDLE_NEXT.format(route=r)]
-            return []
+            return [IDLE_NEXT.format(route=r), _judge_line(tx, r)] if route_idle(tx, r) else []
         return _step_on(tx, project, task, r)  # a route with no stages is tested by experiments on itself
+    # delivery asks for a verdict or stop of this task on each target (an earlier task's does not stand for it)
+    finals = {e["id"] for d in tx.all("Decision", task_id=tid) if d["state"] == "final" and d["kind"] in ("verdict", "stop")
+              for e in tx.out(d["id"], "decides")}
+    missing = [h for h in targets if h not in finals]
+    if missing:
+        return [_judge_line(tx, missing[0])]
     return [f"every hypothesis of {tid} is decided: rl task deliver {tid} --conclusion \"<one sentence, direction "
             "only>\""]
 
@@ -418,10 +488,10 @@ def pack_lines(tx: Tx, project, actor) -> list[str]:
 # -- what a key command prints after its own result -------------------------------------------------------------
 
 
-def _timed(store, work, deadline: float | None = None):
+def _timed(store, work):
     """work(tx), with the git facts it lacks asked outside the records' lock (gitops.warm) and the whole of it, the lock
     wait and every git question included, within the hint's time (HINT_SECONDS): None when that is spent."""
-    deadline = deadline or time.monotonic() + HINT_SECONDS
+    deadline = time.monotonic() + HINT_SECONDS
     with gitops.within(deadline):
         gitops.new_epoch()  # the command wrote since git was last asked
         gitops.warm(store, scan=work, deadline=deadline)
@@ -432,34 +502,22 @@ def _timed(store, work, deadline: float | None = None):
             return work(tx)
 
 
-def _steps_of(store, tid: str, role: str, who: str | None = None) -> list[str]:
-    """next_steps for a task as the records stand after the command wrote."""
-    found = _timed(store, lambda tx: next_steps(tx, store.project, tx.require(tid, "Task"), role, who))
-    return found or []
-
-
-def _task_of_experiment(tx: Tx, eid: str) -> str | None:
-    found = [e["id"] for e in tx.inc(eid, "targets") if e["label"] == "Task"]
-    return found[-1] if found else None
-
-
-def _items_left(store, who: str) -> int | None:
-    from . import inbox
-    return _timed(store, lambda tx: len(inbox.work(inbox.for_recipient(tx, store.project.config, who))))
-
-
 def after(store, actor, args, result: dict) -> list[str]:
     """The next-step lines a key command prints after its own result (design 2026-12-08, 2.2); [] for any other
     command, for a caller that is no session, and whenever the records cannot say."""
     try:
-        return _after(store, actor, args, result)
+        if actor is None or actor.role in ("user", None) or not isinstance(result, dict) or result.get("duplicate"):
+            return []
+        return _timed(store, lambda tx: _after(tx, store.project, actor, args, result)) or []
     except Exception:  # noqa: BLE001 -- guidance never fails the command it follows
         return []
 
 
-def _after(store, actor, args, result: dict) -> list[str]:
-    if actor is None or actor.role in ("user", None) or not isinstance(result, dict) or result.get("duplicate"):
-        return []
+def _steps_of(tx: Tx, project, tid: str | None, role: str, who: str) -> list[str]:
+    return next_steps(tx, project, tx.require(tid, "Task"), role, who) if tid else []
+
+
+def _after(tx: Tx, project, actor, args, result: dict) -> list[str]:
     role, command, action = actor.role, args.command, getattr(args, "action", None)
     if command == "task":
         tid = getattr(args, "id", None) or result.get("id")
@@ -468,86 +526,98 @@ def _after(store, actor, args, result: dict) -> list[str]:
         if action in ("claim", "dispatch", "deliver", "create") and tid and role in ("researcher", "scientist"):
             more = ["work of minutes may go to a subagent of your own: rl guide subagents"] \
                 if action == "create" and getattr(args, "kind", None) == "prep" and role == "scientist" else []
-            return _steps_of(store, tid, role, actor.name) + more
+            return _steps_of(tx, project, tid, role, actor.name) + more
         if action == "test" and result.get("passed") and tid and role in ("researcher", "scientist"):
-            return _steps_of(store, tid, role, actor.name)
+            return _steps_of(tx, project, tid, role, actor.name)
         if action == "accept" and role == "scientist" and tid:
-            with store.read() as tx:
-                parent = next((e["id"] for e in tx.out(tid, "part_of")), None)
-            return _steps_of(store, parent, "scientist", actor.name) if parent else []
+            parent = next((e["id"] for e in tx.out(tid, "part_of")), None)
+            return _steps_of(tx, project, parent, "scientist", actor.name)
         return []
     if command == "experiment" and role == "scientist":
         eid = getattr(args, "id", None) or result.get("id")
         if action == "add" and eid:
             return [f"make its task: rl task create --kind execute --title \"..\" --experiment {eid} --estimate \"..\""]
         if action == "set" and eid:
-            with store.read() as tx:
-                tid = _task_of_experiment(tx, eid)
-            return _steps_of(store, tid, "scientist", actor.name) if tid else []
+            found = [e["id"] for e in tx.inc(eid, "targets") if e["label"] == "Task"]
+            return _steps_of(tx, project, found[-1] if found else None, "scientist", actor.name)
         return []
     if command == "evidence" and action == "add" and role == "researcher" and getattr(args, "task", None):
-        return _after_evidence(store, actor, args.task)
+        return _after_evidence(tx, project, actor, args.task)
     if command == "run" and role in ("researcher", "scientist"):
-        return _after_run(store, actor, args, result, action)
+        return _after_run(tx, project, actor, args, result, action)
     if command == "decide" and getattr(args, "final", None) and role == "scientist":
-        with store.read() as tx:
-            d = tx.get(args.final, "Decision")
-            tid = (d or {}).get("task_id")
-            failed = bool(d) and d.get("evidence_status_set") == "challenged" and any(
-                tx.require(e["id"]).get("kind") == STAGE for e in tx.out(args.final, "decides"))
+        d = tx.get(args.final, "Decision")
+        failed = bool(d) and d.get("evidence_status_set") == "challenged" and any(
+            tx.require(e["id"]).get("kind") == STAGE for e in tx.out(args.final, "decides"))
         if failed:  # how to go on after a failed stage is the scientist's choice: the answer to the finalizing says so
             return []
-        return _steps_of(store, tid, "scientist", actor.name) if tid else []
+        return _steps_of(tx, project, (d or {}).get("task_id"), "scientist", actor.name)
     if (command, action) in (("review", "answer"), ("advise", "answer")):
-        left = _items_left(store, actor.name)
-        if left is None:
-            return []
+        from . import inbox
+        left = len(inbox.work(inbox.for_recipient(tx, project.config, actor.name)))
         return ["your answer is recorded and the author receives it; "
                 + (f"{left} more item(s) wait on you: rl inbox" if left else "nothing else waits on you: you may end "
                                                                              "your turn")]
     return []
 
 
-def _after_evidence(store, actor, tid: str) -> list[str]:
-    """After evidence: the runs still to do if the task has any, else what is delivered. The deliverables are what is
-    committed (raw files are not, and the records cannot see which are meant to be kept): so the commit comes first."""
-    def work(tx: Tx) -> list[str]:
-        task = tx.require(tid, "Task")
-        if task.get("holder") != actor.name:
-            return []
-        left = _runs_left(tx, store.project, task)
-        return left or [f"commit what you deliver (checkpoints and other raw files stay out of Git), merge the mainline "
-                        f"into your branch, then {_test_how(store.project, tid)}; after it passes, rl task deliver "
-                        f"{tid} --conclusion \"..\" --limitations \"..\" [--outputs ..]"]
-    return (_timed(store, work) or [])[:MOST]
-
-
-def _after_run(store, actor, args, result: dict, action: str) -> list[str]:
-    role = actor.role
-    att_id = result.get("attempt") if action in ("register", "import-result") else getattr(args, "attempt", None)
-    if not isinstance(att_id, str):
+def _after_evidence(tx: Tx, project, actor, tid: str) -> list[str]:
+    """After evidence: the runs still to do if the task has any, an import that waits (its item), else what is delivered.
+    The deliverables are what is committed (raw files are not, and the records cannot see which are meant to be kept): so
+    the commit comes first."""
+    task = tx.require(tid, "Task")
+    if task.get("holder") != actor.name:
         return []
-    with store.read() as tx:
-        att = tx.get(att_id, "Attempt")
-        run = tx.get(att["run_id"], "Run") if att else None
+    left = _runs_left(tx, project, task)
+    if left or _unsettled_ends(tx, task):
+        return left[:MOST]
+    return [f"commit what you deliver (checkpoints and other raw files stay out of Git), merge the mainline into your "
+            f"branch, then {_test_how(tx, project, task, None, [])}; after it passes, rl task deliver {tid} "
+            "--conclusion \"..\" --limitations \"..\" [--outputs ..]"]
+
+
+def _record_attempts(tx: Tx, args, result: dict) -> list[str]:
+    """The attempts a rl run record wrote observations of, as the records name them (one or a batch)."""
+    found = []
+    for r in result.get("records") or [result]:
+        obs = tx.get(r.get("record_id"), "Observation") if r.get("record_id") else None
+        if obs and not r.get("duplicate"):
+            found.append(obs["attempt_id"])
+    return list(dict.fromkeys(found or ([args.attempt] if getattr(args, "attempt", None) else [])))
+
+
+def _after_run(tx: Tx, project, actor, args, result: dict, action: str) -> list[str]:
+    role = actor.role
+    if action == "record":
+        lines = []
+        for att_id in _record_attempts(tx, args, result):
+            att = tx.get(att_id, "Attempt")
+            run = tx.get(att["run_id"], "Run") if att else None
+            task = tx.get(run["task_id"], "Task") if run else None
+            if not att or att["execution_state"] != "ended" or run.get("purpose") or not task:
+                continue
+            recorded = {t.get("attempt") for t in task.get("tests") or [] if t.get("attempt")}
+            if settled(att, recorded, run):  # an end that was dealt with (a result imported, handled): nothing is owed
+                continue
+            lines.append(f"{att_id} ended: rl run import-result --attempt {att_id} --request-id <unique> --manifest "
+                         f"{manifest_file(project, att)} (a run that wrote no results: rl run handled {att_id} --note "
+                         "\"..\")")
+        return lines[:MOST]
+    att_id = result.get("attempt")
+    att = tx.get(att_id, "Attempt") if isinstance(att_id, str) else None
+    run = tx.get(att["run_id"], "Run") if att else None
     if not att or not run:
         return []
-    tid = run["task_id"]
     remote = (att.get("resource") or {}).get("kind") == "remote"
     if action == "register":
         how = (f"stage, run and fetch it on {att['resource'].get('name')}: rl compute steps --attempt {att_id} "
                "(rl guide remote-runs: what else to record)") if remote else \
             f"nothing was started: start {att_id} with your own tool"
         if run.get("purpose"):  # a test job: rl task test --record is its end
-            return [how, f"then record what it did: rl task test {tid} --record pass|fail --attempt {att_id} "
+            return [how, f"then record what it did: rl task test {run['task_id']} --record pass|fail --attempt {att_id} "
                          "[--log <file>]"]
         return [how, f"then record what you see: rl run record --attempt {att_id} --state running|ended [--outcome "
                      "success|failed] --source <tool>"]
-    if action == "record" and att["execution_state"] == "ended" and not run.get("purpose"):
-        # (what the attempt is now, not what was asked: an older end recorded after a newer state changes nothing)
-        return [f"{att_id} ended: rl run import-result --attempt {att_id} --request-id <unique> --manifest "
-                f"{manifest_file(store.project, att)} (a run that wrote no results: rl run handled {att_id} --note "
-                "\"..\")"]
     if action == "import-result" and role == "researcher" and not run.get("purpose"):
-        return _steps_of(store, tid, role, actor.name)
+        return _steps_of(tx, project, run["task_id"], role, actor.name)
     return []

@@ -91,8 +91,8 @@ Execute task: runs follow the sealed manifest's arms and seeds: register, run, r
   output, failed attempts' too, under `artifacts`, and handle them as the dispatch note says; delete only what
   someone decided on.
 - Checkpoints and other raw files stay out of Git.
-Preparation task: write the code, commit, merge the mainline, `rl task test T-x` until the done check passes,
-deliver. Delivery and acceptance run no test: yours counts.
+Preparation task: write the code, commit, merge the mainline, `rl task test T-x` (a test job when compute.tests is job:
+Next says how) until the done check passes, deliver. Delivery and acceptance run no test: yours counts.
 """
 
 REVIEWER = """# Role: reviewer

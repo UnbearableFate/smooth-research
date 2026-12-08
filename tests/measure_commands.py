@@ -99,17 +99,19 @@ def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set
     """The whole hypothesis flow of tests/flow.py through `run` (a rl runner: (args, who=) -> (code, out, err)), with every
     call kept, the handoffs each role is seen to have after each one, and the commands each role was shown, each with the
     number of calls made when it was shown (so that tally credits a command only with what came before it):
+      - the pack the role reads at the start of its session: one `rl pack` just before its first command (the pack's "Next"
+        block and schedule line name commands; the read is the "rl pack" entry, which tally counts as the role's one pack);
       - the `next:` lines a command printed to the role that ran it (what a session reads in its own output);
       - the `cmd` of an item the role has in its inbox (a card need not spell out what `rl inbox --item N` prints:
-        design 2026-12-07, advisor and direct tree edits, 6.1);
-      - the commands in the pack's "Next" block and schedule line, of the role's first pack that has any: one `rl pack`
-        at the start of its session. Later packs are not read: what comes after is in the outputs of its own commands."""
+        design 2026-12-07, advisor and direct tree edits, 6.1)."""
     calls: list[tuple[str | None, list[str]]] = []
     seen: dict[str, set] = {who: set() for who in ROLES}
     named: dict[str, list] = {who: [] for who in ROLES}
-    packed: set[str] = set()
 
     def rl(*args, who=None):
+        if who in named and not any(c == "rl pack" for _, c in named[who]):  # the session starts: its pack, once
+            code, text, _ = run("pack", who=who)
+            named[who] += [(len(calls), "rl pack"), *((len(calls), c) for c in sorted(pack_commands(text) if code == 0 else ()))]
         calls.append((who, [str(a) for a in args]))
         out = run(*args, who=who)
         stamp = len(calls)  # what is shown from here on is known to the calls after this one
@@ -122,14 +124,6 @@ def drive(store, run) -> tuple[list[tuple[str | None, list[str]]], dict[str, set
                 for item in inbox.for_recipient(tx, store.project.config, name):
                     seen[name].add((item.type, item.subject))
                     named[name].append((stamp, item.cmd))
-        for name in ROLES:
-            if name in packed:
-                continue
-            code, text, _ = run("pack", who=name)
-            shown = pack_commands(text) if code == 0 else set()
-            if shown:  # its first pack with a next step: the one it reads at the start of its session
-                packed.add(name)
-                named[name] += [(stamp, c) for c in sorted(shown)]
         return out
     flow.concluded(store, rl)
     return calls, seen, named
@@ -157,7 +151,8 @@ def tally(calls, seen, cards: types.ModuleType, named: dict[str, list] | None = 
             if not covered(card + " " + shown, words[0], action, options):
                 every.add(f"rl {words[0]}{' ' + action if action else ''}")
         uncovered = [c for c in sorted(every) if c.split()[1] not in LEFT_OFF]
-        out[who] = {"pack": 1, "inbox_item": len(seen[who]), "help": len(uncovered), "commands": len(commands),
+        packs = sum(1 for _, c in (named or {}).get(who, ()) if c == "rl pack")  # the reads the flow actually made
+        out[who] = {"pack": packs, "inbox_item": len(seen[who]), "help": len(uncovered), "commands": len(commands),
                     "uncovered": uncovered, "left_off_the_card": [c for c in sorted(every) if c not in uncovered]}
     out["total"] = {k: sum(v[k] for v in out.values() if k in v) for k in ("pack", "inbox_item", "help", "commands")}
     return out
