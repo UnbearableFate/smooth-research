@@ -228,7 +228,9 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
         def on_main() -> str:
             main = gitops.target_name(project, into)
             fork = gitops.git(gitops.top(project), "merge-base", base, main, check=False)
-            found = ", ".join(gitops.protected_changes(project, fork, main, units)) if fork else ""
+            if not fork:  # no common commit (the branch is gone, or unrelated): nothing was compared, not "unchanged"
+                raise RLError("GIT", f"no merge base of {base[:12]} and {main}")
+            found = ", ".join(gitops.protected_changes(project, fork, main, units))
             return (f"changed on {where} since design: {found}" if found else f"unchanged on {where} since design")
         lines.append(f"protected  on {where}: " + _safe(on_main, default=UNKNOWN))
     if tip and task["kind"] in ("execute", "prep"):

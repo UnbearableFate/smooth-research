@@ -166,6 +166,21 @@ def checked_out_in(project: Project, branch: str) -> Path | None:
     return None
 
 
+def checked_out_known(project: Project, branch: str) -> tuple[Path | None] | None:
+    """checked_out_in for a reader under the lock: (the worktree,) or (None,) when none has it; None when git cannot say
+    or has not been asked (probe)."""
+    return probe(f"checked-out {branch}", lambda: _quietly(lambda: (checked_out_in(project, branch),)))
+
+
+def shared_commits(project: Project, commit: str, branch: str) -> int:
+    """How many commits the mainline lacks that commit and a branch both have: what a delivery carries of a branch that
+    is not the mainline's own (a route's work its task started from)."""
+    root, main = top(project), mainline(project)
+    here = set(git(root, "rev-list", f"{main}..{commit}", check=False).split())
+    there = set(git(root, "rev-list", f"{main}..refs/heads/{branch}", check=False).split())
+    return len(here & there)
+
+
 def head(project: Project, task_id: str) -> str:
     path = worktree_path(project, task_id)
     if not path.exists():
@@ -459,28 +474,33 @@ def move_mainline(project: Project, commit: str) -> tuple[str, str] | None:
 def move_target(project: Project, commit: str, target: str | None = None) -> tuple[str, str] | None:
     """Fast-forward the merge target to commit: the mainline in the main checkout (move_mainline), or a route's branch, in
     the worktree that has it checked out (the scientist's: its code is there at once), else by moving the ref. None when
-    it moved; else (kind, why) as move_mainline says, "checkout" naming the worktree that refused."""
+    it moved; else (kind, why) as move_mainline says, "checkout" naming the worktree that refused. The target must be
+    where the merge commit was made from: a branch that went on since is "moved" (the caller makes the merge again), and
+    a ref is only moved from the tip that was just seen to be before the commit."""
     if target is None:
         return move_mainline(project, commit)
-    tip = target_tip(project, target)
-    if not tip:
+    now = target_tip(project, target)
+    if not now:
         return "other", f"{target} is not a branch of this repository any more"
-    if tip == commit:
+    if now == commit:
         return None
+    if not is_ancestor(project, now, commit):
+        return "moved", f"{target} is at {now[:12]} now, not the commit this merge was made on"
     here = checked_out_in(project, target)
     if here is None:
-        out = subprocess.run(["git", "update-ref", f"refs/heads/{target}", commit, tip], cwd=top(project),
+        out = subprocess.run(["git", "update-ref", f"refs/heads/{target}", commit, now], cwd=top(project),
                              capture_output=True, text=True, timeout=120)
-        if out.returncode == 0:
-            return None
     else:
         out = subprocess.run(["git", "merge", "--ff-only", commit], cwd=here, capture_output=True, text=True, timeout=120)
-        if out.returncode == 0:
+    if out.returncode == 0:
+        if target_tip(project, target) == commit:
             return None
+        return "other", (f"{here} was not on {target} when the merge ran: its branch is where it was" if here else
+                         f"{target} is not at {commit[:12]} after the move")
     why = (out.stderr or out.stdout).strip()[-400:]
-    now = target_tip(project, target)
-    if now and now != commit and not is_ancestor(project, now, commit):
-        return "moved", f"{target} is at {now[:12]} now, not the commit this merge was made on: {why}"
+    again = target_tip(project, target)
+    if again and again != commit and not is_ancestor(project, again, commit):
+        return "moved", f"{target} is at {again[:12]} now, not the commit this merge was made on: {why}"
     if here is not None:
         return "checkout", (f"{target} is checked out in {here}, which refused the merge (uncommitted changes in the way, or "
                             f"files or permissions): {why}")

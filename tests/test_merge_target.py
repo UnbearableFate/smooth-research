@@ -2,14 +2,15 @@
 3.2): where its branch starts, where its acceptance goes, what the prerequisites and the checks say, and what the route's
 own delivery looks at."""
 
-import json
+
+import shlex
 
 import flow
 from conftest import git
 from flow import ok
 from test_handoff import commit_in, released
 
-from smooth_research import gitops, tasks
+from smooth_research import gitops, inbox, tasks
 
 S, C = "scientist-H1", "coordinator"
 
@@ -50,6 +51,7 @@ def test_a_route_that_lacks_what_the_mainline_got_says_so_when_a_task_starts_on_
     git(top, "commit", "-qm", "mainline")
     out = prep(rl, "late")
     assert "does not hold the mainline (1 commit(s) of it are not in the branch)" in out and "merge the mainline into" in out
+    assert f"then {route(project)[1]} into {gitops.branch_name(project.project, 'T-0002')}" in out  # and the route into its own
     git(route(project)[0], "merge", "-q", "--no-edit", "main")
     assert "does not hold the mainline" not in prep(rl, "later")  # merged in: nothing to say
 
@@ -89,7 +91,7 @@ def test_a_successor_starts_from_the_branch_that_has_its_predecessor_and_is_told
     out = ok(rl("task", "deliver", "T-0004", "--conclusion", "s", "--limitations", "none", who="researcher-T-0004"))
     _, branch = route(project)
     assert f"T-0005's branch starts from the route's branch {branch}, which does not have T-0004's code (T-0004 went into " \
-           "the mainline): merge it into" in out
+           "the mainline): merge the mainline into" in out
 
 
 def test_a_task_whose_route_was_delivered_goes_into_the_mainline_and_not_into_the_route(project, rl):
@@ -156,3 +158,193 @@ def test_the_check_of_an_accepted_task_names_the_branch_it_went_into(project, rl
     _, branch = route(project)
     check = ok(rl("task", "check", "T-0002", who=S))
     assert "protected  on the route's branch" in check and f"route      into {branch}: " in check
+
+
+# -- code review of 761755c, round 1 ---------------------------------------------------------------------------
+
+
+def _result(project, tid, commit, outcome):
+    """A test result of the task's own command, recorded at a commit, later than anything else."""
+    with project.write() as tx:
+        task = tx.require(tid)
+        command, design = tasks.test_target(tx, task)
+        tx.update(tid, {"tests": (task.get("tests") or []) + [{"commit": commit, "outcome": outcome, "command": command,
+                                                              "design": design, "at": "2099-01-01T00:00:00+00:00",
+                                                              "by": "test"}]})
+
+
+def test_a_route_branch_that_went_on_since_the_candidate_is_not_moved_back_to_it(project, rl, tmp_path):
+    released(project, rl)
+    wt, branch = route(project)
+    top = gitops.top(project.project)
+    git(top, "worktree", "remove", "--force", str(wt))  # no worktree has it: it moves by its ref
+    base = gitops.rev(project.project, f"refs/heads/{branch}")
+    side = tmp_path / "side"
+    git(top, "worktree", "add", "-q", "-b", "cand", str(side), base)
+    (side / "c.txt").write_text("c\n")
+    git(side, "add", "-A")
+    git(side, "commit", "-qm", "candidate")
+    candidate = git(side, "rev-parse", "HEAD")
+    other = git(top, "commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "the route went on")
+    git(top, "update-ref", f"refs/heads/{branch}", other)  # the branch goes on after the candidate was made on its old tip
+    failed = gitops.move_target(project.project, candidate, branch)
+    assert failed and failed[0] == "moved" and gitops.rev(project.project, f"refs/heads/{branch}") == other
+    assert gitops.move_target(project.project, other, branch) is None  # already there: nothing to do
+
+
+def test_a_route_delivered_while_the_candidate_was_made_is_no_longer_the_target(project, rl, monkeypatch):
+    flow.delivered(project, rl)
+    _, branch = route(project)
+    before = gitops.rev(project.project, f"refs/heads/{branch}")
+    real, once = gitops.merge_candidate, []
+
+    def delivering(*args, **kwargs):
+        made = real(*args, **kwargs)
+        if not once:  # the route is delivered while the first candidate is being made
+            once.append(1)
+            with project.write() as tx:
+                tx.update("T-0001", {"state": "delivered"})
+        return made
+
+    monkeypatch.setattr(gitops, "merge_candidate", delivering)
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "the mainline moved" in out and len(once) == 1
+    with project.read() as tx:
+        assert tx.require("T-0002").get("merge_into") is None
+        delivered = tx.require("T-0002")["delivered_commit"]
+    assert gitops.rev(project.project, f"refs/heads/{branch}") == before  # the route's branch was not touched
+    assert gitops.is_ancestor(project.project, delivered, gitops.target_tip(project.project, None))
+
+
+def test_a_route_whose_branch_was_deleted_is_passed_over_and_an_interrupted_acceptance_is_found_on_the_mainline(project, rl):
+    flow.delivered(project, rl)
+    wt, branch = route(project)
+    ok(rl("task", "accept", "T-0002", who=S))
+    top = gitops.top(project.project)
+    git(top, "merge", "-q", "--no-edit", branch)  # the route went into the mainline, and its branch was deleted
+    git(top, "worktree", "remove", "--force", str(wt))
+    git(top, "branch", "-D", branch)
+    with project.write() as tx:  # as if the acceptance had been interrupted right after the move
+        tx.update("T-0002", {"state": "merging", "merge_state": "merging"})
+    with project.read() as tx:
+        task = tx.require("T-0002")
+        assert tasks.merge_target(tx, task, exists=tasks.has_branch(project.project)) == branch  # (it recorded it)
+        assert tasks.merge_target(tx, task, fresh=True, exists=tasks.has_branch(project.project)) is None
+    assert tasks._interrupted_on(project, task) == (None,)
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert out.startswith("T-0002: accepted") and "the mainline" in out
+    with project.read() as tx:
+        assert tx.require("T-0002")["state"] == "accepted" and tx.require("T-0002").get("merge_into") is None
+
+
+def test_a_result_at_another_destinations_merge_commit_does_not_decide_a_merge_check_one_at_its_own_does(project, rl):
+    flow.delivered(project, rl)
+    wt, branch = route(project)
+    commit_in(project, "T-0001", "route.txt")  # the route's own commit: the merge commit is a real merge, untested
+    ok(rl("task", "accept", "T-0002", who=S))
+    with project.read() as tx:
+        mc = tx.require("T-0002")["merge_commit"]
+        assert tasks.merge_state(tx, project.project, tx.require("T-0002")).outcome == "none"
+    prep(rl, "sibling")  # T-0003: another task into the same route
+    ok(rl("task", "dispatch", "T-0003", who=S))
+    commit_in(project, "T-0003", "sibling.txt")
+    ok(rl("task", "test", "T-0003", who="researcher-T-0003"))
+    ok(rl("task", "deliver", "T-0003", "--conclusion", "s", "--limitations", "none", who="researcher-T-0003"))
+    ok(rl("task", "accept", "T-0003", who=S))
+    with project.read() as tx:
+        sibling = tx.require("T-0003")["merge_commit"]
+    assert gitops.contains(project.project, mc, sibling)
+    top = gitops.top(project.project)
+    git(top, "merge", "-q", "--no-edit", branch)  # the route's work reaches the mainline by hand
+    prep(rl, "shared", C)  # T-0004: the coordinator's, into the mainline
+    ok(rl("task", "release", "T-0004", who=C))
+    commit_in(project, "T-0004", "shared.txt")
+    ok(rl("task", "test", "T-0004", who="researcher-T-0004"))
+    ok(rl("task", "deliver", "T-0004", "--conclusion", "s", "--limitations", "none", who="researcher-T-0004"))
+    with project.read() as tx:
+        shared = tx.require("T-0004")["merge_commit"]
+        assert tx.require("T-0004").get("merge_into") is None
+    assert gitops.contains(project.project, mc, shared)
+    _result(project, "T-0002", shared, "fail")  # a failure at the mainline's merge commit: another destination
+    with project.read() as tx:
+        assert tasks.merge_state(tx, project.project, tx.require("T-0002")).outcome == "none"
+    _result(project, "T-0002", sibling, "fail")  # one at a later merge commit of its own route counts
+    with project.read() as tx:
+        assert tasks.merge_state(tx, project.project, tx.require("T-0002")).outcome == "fail"
+
+
+def test_the_revert_command_names_where_the_route_branch_is_checked_out_or_how_to_check_it_out(project, rl):
+    flow.delivered(project, rl)
+    wt, branch = route(project)
+    commit_in(project, "T-0001", "route.txt")
+    ok(rl("task", "accept", "T-0002", who=S))
+    with project.read() as tx:
+        task = tx.require("T-0002")
+    m = task["merge_commit"]
+    gitops.new_epoch()
+    assert inbox.revert_command(project.project, task, m, True) == f"git -C {shlex.quote(str(wt))} revert -m 2 {m[:12]}"
+    git(wt, "switch", "-q", "-c", "elsewhere")  # no worktree has the route's branch now
+    gitops.new_epoch()
+    cmd = inbox.revert_command(project.project, task, m, True)
+    where = shlex.quote(str(wt))
+    assert f"git worktree add {where} {branch} && git -C {where} revert -m 2 {m[:12]}" in cmd
+    assert f"no worktree has {branch} now" in cmd
+
+
+def test_an_acceptance_the_target_could_not_take_is_not_asked_of_the_researcher_as_a_merge_conflict(project, rl):
+    flow.delivered(project, rl)
+    wt, _ = route(project)
+    mine = wt / "research" / "work" / "T-0002"
+    mine.mkdir(parents=True, exist_ok=True)
+    (mine / "mean3-0.json").write_text("in the way\n")  # untracked, in the route's worktree, where the delivery adds it
+    out = ok(rl("task", "accept", "T-0002", who=S))
+    assert "NOT merged" in out and "refused the merge" in out and "accept again" in out
+    [item] = [i for i in flow.items(project, S) if i.subject == "T-0002" and i.type == "merge-conflict"]
+    assert "could not move" in item.ask and "researcher merges" not in item.ask and "accept it again" in item.ask
+
+
+def test_the_protected_line_of_a_check_says_unknown_when_the_route_branch_is_gone(project, rl):
+    flow.delivered(project, rl)
+    wt, branch = route(project)
+    ok(rl("task", "accept", "T-0002", who=S))
+    top = gitops.top(project.project)
+    git(top, "worktree", "remove", "--force", str(wt))
+    git(top, "branch", "-D", branch)
+    check = ok(rl("task", "check", "T-0002", who=S))
+    assert "unchanged on the route's branch" not in check
+    assert f"protected  on the route's branch {branch}: unknown from these records (no merge base" in check
+
+
+def test_a_task_whose_route_ended_says_what_of_the_route_its_delivery_would_publish(project, rl):
+    released(project, rl)
+    commit_in(project, "T-0001", "route.txt")  # the scientist's own work, which the task's branch starts from
+    prep(rl, "under")  # T-0002
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    commit_in(project, "T-0002", "under.txt")
+    ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
+    ok(rl("task", "cancel", "T-0001", "--reason", "ended", who=C))  # the route ended
+    _, branch = route(project)
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "u", "--limitations", "none", who="researcher-T-0002"))
+    assert f"carries 1 commit(s) of the route's branch {branch} (the route is cancelled) that the mainline does not have" in out
+    assert "deliver a narrower commit" in out
+
+
+def test_a_successor_started_early_is_told_every_target_it_lacks_not_only_the_last_ones(project, rl):
+    released(project, rl)
+    prep(rl, "first")  # T-0002, under the route
+    prep(rl, "shared", C)  # T-0003, the coordinator's: into the mainline
+    ok(rl("task", "release", "T-0003", who=C))
+    prep(rl, "third", S, "--depends-on", "T-0002,T-0003")  # T-0004 waits on both
+    ok(rl("task", "claim", "T-0004", who=S))  # its branch is started now, before they are in
+    ok(rl("task", "dispatch", "T-0002", who=S))
+    commit_in(project, "T-0002", "first.txt")
+    ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
+    ok(rl("task", "deliver", "T-0002", "--conclusion", "a", "--limitations", "none", who="researcher-T-0002"))
+    ok(rl("task", "accept", "T-0002", who=S))
+    commit_in(project, "T-0003", "shared.txt")
+    ok(rl("task", "test", "T-0003", who="researcher-T-0003"))
+    out = ok(rl("task", "deliver", "T-0003", "--conclusion", "s", "--limitations", "none", who="researcher-T-0003"))
+    _, branch = route(project)
+    t4 = gitops.branch_name(project.project, "T-0004")
+    assert f"T-0004 (scientist-H1) was started before T-0003 was accepted: merge " in out or "was started before" in out
+    assert f"the mainline and the route's branch {branch} into {t4}" in out

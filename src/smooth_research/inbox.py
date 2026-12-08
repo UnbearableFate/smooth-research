@@ -19,6 +19,7 @@ older records scientist-T-0040) and "user".
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -607,8 +608,13 @@ class Rules:
                 if conflict:
                     from .tasks import merge_target, target_label
                     lab = target_label(merge_target(self.tx, t))  # what the acceptance merges into
-                    ask = (f"its researcher merges {lab} into the branch and delivers again, or open a small "
-                           "task to resolve it" if not public else f"{t['id']} did not merge: accept it again or return it")
+                    if not (t.get("merge_note") or "").startswith("merge conflict"):  # the target could not move: not the code's
+                        ask = (f"{t['id']} did not merge ({lab} could not move, as the note says): clear what the note "
+                               "names, then accept it again (rl task accept), or return it")
+                    else:
+                        ask = (f"its researcher merges {lab} into the branch and delivers again, or open a small "
+                               "task to resolve it" if not public else
+                               f"{t['id']} did not merge: accept it again or return it")
                 elif t["kind"] == "execute":
                     ask += "; check the raw artifacts the dispatch note does not cover"
                 self.add(type="merge-conflict" if conflict else "task-conclusion", to=to, subject=t["id"],
@@ -1496,9 +1502,15 @@ def revert_command(project, task: dict, m: str, made: bool | None) -> str:
         return f"{look} ({lab} held the delivery: no merge of it to revert)"
     parents = gitops.parents_of(project, m) or []
     if made and len(parents) == 2 and parents[0] == task.get("delivered_commit"):
-        # on the target: the main checkout has the mainline, the route's worktree has its branch
-        return (f"git -C {gitops.branch_worktree(project, into)} revert -m 2 {m[:12]}" if into
-                else f"git revert -m 2 {m[:12]}")
+        if not into:  # the mainline: the main checkout
+            return f"git -C {shlex.quote(str(gitops.top(project)))} revert -m 2 {m[:12]}"
+        held = gitops.checked_out_known(project, into)  # a route's branch: where it is checked out, else a worktree for it
+        if held is None:
+            return f"{look} (git cannot say here where {into} is checked out: revert -m 2 {m[:12]} there)"
+        if held[0] is not None:
+            return f"git -C {shlex.quote(str(held[0]))} revert -m 2 {m[:12]}"
+        where = shlex.quote(str(gitops.branch_worktree(project, into)))
+        return f"git worktree add {where} {into} && git -C {where} revert -m 2 {m[:12]} (no worktree has {into} now)"
     return f"{look} (the records do not say whether the acceptance made {m[:12]}: look before reverting)"
 
 

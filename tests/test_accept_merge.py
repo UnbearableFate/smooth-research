@@ -176,9 +176,7 @@ def test_the_suggested_revert_keeps_the_targets_own_work(project, rl):
     with project.read() as tx:
         m = tx.require("T-0002")["merge_commit"]
     code, out, err = rl("task", "test", "T-0002", who=S)
-    from smooth_research import inbox
-    with project.read() as tx:
-        [item] = [i for i in inbox.for_recipient(tx, project.project.config, S) if i.type == "merge-failed"]
+    [item] = [i for i in flow.items(project, S) if i.type == "merge-failed"]
     route, _ = route_of(project)
     assert f"git -C {route} revert -m 2 {m[:12]}" in item.cmd  # on the target: the route's worktree has its branch
     git(route, "revert", "--no-edit", "-m", "2", m)
