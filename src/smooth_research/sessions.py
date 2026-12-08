@@ -815,7 +815,7 @@ def delivered(why: str) -> bool:
 def wake(store: Store, name: str, open_it: bool = True, closures: frozenset[str] = frozenset()) -> str:
     """Tell a session what waits on it that it was not told yet (the six cases of 3.2), opening it when it has no
     live session and something waits on it (open_it). One line for the command's output; never raises."""
-    with handoff():
+    with handoff(), gitops.work_only():  # a handoff tells work: what only reports is not computed for it
         return _wake(store, name, open_it, closures)
 
 
@@ -891,7 +891,8 @@ def wake_all(store: Store, names: list[str], closures: list[inbox.Item] | None =
     seen = list(dict.fromkeys(n for n in names if n))
     seen.sort(key=lambda n: n == "coordinator")
     if seen:
-        gitops.warm(store)
+        with gitops.work_only():
+            gitops.warm(store)
     keys: dict[str, set[str]] = {}
     for item in closures or ():
         keys.setdefault(item.to, set()).add(item.key())

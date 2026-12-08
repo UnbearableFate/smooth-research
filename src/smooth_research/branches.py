@@ -12,7 +12,7 @@ are warmed."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import gitops
@@ -31,10 +31,10 @@ class Linked:
     prunable: str | None = None  # why git would prune it (its directory is gone)
 
 
-def linked(project) -> list[Linked]:
-    """The linked worktrees of the repository (the main checkout is left out): one listing per command (gitops'
-    answers are forgotten at the next one)."""
-    key = f"linked listing {gitops.top(project)}"
+def worktrees(project) -> list[Linked]:
+    """Every worktree of the repository, the main checkout first: one listing per command (gitops' answers are forgotten
+    at the next one)."""
+    key = f"worktree listing {gitops.top(project)}"
     if key in gitops._answered:
         return gitops._answered[key]
     out = gitops.git(gitops.top(project), "worktree", "list", "--porcelain", check=False)
@@ -42,21 +42,26 @@ def linked(project) -> list[Linked]:
     for block in out.split("\n\n"):
         cur: Linked | None = None
         for line in block.splitlines():
-            key2, _, value = line.partition(" ")
-            if key2 == "worktree":
+            word, _, value = line.partition(" ")
+            if word == "worktree":
                 cur = Linked(Path(value))
             elif cur is None:
                 continue
-            elif key2 == "HEAD":
+            elif word == "HEAD":
                 cur.head = value
-            elif key2 == "branch":
+            elif word == "branch":
                 cur.branch = value.removeprefix("refs/heads/")
-            elif key2 == "prunable":
+            elif word == "prunable":
                 cur.prunable = value or "gone"
         if cur is not None:
             found.append(cur)
-    gitops._answered[key] = found[1:]  # the first is the main checkout
-    return found[1:]
+    gitops._answered[key] = found
+    return found
+
+
+def linked(project) -> list[Linked]:
+    """The linked worktrees of the repository (the main checkout is left out)."""
+    return worktrees(project)[1:]
 
 
 @dataclass
@@ -84,7 +89,7 @@ def unsaved_head(project, head: str | None) -> str | None:
     return None if held.strip() else head
 
 
-def extras(project, owned: dict[str, str], task: dict | None = None) -> list[Extra]:
+def extras(project, owned: dict[str, str], task: dict | None = None, target: str | None = None) -> list[Extra]:
     """The linked worktrees that are neither a task's (owned: path -> task id, from the records) nor a staged source, and
     the local branches with commits the mainline does not have, other than rl's own names (sr/, sr-accept/). With a task:
     those that look like its own (inside its worktree, or built on its own commits: a sibling task shares the route's
@@ -100,7 +105,8 @@ def extras(project, owned: dict[str, str], task: dict | None = None) -> list[Ext
         except RLError:
             pass
         tip = gitops.rev(project, task.get("branch") or gitops.branch_name(project, task["id"]))
-        if tip and gitops.contains(project, tip, main) is not False:  # no commits of its own: nothing to be built on
+        start = gitops.target_tip(project, target)  # where its branch began: the route's (or the mainline's) tip
+        if tip and start and gitops.contains(project, tip, start) is not False:  # no commits of its own: nothing to be built on
             tip = None
 
     def built_on(head: str | None) -> bool:
@@ -130,12 +136,43 @@ def extras(project, owned: dict[str, str], task: dict | None = None) -> list[Ext
     return sorted(found, key=lambda e: (not e.mine, e.kind, e.name))
 
 
-def nested(found: list[Extra], parent) -> list[Extra]:
-    """The worktrees among found that are inside a directory (git worktree remove of the parent would take them along:
-    an ignored directory is removed with what is in it), marked mine."""
+def nested(project, parent) -> list[Extra]:
+    """The worktrees inside a directory, whatever they are (a task's, a staged source, one on an rl branch): git worktree
+    remove of the parent would take them along, an ignored directory going with its contents. Marked mine."""
     where = Path(parent).resolve()
-    return [replace(e, mine=True) for e in found
-            if e.kind == "worktree" and where in Path(e.name).resolve().parents]
+    return [Extra("worktree", str(w.path), w.branch, w.head, True,
+                  unsaved=unsaved_head(project, w.head) if w.branch is None else None)
+            for w in linked(project) if not w.prunable and where in w.path.resolve().parents]
+
+
+def nested_known(project, parent) -> list[Extra] | None:
+    """nested for a reader under the records' lock (probe)."""
+    def ask():
+        try:
+            return nested(project, parent)
+        except Exception:  # noqa: BLE001 -- a report-only line is left out, never an error
+            return None
+    return gitops.probe(f"nested {parent}", ask)
+
+
+def unsaved_in(project, tid: str) -> str | None:
+    """The commit a task's worktree is detached at, when no branch has it."""
+    try:
+        if gitops.checked_out_branch(project, tid) is not None:
+            return None
+        return unsaved_head(project, gitops.head(project, tid))
+    except RLError:
+        return None
+
+
+def unsaved_known(project, tid: str) -> str | None:
+    """unsaved_in for a reader under the records' lock (probe)."""
+    def ask():
+        try:
+            return unsaved_in(project, tid)
+        except Exception:  # noqa: BLE001
+            return None
+    return gitops.probe(f"unsaved {tid}", ask)
 
 
 def extra_lines(project, found: list[Extra], task: dict | None = None, limit: int | None = SHOWN) -> list[str]:
@@ -144,6 +181,12 @@ def extra_lines(project, found: list[Extra], task: dict | None = None, limit: in
     if not found:
         return []
     where = gitops.worktree_path(project, task["id"]) if task else None
+    if where is not None:  # (a merge command goes where the task's branch is checked out)
+        try:
+            if gitops.checked_out_branch(project, task["id"]) != (task.get("branch") or gitops.branch_name(project, task["id"])):
+                where = None
+        except RLError:
+            where = None
     lines = []
     for e in found[:limit]:
         who = "this task's" if e.mine else "elsewhere in the repository (may belong to another session: your call)"
@@ -220,7 +263,7 @@ def facts(project, branch: str, target: str | None) -> Facts:
             log = gitops.git(root, "log", "--format=%H %s", f"{f.target_tip}..{f.tip}", check=False).splitlines()
             f.all_ahead = [x.split(" ", 1)[0] for x in log]
             f.ahead = [(x.split(" ", 1)[0], x.split(" ", 1)[1] if " " in x else "") for x in log[:SHOWN]]
-    f.held_by = next((w.path for w in linked(project) if w.branch == branch and w.path.is_dir()), None)
+    f.held_by = next((w.path for w in worktrees(project) if w.branch == branch and w.path.is_dir()), None)  # the main one too
     name = effective or main
     for remote in sync_remotes(project):
         there = known.get(f"refs/remotes/{remote}/{branch}")
@@ -262,10 +305,11 @@ def deletion_lines(branch: str, target_label: str, f: Facts, run_ids: list[str] 
         if pushed:
             out.append(f"and on {remote}: git push {lease}{remote} --delete {branch} (it deletes only while {remote} still "
                        f"has the branch at {(there or '')[:12]}, which its kept branch holds as last fetched)")
-        else:
+        else:  # no command: the tip there is held by no kept branch, and deleting the branch would lose it
             out.append(f"and on {remote}: its {branch} ({(there or '')[:12]}) is not held by {remote}'s {target_label} as "
-                       f"last fetched: push {target_label} first (rl compute sync in its worktree), or fetch to see what "
-                       f"{remote} has, then git push {lease}{remote} --delete {branch}")
+                       "last fetched, so it is not deleted here: if that commit is yours, push "
+                       f"{target_label} (rl compute sync in its worktree) or merge the commit into a branch kept there; "
+                       "if it is another's, leave it; then ask again (rl doctor)")
     return out
 
 
@@ -290,17 +334,6 @@ def facts_known(project, branch: str, target: str | None) -> Facts | None:
         except Exception:  # noqa: BLE001 -- the report-only to-do line is left out, never an error
             return None
     return gitops.probe(f"branch-facts {branch} {target}", ask)
-
-
-def extras_known(project, owned: dict[str, str]) -> list[Extra] | None:
-    """extras (for no task in particular) for a reader under the lock, as facts_known: asked once, whatever the number of
-    finished tasks that want to know what is inside their worktree."""
-    def ask():
-        try:
-            return extras(project, owned, None)
-        except Exception:  # noqa: BLE001
-            return None
-    return gitops.probe("extras", ask)
 
 
 def merged_branches(project) -> list[str]:

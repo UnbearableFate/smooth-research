@@ -413,10 +413,11 @@ def beat(store: Store) -> dict:
     stopped: set[str] = set()
     gitops.new_epoch()  # what git says of branches and worktrees is asked again every beat
     if herdr.problem() is None:
-        gitops.warm(store)
-        with store.read() as tx:
-            items = inbox.all_items(tx, config)
-            opened = [s for s in tx.all("Session") if s["status"] == "open"]
+        with gitops.work_only():  # a beat tells work: the listings of ended tasks are not asked every few seconds
+            gitops.warm(store)
+            with store.read() as tx:
+                items = inbox.all_items(tx, config)
+                opened = [s for s in tx.all("Session") if s["status"] == "open"]
         for it in inbox.work(items):  # what only reports is not typed (2.5)
             if it.to != "user":
                 by_to.setdefault(it.to, []).append(it)

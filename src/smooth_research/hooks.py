@@ -14,6 +14,7 @@ A hook never refuses the agent anything and never fails: whatever goes wrong, it
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -148,14 +149,15 @@ def _untold(event: dict, work_only: bool = True, deadline: float | None = None):
     project = find_project(start=cwd)
     store = Store(project, name)
     deadline = deadline if deadline is not None else time.monotonic() + HOOK_BUDGET_S
-    gitops.warm(store, deadline=deadline)
-    with store.read(timeout=_left(deadline)) as tx:
-        s = sessions.open_record(tx, name)
-        if s is None or os.environ.get(ENV_SESSION_INSTANCE) not in (None, s["id"]):
-            return None
-        if sessions.tree_is_closing(project, s):
-            return None
-        items = sessions.untold(tx, project.config, name, s, work_only)
+    with gitops.work_only() if work_only else contextlib.nullcontext():  # (what only reports is not told here)
+        gitops.warm(store, deadline=deadline)
+        with store.read(timeout=_left(deadline)) as tx:
+            s = sessions.open_record(tx, name)
+            if s is None or os.environ.get(ENV_SESSION_INSTANCE) not in (None, s["id"]):
+                return None
+            if sessions.tree_is_closing(project, s):
+                return None
+            items = sessions.untold(tx, project.config, name, s, work_only)
     return store, s, items
 
 

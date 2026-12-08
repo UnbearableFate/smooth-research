@@ -1301,8 +1301,9 @@ def _leftover_warnings(store: Store, tid: str, children: bool = False) -> list[s
             task = tx.require(tid, "Task")
             owned = _owned(tx, store.project)
             kids = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")] if children else []
+            target = merge_target(tx, task)
         with gitops.within(time.monotonic() + GUIDANCE_SECONDS):
-            found = branches.extras(store.project, owned, task)
+            found = branches.extras(store.project, owned, task, target)
             return _kids_left(store, kids) + branches.extra_lines(store.project, found, task)
     except Exception:  # noqa: BLE001 -- guidance after the work is done never fails the command
         return []
@@ -1322,6 +1323,9 @@ def worktree_hint(store: Store, tid: str) -> list[str]:
 
 
 def _worktree_hint(store: Store, tid: str) -> list[str]:
+    # what the check of its merge needs of git is asked outside the records' lock first (the deferred read), so the read
+    # below starts none
+    gitops.warm(store, scan=lambda tx: cleanup_waits(tx, store.project, tx.require(tid, "Task")))
     try:
         with store.read() as tx:
             task = tx.require(tid, "Task")
@@ -1331,7 +1335,6 @@ def _worktree_hint(store: Store, tid: str) -> list[str]:
             here = path.is_dir()
             waits = cleanup_waits(tx, store.project, task) if here else []
             read_here, maybe = _results_in(tx, store.project, task, path) if here else ([], [])
-            owned = _owned(tx, store.project)
             target = ended_target(tx, task)
             kids = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")] if task["kind"] == "hypothesis" else []
     except RLError:
@@ -1339,10 +1342,8 @@ def _worktree_hint(store: Store, tid: str) -> list[str]:
     branch = task.get("branch") or gitops.branch_name(store.project, tid)
     try:  # git, outside the records' lock; what it cannot say is left out
         f = branches.facts(store.project, branch, target)
-        inside = branches.nested(branches.extras(store.project, owned, None), path) if here else []
-        unsaved = None
-        if here and gitops.checked_out_branch(store.project, tid) is None:  # detached: its commit may be kept by nothing
-            unsaved = branches.unsaved_head(store.project, gitops.head(store.project, tid))
+        inside = branches.nested(store.project, path) if here else []  # (by path, from the whole inventory)
+        unsaved = branches.unsaved_in(store.project, tid) if here else None  # detached: its commit may be kept by nothing
     except RLError:
         f, inside, unsaved = None, [], None
     with store.read() as tx:

@@ -123,6 +123,7 @@ class Rules:
     def __init__(self, tx: Tx, config: dict | None = None):
         self.tx = tx
         self.config = config or {}
+        self.reports = gitops.REPORTS.get()  # False: only the work (gitops.work_only)
         self.tasks = tx.all("Task")
         self.by_id = {t["id"]: t for t in self.tasks}
         self.tickets = tx.all("Ticket")  # in id order, as reviews.latest_round reads them
@@ -516,9 +517,8 @@ class Rules:
         listed (DELIVERY). The commands that delete its branch, locally and on the remote, come with it where git has
         said the merge target holds it."""
         from . import branches, gitops
-        from .tasks import (_holder_note, _owned, _results_in, branch_lines, cleanup_waits, decider, ended_target,
-                            removal_text)
-        if self.project is None or not t.get("worktree"):
+        from .tasks import _holder_note, _results_in, branch_lines, cleanup_waits, decider, ended_target, removal_text
+        if self.project is None or not t.get("worktree") or not self.reports:
             return
         path = gitops.worktree_path(self.project, t["id"])
         if not path.is_dir() or cleanup_waits(self.tx, self.project, t):
@@ -531,14 +531,15 @@ class Rules:
             to = "coordinator"
         branch = t.get("branch") or gitops.branch_name(self.project, t["id"])
         facts = branches.facts_known(self.project, branch, ended_target(self.tx, t))
-        found = branches.extras_known(self.project, _owned(self.tx, self.project, self.tasks))  # asked once for all tasks
-        nested = branches.nested(found or [], path)  # inside it: removing this one takes them along
+        nested = branches.nested_known(self.project, path) or []  # inside it: removing this one takes them along
+        unsaved = branches.unsaved_known(self.project, t["id"])  # a detached commit no branch has
         what = "accepted" if t["state"] == "accepted" else "cancelled"
+        remove = [f"git worktree remove {e.name}" for e in nested] + [f"git worktree remove {path}"]  # (nested ones first)
         self.add(type="cleanup-worktree", to=to, subject=t["id"], ask=f"remove {t['id']}'s worktree if nothing in "
-                 "it is needed", cmd=f"git worktree remove {path}",
+                 "it is needed", cmd=" && ".join(remove),
                  since=self.accepted_at(t) if what == "accepted" else self.since([t["id"]]), frm="cli",
                  note=removal_text(t["id"], path, branch_lines(self.tx, self.project, t, facts), _holder_note(t),
-                                   branches.extra_lines(self.project, nested, t)))
+                                   branches.extra_lines(self.project, nested, t), unsaved))
 
     def accepted_at(self, t: dict) -> str:
         """When a task was accepted, by its task.accepted event (the last one: a task accepted again after an interrupted
@@ -1473,7 +1474,7 @@ def all_items(tx: Tx, config: dict) -> list[Item]:
     notice noted) have a new version: they are computed again, on demand."""
     key = None
     if not tx.writable and tx.project is not None:
-        key = (str(tx.project.root), tx.meta().get("data_version"), gitops.EPOCH[0])
+        key = (str(tx.project.root), tx.meta().get("data_version"), gitops.EPOCH[0], gitops.REPORTS.get())
         kept = _TODO.get(key)
         if kept is not None:
             return list(kept)

@@ -29,6 +29,18 @@ from .util import LOCK_HELD, RLError
 
 
 DEADLINE: contextvars.ContextVar = contextvars.ContextVar("git_deadline", default=None)
+REPORTS: contextvars.ContextVar = contextvars.ContextVar("reports_wanted", default=True)
+
+
+@contextlib.contextmanager
+def work_only():
+    """The to-do computation inside leaves out what only reports (the cleanup of ended tasks' worktrees and branches):
+    a handoff, a hook or a beat of the observer tells work, and must not spend its time, or git's, on a listing."""
+    token = REPORTS.set(False)
+    try:
+        yield
+    finally:
+        REPORTS.reset(token)
 
 
 @contextlib.contextmanager
