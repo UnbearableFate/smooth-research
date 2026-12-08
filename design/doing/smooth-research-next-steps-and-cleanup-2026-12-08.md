@@ -1,6 +1,6 @@
-# Smooth Research：关键命令之后给下一步；分支、工作树和实验产物谁开谁收
+# Smooth Research：关键命令之后给下一步；逐级合并；分支、工作树和实验产物谁开谁收
 
-2026-12-08 · 建议方案，代码未动 · 基线：分支 `big-change/1201` 的 HEAD `8f83fb8`（记录格式 12，dist 构建 `2a0cc260b81831a8`，版本号 0.9.0）
+2026-12-08 · 第二版，代码未动 · 基线：分支 `big-change/1201` 的 HEAD `8f83fb8`（记录格式 12，dist 构建 `2a0cc260b81831a8`，版本号 0.9.0）
 
 用户 12-08 提出两点：
 
@@ -9,15 +9,27 @@
    1. 每个角色负责自己那部分的分支和工作树。研究员交付时只剩自己的一个分支和工作树，自己子代理的分支由它合并、清理；科学家和协调者在发出去的任务完成后，合并并清理分出去的分支和工作树。
    2. 每种生成产物的代码都配套删除产物的代码。怎么调用、给什么参数，由科学家决定。通常只保留统计数据和关键日志，删掉后续用不到的 checkpoint。
 
-第 1 节是读当前代码得到的现状，第 2 到第 4 节是建议，第 7 节是要用户定的事。按 AGENTS.md 第 4 条，本文是事前的参考，实现时按实际情况调整，改完再回写本文。
+**第二版改了什么。** 第一版（`750dbcf`）末尾留了六项待定，用户 12-08 都给了答复（第 7 节）。第一版建议保留“交付直接并入主线”、不删远端分支；用户定为：子任务并入上一级的分支，远端分支也删。所以第 3 节重写，并加了第 3.2 节。第 7 节第 3 项是用户问我的建议，写在 4.3，还要用户确认。
+
+**怎么读。** 第 1 节是读当前代码得到的现状，第 2 到第 4 节是方案。按 AGENTS.md 第 4 条，本文是事前的参考，实现时按实际情况调整，改完再回写本文。
 
 ## 结论
 
-- **改动一：关键命令之后给下一步。** 现在的角色卡全是做法，每次开会话、每次压缩之后都整段重读；命令之间又有几处断开（导入结果之后、写完证据之后、评审答完之后都没有下一步）。建议加一个从记录现算“这个任务下一步做什么”的函数，关键命令的输出和 pack 用同一个函数：命令之后打印当前这一步的确切命令（ID 填好），pack 开头放一块 “Next”。卡上的核心流程缩成骨架。科学家卡约从 5,000 缩到 4,200 字符，研究员卡约从 3,540 缩到 3,060。不改记录格式。
-- **改动二：分支和工作树谁开谁收。** rl 替发出任务的一方建分支和工作树，任务结束后由这一方（就是现在的验收者）删工作树和分支；会话给自己的子代理另开的分支和工作树，由这个会话在交付前并回、删掉。rl 仍然不自己删，只在交付前的测试、交付、验收、取消时打印命令，列出还留着的。分支不再保留。不改记录格式。
-- **改动三：生成产物的代码配删除代码，由科学家定怎么调。** 实验 manifest 加一个 `cleanup`，写调用删除代码的命令和参数，随设计封存、经设计评审。执行者导入每次尝试的结果之后，按导入输出里填好的命令调用，再用新命令 `rl run cleanup --record` 记下来。记录格式升到 13（新字段可选，迁移只改格式号）。
+- **改动一：关键命令之后给下一步。**
+  - 现状：角色卡全是做法，每次开会话、每次压缩之后都整段重读；命令之间又有几处断开，比如导入结果之后、写完证据之后、评审答完之后，都没有下一步。
+  - 做法：加一个函数，从记录现算“这个任务下一步做什么”。关键命令的输出和 pack 用同一个函数：命令之后打印当前这一步的确切命令（ID 填好），pack 开头放一块 “Next”。
+  - 卡上的核心流程缩成骨架：科学家卡约从 5,000 缩到 4,300 字符，研究员卡约从 3,540 缩到 3,100。
+  - 不改记录格式。
+- **改动二：逐级合并；分支和工作树谁开谁收。**
+  - 合并走向：子任务验收时并入上一级任务的分支。研究员的任务和科学家自己的准备任务并入路线（假设任务）的分支；路线被验收时，整条并入主线。没有上一级的任务（假设任务、协调者的公共准备任务）照旧并入主线。任务的分支从上一级的分支开。
+  - 谁开谁收：分支和工作树由发出任务的一方（即验收者）在验收或取消后删除，远端的任务分支也删；子代理的分支由开它的会话在交付前并回、删掉。
+  - rl 仍然不自己删，只打印命令、列出剩下的。
+- **改动三：生成产物的代码配删除代码，由科学家定怎么调。** 实验 manifest 加 `cleanup`，里面是调用删除代码的命令和参数，随设计封存，经设计评审。
+  - 执行者在导入每次尝试的结果之后调 `command`，用 `rl run cleanup --record` 记下来。
+  - 要留给后面用的 checkpoint 写在 `keep` 里；路线结束时，由科学家按 `release` 放掉。
+- **记录格式升到 13。** 任务记下自己并进了哪个分支（`merge_into`），尝试记下清理（`cleanups`）。两个字段都可选，迁移只改格式号。
 
-研究数据库、实验封存、独立评审、运行核账、合并方式（交付直接并入主线）都不变。三处改动都只是引导和记录：不拒绝任何操作，不加会叫醒会话的条目。
+研究数据库、实验封存、独立评审、运行核账都不变。三处改动都只是引导和记录：不拒绝任何操作，不加会叫醒会话的条目。
 
 ## 1. 现状（读当前代码得出）
 
@@ -83,9 +95,10 @@
     - `_after_accept`：前置任务刚被接受的后继任务。
   - 每个任务都从主线开分支；子任务不从假设任务的分支开。
   - 科学家的会话目录是假设任务的工作树（`sessions.py:214-242`）。它在子任务的工作树里写实验设计，派发后研究员在同一个工作树里干活。
-- **合并。** 验收用 `merge_candidate`（`gitops.py:325-345`）把交付提交和主线合成一个合并提交，再用 `move_mainline` 快进主线。工作树还停在交付提交上时，`follow`（`gitops.py:386-391`）把任务分支快进到合并提交。
+- **合并。** 验收用 `merge_candidate`（`gitops.py:325-345`）把交付提交和主线合成一个合并提交，再用 `move_mainline`（`gitops.py:394-411`）在主 checkout 里快进主线。工作树还停在交付提交上时，`follow`（`gitops.py:386-391`）把任务分支快进到合并提交。
   - 所有交付都直接并入主线。
-  - 科学家从不把研究员的分支并进自己的分支，它在验收后把主线并进自己的分支，才看到这些工作。
+  - 科学家从不把研究员的分支并进自己的分支，它在验收后把主线并进自己的分支，才看到这些工作（`pack.py:614`）。
+  - 测试记录里存着当时主线的末端（`tasks.py:504`、`537`）。合并检查（`merge_state`，`tasks.py:885`）把“后来真的当过主线末端、又包含合并提交”的那些结果也算进去。
 - **谁验收。** 由 `decider()`（`tasks.py:942`）决定：
   - 公共 prep 任务：协调者；
   - 科学家建的 execute、prep 任务：科学家；
@@ -141,13 +154,13 @@
 - 防过实际损失的规则；
 - 核心流程的骨架：一句话说出几个步骤的名字。
 
-每一步的确切命令和参数，由前一步的命令打印出来，ID 已经填好。重开会话或压缩之后，pack 的 “Next” 块说明现在走到哪一步，代理不用回头重读整段流程。
+每一步的确切命令和参数，由前一步的命令打印出来，ID 已经填好。重开会话或压缩之后，pack 的 “Next” 块说明现在走到哪一步，代理不用回头重读整段流程（用户 12-08 同意，第 7 节第 6 项）。
 
 - **一个函数，两处用。** 新模块 `progress.py` 里写一个函数 `next_steps(tx, project, task, role)`，从任务的记录算出下一步。关键命令的输出和 pack 都调用它，两处说的一定一样。
   - 只算自己手上的活。交接仍是收件箱条目（交付待查、作业结束、评审结论），`next_steps` 跳过已经是条目的事，不说第二遍。
   - 一次最多 3 行，约 400 字符。每行是一条能直接运行的命令，参数用记录里的值填好，填不了的留 `<…>`，后面跟半句为什么。
   - 调用者不是这个任务的持有者时（比如科学家替研究员导入结果），不打印这一块。
-- **已有的 `next` 行不动。** 合并主线、排程表、extend-route、工作树这些行照旧，新行接在后面。
+- **已有的 `next` 行不动。** 合并、排程表、extend-route、工作树这些行照旧，新行接在后面。
 - **pack 的 Next 块**（KEEP，不裁），只给研究员和科学家。协调者的排程表本来就是它的 Next；评审和顾问的 pack 本身就是这一次的活。
 
 `next_steps` 的算法：
@@ -158,8 +171,8 @@
   3. 结束了、结果没导入的尝试（不是条目时）：`rl run import-result --attempt ATT-x --request-id <unique> --manifest @<运行目录>/manifest.json`，运行目录取自尝试登记时 rl 安排的位置。
   4. 导入了、还没记清理的尝试（改动三）：清理命令。
   5. 没有证据：`rl evidence add --task T-x --summary .. --level .. --results <这个任务可用的 RES>`。
-  6. HEAD 上没有通过的测试：提交、合并主线、`rl task test T-x`。
-  7. 以上都做完：`rl task deliver T-x --conclusion .. --limitations ..`，前面附上任务之外的分支和工作树（改动二）。
+  6. HEAD 上没有通过的测试：提交，把合并目标并进来（3.2），再 `rl task test T-x`。
+  7. 以上都做完：`rl task deliver T-x --conclusion .. --limitations ..`，前面附上任务之外的分支和工作树（3.3）。
 - **prep 任务**：HEAD 上的完成检查没通过时，`rl task test T-x`；通过了，`rl task deliver T-x`。
 - **科学家的假设任务**，看路线上第一个没定的 stage S：
   - S 上还没有实验或任务：`rl experiment add --title .. --question .. --hypotheses S`，或 `rl task create --kind prep ..`。
@@ -170,7 +183,11 @@
     4. 评审通过后 `rl task dispatch T-y --note ".."`。
   - S 的任务都结束了、S 还没有判定：`rl decide --kind verdict --targets S --status .. --rationale .. --supports|--challenges <S 的证据>`，证据 ID 列出来。
   - 所有 stage 都定了、路线还没有判定：现有的 `IDLE_NEXT`。
-  - 路线的判定已经定稿：先给改动二的“名下还在的工作树和分支”，然后 `rl task deliver T-x --conclusion ".."`。
+  - 路线的判定已经定稿，按顺序给出：
+    1. 留了文件、还没 release 的尝试（4.3）；
+    2. 名下还在的工作树和分支（3.4）；
+    3. 路线分支不含主线末端时，先把主线并进来（3.2）；
+    4. 最后 `rl task deliver T-x --conclusion ".."`。
 
 ### 2.2 关键命令和之后打印的内容
 
@@ -180,17 +197,17 @@
 | 研究员 | `rl run register` | 怎么启动、怎么记开跑（现在在 `summary` 里，移到 `next`）；远端给 `rl compute steps` |
 | 研究员 | `rl run record --state ended` | 导入命令，manifest 路径填好（执行器报的结束由 `rl run ended` 记，研究员看到的是作业结束的条目，条目本来就给导入命令） |
 | 研究员 | `rl run import-result` | 清理命令（改动三）；还有没导入的尝试就列出来，否则写证据 |
-| 研究员 | `rl evidence add` | 提交、合并主线、`rl task test` |
+| 研究员 | `rl evidence add` | 提交、合并目标并进来、`rl task test` |
 | 研究员 | `rl task test`（通过） | 任务之外的分支和工作树（改动二）；`rl task deliver` |
 | 研究员 | `rl task deliver` | 没记清理的尝试（改动三）；任务之外的分支和工作树；“科学家会收到，你可以结束回合” |
 | 科学家 | `rl experiment add` | 建 execute 任务的命令 |
-| 科学家 | `rl task create --kind execute` | 在它的工作树里写代码、manifest（含 `cleanup`）和语义测试，然后 `rl experiment set` |
+| 科学家 | `rl task create --kind execute` | 在它的工作树里写代码、manifest（含 `cleanup`）和语义测试，然后 `rl experiment set`；路线分支不含主线末端时的提醒（3.2） |
 | 科学家 | `rl experiment set` | 设计提交上 `rl task test`，然后 `rl review request` |
 | 科学家 | `rl task test`（设计提交，通过） | `rl review request T-y` |
 | 科学家 | `rl task dispatch` | 设计里没有 `cleanup` 时提醒一句（改动三）；“研究员会收到，你可以结束回合” |
-| 科学家 | `rl task accept`（子任务） | 没清理的尝试（改动三）；工作树和分支的删除命令（改动二）；这个 stage 的下一步 |
+| 科学家 | `rl task accept`（子任务） | 并进了路线分支；没清理的尝试（改动三）；工作树和分支的删除命令（改动二）；这个 stage 的下一步 |
 | 科学家 | `rl task cancel` | 工作树和分支（改动二） |
-| 科学家 | `rl decide --final`（路线的判定） | 名下还在的工作树和分支（改动二）；`rl task deliver` |
+| 科学家 | `rl decide --final`（路线的判定） | 2.1 的四项 |
 | 协调者 | `rl task create --kind hypothesis` | `rl task release T-x` |
 | 协调者 | `rl task accept`（假设任务） | 排程表（已有）；路线的工作树和分支，等科学家的会话关了再删（改动二） |
 | 评审 | `rl review answer` | “作者会收到”；还有别的条目就说有几条，没有就说可以结束回合 |
@@ -202,18 +219,18 @@
 
 | 卡 | 段落 | 现长 | 之后 | 去处 |
 | --- | --- | ---: | ---: | --- |
-| 科学家 | 第 2 步（开任务、选谁做、prep 和实验的命令） | 1,192 | 约 700 | 留“选谁做”的判断，加产物删除代码一句（改动三）；命令和参数交给 2.2 的输出 |
-| 科学家 | 第 3 步（交付） | 493 | 约 300 | 条目本来就给命令；关于原始产物的一句由改动三替换；加一句收工作树和分支 |
-| 科学家 | 第 5、6 步（判定、交付） | 329 | 约 150 | 命令由前一步的输出给 |
-| 研究员 | 执行任务第 1–5 步 | 1,362 | 约 800 | 留防过损失的几条规则（先提交再登记、`--minutes` 只用于提醒、执行器报的结束不再记、说不清跑了什么的结果不算证据），命令交给输出；加清理一句、子代理一句 |
+| 科学家 | 第 2 步（开任务、选谁做、prep 和实验的命令） | 1,192 | 约 680 | 留“选谁做”的判断，加产物删除代码一句（改动三）；命令和参数交给 2.2 的输出 |
+| 科学家 | 第 3 步（交付） | 493 | 约 340 | 条目本来就给命令；关于原始产物的一句由改动三替换；加一句验收并进路线分支、收工作树和分支 |
+| 科学家 | 第 5、6 步（判定、交付） | 329 | 约 220 | 命令由前一步的输出给；加一句路线由协调者验收并入主线 |
+| 研究员 | 执行任务第 1–5 步和准备任务一段 | 1,551 | 约 960 | 留防过损失的几条规则（先提交再登记、`--minutes` 只用于提醒、执行器报的结束不再记、说不清跑了什么的结果不算证据），命令交给输出；加清理一句、子代理一句 |
 | 协调者 | Scheduling 段 | 391 | 约 150 | 排程表的行给命令 |
 
 估计：
-- 科学家卡约从 5,000 缩到 4,200；
-- 研究员卡约从 3,540 缩到 3,060（含新加的 `subagents` When 行）；
+- 科学家卡约从 5,000 缩到 4,300；
+- 研究员卡约从 3,540 缩到 3,100（含新加的 `subagents` When 行）；
 - 协调者卡约从 3,084 缩到 2,850。
 
-附录是科学家卡和研究员卡的草稿，按草稿实测。英文约 4 个字符一个 token：科学家每次回复少读约 200 个 token，研究员约 120 个。
+附录是科学家卡和研究员卡的草稿，按草稿实测。英文约 4 个字符一个 token：科学家每次回复少读约 175 个 token，研究员约 110 个。
 
 ### 2.4 guide 在情况出现时点名
 
@@ -225,7 +242,7 @@
 | `remote-runs` | `rl run register --resource R`，R 是远端资源时 |
 | `stages` | stage 的判定以 challenged 定稿时 |
 | `budget` | 协调者的 usage-line 条目 |
-| `subagents` | 科学家 `rl task create --kind prep` 时（研究员靠 When 行；交付前没收掉的，`rl task test` 和交付会列出来，见 3.2） |
+| `subagents` | 科学家 `rl task create --kind prep` 时（研究员靠 When 行；交付前没收掉的，`rl task test` 和交付会列出来，见 3.3） |
 
 `artifacts` 由改动三的导入输出取代，只留给没有 `cleanup` 的旧设计。`ask-advisor`、`tree-edits`、`tree-inplace`、`blockers`、`plugin-problem` 只在对话里或代理自己判断时才知道，继续放在 When 行上。
 
@@ -260,85 +277,165 @@
   - 卡上写过却被跳过的步骤：11-30 卡上加过一句验收后清理工作树，12-07 又删了；原始产物的处置也是一例。
 - **更短的做法：** 这件事本身就是把卡上的字挪到用到的那一刻。新加的只有一个函数和 pack 的一块。
 
-## 3. 改动二：分支和工作树，谁开谁收
+## 3. 改动二：逐级合并；分支和工作树谁开谁收
 
 ### 3.1 规则
 
-- **任务的分支和工作树，由发出任务的一方收。** rl 在建任务、放行、认领、派发时，替发出任务的一方建分支和工作树：
-  - 协调者放行的：假设任务、公共 prep 任务；
-  - 科学家建的：execute 任务、它自己的 prep 任务。
+- **子任务进入上一级的分支**（用户 12-08）。层级是：子代理的分支 → 任务的分支 → 路线（假设任务）的分支 → 主线。没有上一级的任务直接并入主线。
+- **谁开谁收。** rl 在建任务、放行、认领、派发时，替发出任务的一方建分支和工作树：
+  - 协调者放行的：假设任务、公共准备任务；
+  - 科学家建的：execute 任务、它自己的准备任务。
 
-  任务结束后由发出的一方收，也就是现在的验收者 `decider()`。先验收：`rl task accept` 并入主线，这一步不变。再删工作树和分支。取消的任务由取消的一方收。
-- **子代理的分支和工作树，由开它的会话收。** 会话给自己的子代理另开的分支和工作树，由这个会话在交付前并回任务分支、删掉。交付时，这个任务只剩自己的一个分支和一个工作树。
+  任务结束后由这一方收：验收时并入上一级（`rl task accept`），然后删工作树和分支，本地和远端都删。取消的任务由取消的一方收。会话给自己的子代理另开的分支和工作树，由这个会话在交付前并回任务分支、删掉；交付时，这个任务只剩自己的一个分支和一个工作树。
 - **rl 仍然不自己删。** 11-30 设计 2.2 的理由不变：有没有会话或后台进程还在用、子模块里有没有只在本地的历史、被忽略的已登记结果有没有副本，验收者看得到，rl 看不到。rl 在该收的时候打印确切的命令，并列出还留着的。
 
-“合并”按现在的意思理解：并入主线，也就是验收。不改成子任务先并进假设任务的分支（待确认 1）。
+### 3.2 合并走向：并入上一级的分支
 
-### 3.2 研究员（以及用子代理干活的科学家）
+**合并目标。** 每个任务有一个合并目标：沿 `part_of` 往上，最近一个还没结束、有分支的上级任务的分支；没有这样的上级时就是主线。
+- 研究员的 execute、prep 任务，以及科学家自己的 prep 任务：路线的分支。
+- 假设任务、协调者的公共 prep 任务、旧记录里的 phase 和 tree 任务：主线。
+- 上级已经结束时（比如路线先交付、被验收了，名下还有任务）：再往上找，最后是主线。
 
-- **何时另开工作树。** 只有一个子代理时，照旧在任务的工作树里干活，不另开分支。要同时让几个子代理改代码时，可以给每个子代理一个自己的工作树：Claude 用 `isolation: worktree`，Codex 从任务分支 `git worktree add -b <名字> <路径>`。条件是交付前把它们的分支 `git merge` 进任务分支，再删掉它们的工作树和分支。
+**分支的起点。** 任务的分支从合并目标的末端开。现在一律从主线开（`gitops.make_worktree`）。
+- 上级分支不含主线末端时，`rl task create` 提醒科学家先把主线并进路线分支，新任务才有那些代码。这种情况多见于两种：升级前就开始的路线；路线依赖的公共 prep 任务刚并入主线。
+
+**验收。**
+- **合并提交**由交付提交和合并目标的末端合成。现在 `merge_candidate` 固定用主线。
+- **移动合并目标：**
+  - 目标是主线：同现在，在主 checkout 里快进（`move_mainline`）。
+  - 目标是上级任务的分支：在检出这个分支的工作树里 `git merge --ff-only`，科学家的工作树里马上就有子任务的代码。没有工作树检出它时，用 `git update-ref refs/heads/<分支> <新> <旧>`。
+  - 工作树里有未提交的改动挡住时，和现在主 checkout 拒绝一样，记为没合并，并说明是哪个工作树、怎么办（提交或暂存后再 `rl task accept`）。
+- **记下并进了哪个分支。** 任务的新字段 `Task.merge_into`；旧记录没有它，就是主线。
+- **合并检查**（merge-check、merge-failed）照旧，对象换成合并目标：
+  - 合并提交没有通过的测试时，验收者在子任务的工作树里检出合并目标的末端再测。
+  - 测试记录多记一项：当时合并目标的末端。现在记的是主线末端（`tasks.py:504`、`537`），旧记录照旧读。
+  - 撤回一次合并（`git revert -m 2`）也在合并目标上做。
+- **其余照旧。** 合并冲突退回交付者：“把 <合并目标> 并进你的分支，测试后再交付”。`follow` 把子任务分支快进到合并提交。
+
+**路线的验收。** 协调者验收假设任务时，整条路线的代码一次并入主线。假设任务没有测试命令，这一步没有合并检查；现在也没有，只是以前路线分支里只有文档。为了少出问题：
+- 科学家交付假设任务时，路线分支不含主线末端，就提示先把主线并进路线分支、解决冲突，再交付。研究员交付时得到的也是这条提示。
+- 协调者验收时主线又动了、合出冲突：照旧退回科学家。
+- 语义上的冲突没有专门的测试，会在之后从主线开的任务的测试里出现。
+
+**前置任务。**
+- 同一上级下的兄弟任务：前置任务一验收，后继任务的分支从上级分支开，就已经有它。现在 `_after_accept` 说的是“从主线开”。
+- 前置任务的合并目标不是后继任务的起点时（比如前置是公共 prep 任务，在主线；后继在路线分支下），提示改成“把 <前置任务的合并目标> 并进你的分支”。后继任务已经开工的，也给同样的提示。
+
+**用户要的效果和代价。**
+- 路线的代码在路线结束前不进主线，别的路线看不到它；科学家的工作树里能看到整条路线的代码。
+- 路线之间的集成推迟到路线结束：文本冲突在协调者验收时出现，语义问题没有专门的合并测试。
+- 一条路线跑得越久，路线分支离主线越远。路线要用主线上的新东西（比如公共 prep 任务）时，科学家把主线并进来。
+
+**要改的地方**（按模块列范围，实现时逐个核对）：
+- **gitops**：
+  - `make_worktree` 的起点；
+  - `merge_candidate`、`move_mainline` 加上合并目标；
+  - `fork_point` 改成和合并目标的分叉点。评审的差异、受保护范围的改动都从这里算；按主线算，会把上级分支里别的子任务的改动也算进来。
+- **tasks**：
+  - `_merge`、`_record_accept`：目标、`merge_into`、移动失败的说法；
+  - `merge_state`：“后来真的当过末端的提交”改按目标算；
+  - `test` 记下目标末端；
+  - `_after_accept` 里后继任务的起点；
+  - `claim`、`_deliver_work` 里的合并提示；
+  - `_deliver_scientist` 的 `outside-work-dir`：只看科学家自己的非合并提交，子任务带进来的改动不算；
+  - 冲突的说法。
+- **inbox**：merge-check、merge-failed、merge-conflict、prerequisites-accepted 的说法和步骤（`inbox.py:456-490`、`557`、`602`、`1478-1527`）。
+- **verify**（`rl task check`）：mainline 一行、受保护范围一行（`verify.py:49-62`、`225-238`）。
+- **pack**：
+  - 任务段写出合并目标（研究员卡草稿里的 “the pack names it”）；
+  - 等前置任务的一行（`pack.py:580`）：现在写“然后把主线并进来”“分支从主线开”；
+  - 交付物路径的一行（`pack.py:614`）：现在写“验收并合并主线之后，在你自己的 checkout 里”；并入路线分支后，验收完就在科学家的工作树里。
+- **refs**：“主线在它之后有 N 个提交”（`refs.py:189`）。
+- **文字**：cards、guides、workflow.md、`rl task create --help`（`cli.py:1197`）里“合并主线”的说法。
+- **不变**：协调者的 explanations 和 glossary 直接提交在主线（`research.py:1125-1139`）；候选分支 `sr-accept/…`；公共 prep 任务交付即验收。
+
+**进行中的项目。** 升级以后：
+- 已经并入主线的子任务不动；
+- 之后验收的子任务并入路线分支；
+- 之后新建的子任务从路线分支开。
+
+路线分支如果早于那些已并入主线的子任务，新任务会缺它们的代码。上面“分支的起点”里 `rl task create` 的提醒，就是为这种情况准备的。
+
+### 3.3 研究员（以及用子代理干活的科学家）
+
+- **何时另开工作树**（用户 12-08 同意，第 7 节第 5 项）。只有一个子代理时，照旧在任务的工作树里干活，不另开分支。要同时让几个子代理改代码时，可以给每个子代理一个自己的工作树：Claude 用 `isolation: worktree`，Codex 从任务分支 `git worktree add -b <名字> <路径>`。条件是交付前把它们的分支 `git merge` 进任务分支，再删掉它们的工作树和分支。
   - `rl guide subagents` 改成科学家和研究员共用，写上这一条；研究员卡因此多一行 When。
-  - 12-07 那句“Claude 不用 `isolation: worktree`”改掉（待确认 5）。
+  - 12-07 那句“Claude 不用 `isolation: worktree`”改掉。
 - **rl 列出任务之外的分支和工作树。** 在 `rl task test`（交付前最后一步）和 `rl task deliver` 的输出里列出，只警告，不拒绝，也不记旗标：
   - (a) rl 没建的 linked worktree：不是记录里的任务工作树，也不是 rl 的 staged source。
   - (b) 本地分支里，除了主线和 rl 自己的名字（`sr/…`、`sr-accept/…`），带着主线没有的提交的分支，一次 `git branch --no-merged <主线>` 就能取到。
   - 每项附上命令：并进来 `git -C <任务工作树> merge <分支>`；删掉 `git worktree remove <路径>`、`git branch -d <分支>`（并进任务分支以后，在任务工作树里 `-d` 能删）。
   - 能看出和这个任务有关的排在前面，标成“这个任务的”：工作树在这个任务的工作树里面，或者分支和这个任务分支共有主线之外的提交。其余标“仓库里别处的”，可能属于别的会话，由研究员自己判断。
   - 判断不依赖 Claude 把工作树放在哪里（本仓库那一例在调用者仓库顶层的 `.claude/worktrees/` 下）。
-- **为什么不记旗标。** 留下的分支和工作树，看磁盘和 git 就知道；验收者删工作树时 rl 会再查一次（3.3），`rl doctor` 也会列。再记一个旗标，防不了更多的损失（原则 4）。
+- **为什么不记旗标。** 留下的分支和工作树，看磁盘和 git 就知道；验收者删工作树时 rl 会再查一次（3.4），`rl doctor` 也会列。再记一个旗标，防不了更多的损失（原则 4）。
 
-### 3.3 科学家和协调者：验收或取消之后收掉
+### 3.4 科学家和协调者：验收或取消之后收掉
 
 - **验收。** `worktree_hint` 改两处：
-  1. 没有要等的事时，除了 `git worktree remove <path>`，再给删分支的命令（3.4），去掉“分支保留”。
-  2. 工作树里面还有别的工作树时（3.2 的 (a)），先列出它们，因为 `git worktree remove` 遇到它们会拒绝。
+  1. 没有要等的事时，除了 `git worktree remove <path>`，再给删分支的命令，本地和远端都给（3.5），去掉“分支保留”。
+  2. 工作树里面还有别的工作树时（3.3 的 (a)），先列出它们，因为 `git worktree remove` 遇到它们会拒绝。
 
   其余照旧：还有要等的事（合并补测、子任务、作业、结果）就先列出，等它们结束；从这个工作树读过的已登记结果照旧列出。
-- **协调者验收假设任务。** 同样的提示，多一句：等 `scientist-Hx` 的会话关了再删，因为它的会话目录就是这个工作树。验收本来就会关掉这个会话，或者给出关掉它的命令（`_after_accept` 的 `close`）。科学家名下还留着的子任务工作树和分支（见下面“科学家交付假设任务”）也一并列出：它们挡不住删假设任务的工作树，但说明科学家没收完，协调者可以替它收，也可以去问。
+- **协调者验收假设任务。** 同样的提示，多一句：等 `scientist-Hx` 的会话关了再删，因为它的会话目录就是这个工作树。验收本来就会关掉这个会话，或者给出关掉它的命令（`_after_accept` 的 `close`）。科学家名下还留着的子任务工作树和分支也一并列出：它们挡不住删路线的工作树，但说明科学家没收完，协调者可以替它收，也可以去问。
 - **取消。**
   - `rl task cancel` 的输出给同一段提示，前面多一句：等持有者的会话停下再删。
-  - 分支上有主线没有的提交时（取消的任务通常如此），提示列出这些提交（最多 5 个），删不删由取消的一方决定。
+  - 分支上有合并目标没有的提交时（取消的任务通常如此），提示列出这些提交，删不删由取消的一方决定（3.5）。
   - `cleanup_waits`、`cleanup-worktree` 条目和 `rl doctor` 都覆盖取消的任务。010-012 设计 5.3 说过“不扩展到取消的任务”，这里改掉：用户这次的规则覆盖所有发出去的任务。
-- **科学家交付假设任务。** `rl task deliver` 列出它名下（`part_of`）已经结束、工作树或分支还在的任务，附上命令（警告，不拒绝）。这样“交付时只剩自己的一个分支和工作树”对科学家也成立。`rl decide --final` 给路线定稿时，先提一次。
+- **科学家交付假设任务。** `rl task deliver` 给出 2.1 路线定稿后的前三项（`rl decide --final` 给路线定稿时先提一次）。都是警告，不拒绝。这样“交付时只剩自己的一个分支和工作树”对科学家也成立。
 - **收件箱。** `cleanup-worktree` 条目照旧只列出、不叫醒，内容同上，加上分支。
 
-### 3.4 删分支的命令
+### 3.5 删分支的命令（本地和远端）
 
-- **能删的时候。** 只在主线已经包含分支末端的提交时给删除命令。命令是 `git update-ref -d refs/heads/<分支> <提交>`：只有分支还停在 rl 刚核对过的那个提交上才删；之后又有了提交，命令就报错，什么也不丢。
-- **为什么不用 `git branch -d`。** 任务分支被 `rl compute sync` 推送过（带 `-u`）之后有了上游，`-d` 改按上游判断是否已合并。`follow()` 把本地分支快进到合并提交以后，上游就落后了，`-d` 会拒绝删一个主线已经包含的分支。
-- **不能删的时候。** 主线没有包含它（取消的任务，或者验收后分支上又有了提交）时，rl 不给删除命令，只列出那些提交。取消的一方决定要删，就自己写 `git branch -D`。
-- **远端。** origin 上的任务分支这次不删（待确认 4）。
-- **合并补测的重建步骤不再依赖分支。** 改成 `git worktree add --detach <path> <主线提交>`。现在的写法是先按分支建，再 detach。
+- **本地：能删的时候。** 只在合并目标已经包含分支末端的提交时给删除命令。命令是 `git update-ref -d refs/heads/<分支> <提交>`：只有分支还停在 rl 刚核对过的那个提交上才删；之后又有了提交，命令就报错，什么也不丢。
+- **为什么不用 `git branch -d`。** 任务分支被 `rl compute sync` 推送过（带 `-u`）之后有了上游，`-d` 改按上游判断是否已合并。`follow()` 把本地分支快进到合并提交以后，上游就落后了，`-d` 会拒绝删一个合并目标已经包含的分支。
+- **远端**（用户 12-08：删）。本地删除命令之后，如果 `rl compute sync` 推送的那个远端也有这个分支，接着给 `git push <远端> --delete <分支>`。
+  - 前提：远端上有一个留着的分支已经包含它，也就是合并目标在远端的那份。判断按上次推送或获取时的远端跟踪分支（`git branch -r --contains <提交>`）。
+  - 还不包含时，先提示推送合并目标（在它的工作树里 `rl compute sync`），再删。
+  - 理由：远端工作区的裸仓库 `fetch --prune` 远端的全部分支（`compute.py:869-878`），远端作业按提交取代码；提交只要还在远端的某个分支上，就取得到。
+- **不能删的时候。** 合并目标没有包含它时（取消的任务，或者验收后分支上又有了提交），rl 不给删除命令，只列出那些提交，最多 5 个。
+  - 这些提交上登记过运行的，再列出运行的编号：删掉分支，这些运行的代码就只剩记录里的提交号，迟早被 git 回收。
+  - 留不留由取消的一方定；要留就打个标签，要删就自己写 `git branch -D`。
+- **合并补测的重建步骤不再依赖分支。** 改成 `git worktree add --detach <path> <合并目标的末端>`。现在的写法是先按分支建，再 detach。
 
-### 3.5 rl doctor
+### 3.6 rl doctor
 
 “worktrees of accepted tasks still there” 扩成以下几项：
-- 已结束任务（验收的或取消的）还在的工作树和分支；
-- 3.2 的 (a)、(b)；
+- 已结束任务（验收的或取消的）还在的工作树和分支，本地分支和远端跟踪分支都算；
+- 3.3 的 (a)、(b)；
 - rl 名字之外、已经并进主线的分支（删了不丢提交）；
 - 目录已经不在、git 里还记着的工作树（prunable）。这一项只列出，并写明 `git worktree prune` 会清掉它们的记录，连同 `.git/worktrees/<名字>/modules/` 下的子模块仓库一起清掉（11-30 设计 2.1）。
 
 JSON 加 `kept_branches` 和 `extra_worktrees`。
 
-### 3.6 验收
+### 3.7 验收
 
+- **合并走向：**
+  - 研究员的任务验收后，路线分支（科学家的工作树）快进到合并提交，主线不动；路线验收后，主线才有这些代码。
+  - 科学家工作树里有未提交、又和合并冲突的改动：验收记为没合并，说明是哪个工作树。不冲突的未提交改动照样快进。
+  - 兄弟任务的前置关系：后继任务的分支从路线分支开，含前置任务的代码；前置是公共 prep 任务时，提示把主线并进来。
+  - 合并检查：子任务的合并提交没测过时，merge-check 的步骤是在子任务的工作树里检出路线分支的末端；测试记录记下目标末端；merge-failed 的撤回在路线分支上做。
+  - 评审：子任务设计评审的差异和受保护范围，从和路线分支的分叉点算，不含兄弟任务的改动。
+  - `outside-work-dir`：路线分支里有子任务的代码，不报；科学家自己在路线分支上改了代码，照报。
+  - 上级先结束：路线已被验收，名下还有一个任务，后来被验收时并入主线。
+  - 进行中的项目：格式 12 的项目升级后，已并入主线的子任务照旧；新子任务并入路线分支；路线分支缺主线末端时，`rl task create` 会提醒。
 - **子代理留下的。** 研究员用一个 `isolation` 工作树的子代理改代码：并回并删除之后，`rl task test` 和交付都不再列出；没删时会列出，路径和分支名都对，并标成“这个任务的”。
 - **doctor。** 像本仓库那样的 prunable 记录会出现在 `rl doctor` 里。
-- **删分支。**
+- **删分支：**
   - 分支被 `follow` 快进过、又带上游（测试里 `push -u` 到一个本地裸仓库）：打印的 `update-ref` 命令能删掉它。
   - 打印之后分支又提交了一次：命令失败，那次提交还在。
-- **取消。** 取消的任务有自己的提交：不给删除命令，列出这些提交。
+  - 远端：合并目标已推送时给出 `push --delete`，能删掉；没推送时先提示推送。
+- **取消。** 取消的任务有自己的提交、上面还登记过运行：不给删除命令，列出提交和运行。
 - **科学家交付。** 子任务的工作树还在时，科学家交付假设任务会列出它；删掉之后不再列。
 - **合并补测。** 工作树和分支都删了，按提示重建之后，`rl task test` 能跑。
-- **改已有的测试。** `tests/test_worktree_cleanup.py` 按新文字改；去掉“the branch stays”的断言，`tests/test_cards.py:122` 也要改。
+- **改已有的测试。** `tests/test_worktree_cleanup.py` 按新文字改；`tests/test_cards.py:122` 和所有断言“the branch stays”或“并入主线”的测试都要改。
 
 **原则 4。**
 - **防的损失：**
   - llm-opt 累计 30 个工作树，每个带一个 `.venv`，都在 NFS 上，用户只好手写规则（11-30 设计 009）；
   - 分支从来不删，本地和远端都只增不减；
   - 子代理留下的工作树和分支，本仓库就有一个。
-  - 研究员交付时只剩一个分支和工作树，是用户这次提出的要求。
-- **更短的做法：** rl 不删，只在交付前的测试、交付、验收、取消时给出 git 自己的命令，并列出剩下的。不加记录，不加旗标。
+- **用户的决定：** 合并走向和删远端分支由用户 12-08 决定。用户要的是路线的代码在路线结束前留在路线里，科学家在自己的工作树里看到整条路线。
+- **更短的做法：** rl 不删，只在交付前的测试、交付、验收、取消时给出 git 自己的命令，并列出剩下的。新记录只有 `merge_into` 一个字段，不加旗标。
 
 ## 4. 改动三：生成产物的代码配删除代码，科学家定怎么调
 
@@ -361,8 +458,9 @@ JSON 加 `kept_branches` 和 `extra_worktrees`。
 arms: [...]
 metrics: [dev_acc]
 cleanup:
-  command: python -m e1.clean --run "$SR_RUN_DIR" --arm "$SR_ARM" --keep-final-checkpoint-of w02
-  keep: w02 的最终 checkpoint，留给 stage H-0007 评测     # 可选：统计和关键日志之外还留什么、留给谁用
+  command: python -m e1.clean --run "$SR_RUN_DIR" --arm "$SR_ARM" --keep-final-checkpoint-of w02   # 导入后，执行者调
+  keep: w02 的最终 checkpoint，留给 stage H-0007 评测                                               # 可选：例外
+  release: python -m e1.clean --run "$SR_RUN_DIR"                                                   # 有 keep 时写：放掉留下的文件
 ```
 
 - **`command`。** 一条 shell 命令，在运行目录所在的机器上、在项目代码的目录里跑。rl 打印时先设好这几个环境变量：
@@ -370,58 +468,78 @@ cleanup:
   - `SR_ATTEMPT_ID`、`SR_ARM`、`SR_SEED`。
 
   打印出来的是一个子 shell：先 `export` 这些变量，再 `cd` 到代码目录，最后执行命令。用环境变量和结果 manifest 已有的 `$SR_ATTEMPT_ID`、`$SR_SPEC_DIGEST` 一致，不另造占位符语法。注意不能写成 `VAR=x cmd "$VAR"`：同一行里的 `$VAR` 会先展开成空。
-- **`keep`。** 只写例外，比如要留给后面哪个 stage 用的 checkpoint。统计和关键日志不用写。
+- **`keep`。** 只写例外：统计和关键日志之外还留什么、留给谁用。
+- **`release`。** 有 `keep` 时写：没有谁再用那些文件时，删掉它们的调用。通常是同一份删除代码，换参数。设计评审时，有 `keep` 却没有 `release`，算低级发现。
 - **简写。** `cleanup` 也可以只是一条字符串，就是 `command`。
 - **按臂不同。** 命令里用 `$SR_ARM`，交给删除代码自己分。
-- **解析。** `manifest.parse` 检查：`cleanup` 是字符串，或者是带字符串 `command` 的映射。它随设计封存、计入摘要（现在未知键已经是这样）；改它就是实验的一次新修订。
+- **解析。** `manifest.parse` 检查：`cleanup` 是字符串，或者是带字符串 `command` 的映射；`keep`、`release` 是字符串。它随设计封存、计入摘要（现在未知键已经是这样）；改它就是实验的一次新修订。
 - **没写 `cleanup` 的设计照旧可以派发。** `rl task dispatch` 的输出提醒一句：没有 cleanup，派发说明要写原始产物怎么处理。不拒绝，不记旗标。设计评审也会指出来。
 
-### 4.3 谁在什么时候调
+### 4.3 谁在什么时候调（用户 12-08 问的建议）
 
-- **默认由执行者在导入之后调。** 执行者是研究员，或者做试跑的科学家。每次尝试的结果导入之后：
+用户的倾向：执行者在导入后调，由科学家告诉他要留什么（checkpoint 等大文件留给后面用）；科学家验收后再调，会增加科学家的工作量。建议照这个方向，分三层：
+
+- **平常的删除：执行者在导入后调 `command`。**
+  - 执行者是研究员，或者做试跑的科学家。
   - `rl run import-result` 的 `next` 打印填好的命令和在哪里跑：本地就是本地；远端资源按它的连接方式包好，和 `rl compute steps --cleanup` 一样。
   - 失败的尝试，在导入部分结果或 `rl run handled` 之后同样调；还要从它的 checkpoint 接着跑时，等重试结束再调。
-- **想先看结果再删。** 科学家在派发说明里写“验收后再删”，执行者就不调。`rl task accept` 的输出列出还没清理的尝试和命令，由科学家自己调。默认选哪个，见待确认 3。
+- **科学家怎么告诉执行者留什么。**
+  - 设计时写进 manifest：用 `command` 的参数和 `keep`。它们随设计封存，评审看得到，执行者每次导入都拿到同一份。
+  - 派发时才想到要多留的，写在派发说明里。执行者照办，`--record` 时写实际跑的命令（4.4），记录如实。
+  - 科学家不用每次验收都去删。
+- **留下的大文件：路线结束时放。**
+  - 科学家交付假设任务时，rl 列出这条路线下留了文件、还没记 release 的尝试，以及填好的 `release` 命令。
+  - 科学家自己跑，或者交给子代理，然后记下来（`rl run cleanup ATT-x --release --record ..`）。
+  - 后面的路线还要用的，就不跑，在交付说明里写给谁用。
+  - `rl doctor` 列出路线已结束、留下的文件还没 release 的尝试。
+- **为什么这样分。** 科学家的工作量是：设计时多写一两个参数，每条路线结束时跑一组打印好的命令。其余删除都由执行者在导入后做，存储最早腾出来，也没有往返。让科学家验收后再调，工作量随尝试数增长，checkpoint 也要多留一段时间。
 - **导入之前不能调。** 导入时 rl 还要读运行目录里的 `manifest.json`、`end.observation.json` 和 `source_check.*`。删除代码默认也留下它们：文件小，而且是出处。
-- **staged source 放在产物之后清。** 在远端调删除代码，要用 staged 的那份代码。`compute.cleanup_hint` 和 `rl compute steps --cleanup` 判断一个 stage 能不能删时，用的是 `runs.settled`（`compute._done`，`compute.py:1266`）。对 manifest 里有 `cleanup` 的尝试，再加一个条件：它的清理已经记下（4.4）。
+- **staged source 放在产物之后清。** 在远端调删除代码，要用 staged 的那份代码。`compute.cleanup_hint` 和 `rl compute steps --cleanup` 判断一个 stage 能不能删时，用的是 `runs.settled`（`compute._done`，`compute.py:1266`）。对 manifest 里有 `cleanup` 的尝试，再加一个条件：它的 `command` 已经记下清理（4.4）。`release` 晚得多，不等它；那时代码可以从合并目标再 stage 一次。
 
 ### 4.4 记录：`rl run cleanup`
 
-- **打印。** `rl run cleanup ATT-x [ATT-y…]` 只读，打印每个尝试的命令（变量填好）、在哪里跑，以及 manifest 里的 `keep`。
-- **记录。** `rl run cleanup ATT-x --record --exit N [--log <文件>]` 记下谁、什么时候、跑了哪条命令、退出码，以及输出的最后几行，做法和 `rl task test --record` 记测试输出一样。
-  - 记在尝试的新字段 `cleanups` 上，是一个列表，同一次尝试可以清理多次；另写一条 `run.cleanup` 事件。
+- **打印。** `rl run cleanup ATT-x [ATT-y…] [--release]` 只读，打印每个尝试的命令（`command`，或者带 `--release` 时的 `release`）、变量填好、在哪里跑，以及 manifest 里的 `keep`。
+- **记录。** `rl run cleanup ATT-x --record --exit N [--release] [--ran "<实际跑的命令>"] [--log <文件>]`，记下：
+  - 谁、什么时候；
+  - 哪一种调用（`command`、`release`，或者跑的命令和这两种都不一样时记 `other`，并附上实际的命令）；
+  - 退出码；
+  - 输出的最后几行（和 `rl task test --record` 记测试输出的做法一样）。
+
+  记在尝试的新字段 `cleanups` 上，是一个列表，同一次尝试可以清理多次；另写一条 `run.cleanup` 事件。
 - **显示。**
-  - `rl task check` 和 `rl show RES-x` 在产物行旁写“已由 ATT-x 的清理处理”，带时间和退出码。
-  - `rl task deliver` 对 manifest 里有 `cleanup`、却没记清理的尝试给警告（不拒绝，不记旗标）；`rl task accept` 列出这些尝试和命令。
-- **记录格式升到 13。** 新字段是可选的，迁移只改格式号，和 11、12 一样；冻结 `tests/fixtures/projects/schema-13`。
-- **为什么要记（原则 1、4）。** 产物删了以后，结果记录里还写着“本地核对过，摘要是 …”。没有清理记录，后来读记录的人（科学家、评审、用户）分不清是有意删的还是丢了，`rl task check` 也会一直把删掉的地址当成还在。记下来，显示时才能如实说。不记的做法见待确认 2。
+  - `rl task check` 和 `rl show RES-x` 在产物行旁写“已由 ATT-x 的清理处理”，带时间、哪一种调用和退出码；留了文件的写 `keep` 的原文。
+  - `rl task deliver` 对 manifest 里有 `cleanup`、却没记 `command` 清理的尝试给警告（不拒绝，不记旗标）；`rl task accept` 列出这些尝试和命令。
+- **记录格式升到 13**，和 `Task.merge_into`（3.2）一起升。新字段都是可选的，迁移只改格式号，和 11、12 一样；两部分都做完后，冻结 `tests/fixtures/projects/schema-13`。
+- **为什么要记**（用户 12-08 同意，第 7 节第 2 项）。产物删了以后，结果记录里还写着“本地核对过，摘要是 …”。没有清理记录，后来读记录的人（科学家、评审、用户）分不清是有意删的还是丢了，`rl task check` 也会一直把删掉的地址当成还在。记下来，显示时才能如实说。
 
 ### 4.5 和已有流程的关系
 
-- **派发说明。** manifest 有 `cleanup` 时，派发说明只写例外；没有时照旧写处置（12-07 改动五）。
+- **派发说明。** manifest 有 `cleanup` 时，派发说明只写例外（要多留的）；没有时照旧写处置（12-07 改动五）。
 - **`rl guide artifacts` 改写成三步：**
   1. 先跑导入时打印的清理命令；
   2. 清理没覆盖的文件，按派发说明处理；
   3. 两者都没覆盖的，保留原样。
 - **卡。**
   - 研究员卡第 3 步的两句（“按派发说明处置”“只删有人决定过的”）换成：跑导入时打印的清理命令，并记下来。
-  - 科学家卡第 2 步加一句，写 4.1 的规则和默认保留什么；第 3 步关于原始产物的那句删掉，因为验收输出会列出没清理的尝试。
+  - 科学家卡第 2 步加一句，写 4.1 的规则、`keep` 和 `release`；第 3 步关于原始产物的那句删掉，因为验收输出会列出没清理的尝试。
   - 评审卡的设计评审部分加一句，写 4.1 的规则。
 - **工作树。** 本地运行的输出放在任务工作树里时，删工作树会把留下的统计和日志一起删掉，被忽略的文件也一样。验收的工作树提示照旧列出“从这个工作树读取过的已登记结果”。删除代码留下的东西，要放在工作树之外，或者小到可以提交。
 - **`rl doctor`。** 被清理删掉的文件不报，现在就不报；清理改写了留下的文件会报，现在就会。
 
 ### 4.6 验收
 
-- **manifest。** 带 `cleanup` 的解析通过，并随设计封存；不带的，派发输出会提醒。
+- **manifest。** 带 `cleanup`（字符串形式和映射形式都试）的解析通过，并随设计封存；不带的，派发输出会提醒。
 - **导入后打印的命令。**
   - 本地运行：`SR_RUN_DIR` 指向 `research/artifacts/ATT-x`；
   - 远端运行：按连接方式包好；
   - 没有 rl 安排的运行目录时：说明要自己设 `SR_RUN_DIR`。
 - **用一个假的删除脚本走一遍。** 正常走：导入 → 清理 → `--record` → `rl task check` 显示已处理 → 交付不警告。漏掉一个尝试时：交付警告，验收列出。
+- **派发说明里多留的。** 执行者跑了别的命令，`--record --ran ..` 记成 `other`，显示时有实际的命令。
+- **release。** 路线交付时列出留了文件的尝试和 `release` 命令；记下以后不再列；路线结束、还没 release 的，`rl doctor` 会列。
 - **staged source。** 有 `cleanup` 的尝试没记清理时，它的 staged source 不列为可删；记了以后列出。
 - **拿现场的两组情形核对新文字。**
   - MSG-0239–0241：18 个 checkpoint 按新规则在导入后由删除代码处理，不再等人决定。
-  - MSG-0351/0352：要保留的 126 个原始单元写在 `keep` 里。
+  - MSG-0351/0352：要保留的 126 个原始单元写在 `keep` 里，路线结束时按 `release` 放掉。
 - **schema-13。** 冻结项目；从 12 升级。
 
 **原则 4。**
@@ -429,67 +547,57 @@ cleanup:
   - MSG-0239–0241 的 18 个 checkpoint 一直没人决定；
   - 以 RES 为主题的问题有 28 条（12-07 计划第 1 节）；
   - 派发说明是文字，每个执行者都要自己把它解释成删除操作。
-- **更短的做法：** 删除本身交给项目代码，这是确定性的工具。rl 只加一个 manifest 键、一条命令（打印和记录）和一个字段。
+- **更短的做法：** 删除本身交给项目代码，这是确定性的工具。rl 只加 manifest 的三个键、一条命令（打印和记录）和一个字段。
 
 ## 5. 三处怎么串起来
 
 | 时刻 | 输出里有什么 |
 | --- | --- |
 | `rl run import-result` | 清理命令（改动三）；然后的下一步：还有没导入的尝试，或者写证据（改动一） |
-| `rl evidence add` | 提交、合并主线、`rl task test`（改动一） |
+| `rl evidence add` | 提交、合并目标并进来、`rl task test`（改动一） |
 | `rl task test`（研究员，通过） | 任务之外的分支和工作树（改动二）；`rl task deliver`（改动一） |
 | `rl task deliver`（研究员） | 没记清理的尝试（改动三）；任务之外的分支和工作树（改动二）；可以结束回合 |
-| `rl task accept`（科学家） | 没清理的尝试（改动三）；工作树和分支的删除命令（改动二）；这个 stage 的下一步（改动一） |
+| `rl task accept`（科学家） | 并进了路线分支（改动二）；没清理的尝试（改动三）；工作树和分支的删除命令（改动二）；这个 stage 的下一步（改动一） |
 | `rl task cancel` | 工作树和分支（改动二） |
-| `rl decide --final`（路线的判定） | 名下还在的工作树和分支（改动二）；`rl task deliver`（改动一） |
-| `rl task deliver`（科学家，假设任务） | 名下还在的工作树和分支（改动二） |
-| `rl task accept`（协调者，假设任务） | 排程表（已有）；路线的工作树和分支，等科学家的会话关了再删（改动二） |
+| `rl decide --final`（路线的判定） | 留下的文件和 `release`（改动三）；名下还在的工作树和分支、主线并进路线分支（改动二）；`rl task deliver`（改动一） |
+| `rl task deliver`（科学家，假设任务） | 上一行除 `rl task deliver` 以外的各项（警告） |
+| `rl task accept`（协调者，假设任务） | 排程表（已有）；路线并入主线；路线的工作树和分支，等科学家的会话关了再删（改动二） |
 | `rl pack`（研究员、科学家） | Next 块：同一个 `next_steps` |
 
 ## 6. 不做的事
 
 - rl 自己删工作树、分支或产物（11-30 设计 2.2）。rl 的作业包装也不接上清理：它只管开始和结束的观察。科学家想让作业跑完就清，把删除代码写进项目自己的程序即可。
-- 不改合并的走向，比如让子任务先并进假设任务的分支（待确认 1）。
-- 不删远端的任务分支（待确认 4）。
+- rl 不替路线分支合并主线。路线分支要主线上的东西时，由科学家自己合并：rl 不在任何分支上自动做合并提交，验收的合并除外。
+- 路线并入主线时不加专门的合并测试（3.2 的代价）。
 - 不给留下的分支、没清理的尝试记旗标，也不因此拒绝交付。
 - 不加会叫醒会话的条目：和清理有关的条目都只列出。
 - rl 不提供通用的产物删除器：哪些文件是产物、写在哪里，只有项目代码知道。
 - 不改准备任务的记录。
 
-## 7. 待确认事项
+## 7. 用户的决定（12-08）
 
-1. **“合并”的含义。**
-   - 现状：所有交付在验收时直接并入主线；科学家从不把研究员的分支并进自己的分支。
-   - 用户说“合并并清理分出去的分支”。若是指先把子任务并进假设任务的分支、路线结束时再并入主线，合并补测、候选分支、派发等待都要重做，而且看不出要防的损失。
-   - 建议：合并就是现在的验收（并入主线），清理是验收之后的事。
-2. **清理要不要记录。**
-   - 建议记：`rl run cleanup --record`，格式 13。理由见 4.4。
-   - 另一种：不加命令、不升格式，只在交付说明里写清理过哪些尝试。代价是 `rl task check` 继续把删掉的地址当成还在，交付和验收也列不出漏掉的尝试。
-3. **默认谁、什么时候调删除代码。**
-   - 建议：执行者在导入之后调。存储最早腾出来，也省一轮往返；要先看结果的，科学家用参数留下，或者在派发说明里写“验收后再删”。
-   - 另一种：一律由科学家在验收后调。科学家能看完结果再定，但 checkpoint 要多留一段时间，验收也多一步。
-4. **远端 origin 上的任务分支。**
-   - 现状：`rl compute sync` 会推送任务分支，从来不删。
-   - 建议这次不删。远端那份相当于备份；要删，得先确认主线已经推上去，否则远端作业按提交取代码会取不到。
-5. **子代理的独立工作树。**
-   - 12-07 的 guide 让 Claude 子代理不用 `isolation: worktree`。用户这次说研究员要合并、清理自己子代理的分支。
-   - 建议：只有一个子代理时，照旧在任务工作树里干活；几个子代理同时改代码时，允许各开一个工作树，交付前收掉（3.2）。
-6. **核心流程从卡上移走多少。**
-   - 12-07 把核心流程留在卡上。
-   - 建议：卡上留骨架，步骤的命令和参数交给命令输出和 pack 的 Next 块（2.3）。
-   - 另一种：卡不动，只补 2.2 里断开的几处 `next`。这样省不了字数，但改动最小。
+1. **合并走向：子任务进入上一级的分支。** 用户：“让子任务进入上一级的分支”。见 3.2。第一版建议保留“直接并入主线”，没有采纳。
+2. **清理要记录：** `rl run cleanup --record`，格式 13。用户：“记录”。见 4.4。
+3. **谁调删除代码。** 用户：“执行者在导入后调的话，科学家可以告诉他需要保留什么（checkpoint 等大型文件留给后续要用），科学家验收后再调的话增加科学家工作量，你怎么建议”。建议见 4.3，等用户确认：
+   - 执行者在导入后调；
+   - 科学家在设计时用参数和 `keep` 定留什么，派发说明可以再加；
+   - 留下的大文件，路线结束时按 `release` 放掉。
+4. **远端 origin 上的任务分支：删。** 用户：“删掉”。见 3.5，前提是远端上的合并目标已经包含它。
+5. **子代理可以各开工作树。** 用户：“可以”。交付前收掉，见 3.3。
+6. **卡上留骨架。** 步骤交给命令输出和 pack 的 Next 块。用户：“按建议”。见 2.3。
 
 ## 8. 实施顺序、评审与发布
 
 1. **改动一**（不改记录格式）：`progress.py`；各关键命令接上；pack 的 Next 块；缩短卡；guide 在情况出现时点名；流程测试。评审点 1。
-2. **改动二**（不改记录格式）：`worktree_hint` 和 `removal_text`；`rl task test` 和 deliver 里的列出；取消；`rl doctor`；合并补测的重建；`rl guide subagents` 和卡。配测试。评审点 2。
-3. **改动三**（格式 13）：manifest 的 `cleanup`；`rl run cleanup`；import、deliver、accept 的输出；staged source 的判断；workflow.md 和 configuration.md；冻结 schema-13。配测试。评审点 3。
+2. **改动二 A：合并走向**（格式 13 的 `Task.merge_into`）：3.2 列的各处，配测试。评审点 2。这是三处里最大的一处：验收、合并检查、测试记录、评审差异、前置任务的提示都要跟着改。
+3. **改动二 B：分支和工作树的清理**（本地和远端）：`worktree_hint`、`rl task test` 和交付的列出、取消、`rl doctor`、合并补测的重建、`rl guide subagents` 和卡，配测试。评审点 3。
+4. **改动三**（格式 13 的 `Attempt.cleanups`）：manifest 的 `cleanup`；`rl run cleanup`；import、deliver、accept 和路线交付的输出；staged source 的判断；workflow.md 和 configuration.md。评审点 4。
 
-改动一先做，因为改动二、三的提示都挂在它上面。每个评审点按 AGENTS.md 第 5 条，复用现有的 codex 评审窗口，最多三轮。版本号、dist 重建和 llm-opt 升级的时间由用户定。本文本身还没有送评审。
+改动一先做，因为后面的提示都挂在它上面；合并走向先于清理，因为删分支的条件（“合并目标已包含”）依赖它。格式 13 只升一次，两个字段一起，冻结 schema-13 放在最后。每个评审点按 AGENTS.md 第 5 条，复用现有的 codex 评审窗口，最多三轮。版本号、dist 重建和 llm-opt 升级的时间由用户定。本文本身还没有送评审。
 
 ## 附录：卡片草稿（英文，与现有卡同语言）
 
-只给改动最大的两张卡的主体部分。公共段、AUTHOR 段和 When 行由 `cards.card()` 照旧拼接。科学家主体从 3,181 字符缩到 2,365，研究员从 1,875 缩到 1,325。
+只给改动最大的两张卡的主体部分。公共段、AUTHOR 段和 When 行由 `cards.card()` 照旧拼接。科学家主体从 3,181 字符缩到 2,479，研究员从 1,875 缩到 1,363。
 
 ```
 # Role: scientist
@@ -506,16 +614,16 @@ start. Each rl command prints your next step; the pack's "Next" says where you s
    or two tasks at once; a subagent of your own for work of minutes. Engineering: `rl task create --kind prep`; an
    experiment: `rl experiment add`, then its execute task, whose worktree takes your code, manifest and semantic tests.
    Code that writes outputs comes with code that deletes them; the manifest's `cleanup` is how you call it: keep
-   statistics and key logs, delete checkpoints no later stage needs.
-3. A delivery: check it, then accept or return it (the item gives the commands). What the user set (decision rule,
-   scope, budget, constraints) is not yours: `rl request --stuck .. --options .. --recommend ..`. Once a task of yours
-   is accepted or cancelled, remove its worktree and branch as the output says.
+   statistics and key logs, and only the checkpoints a later stage needs (`keep`, `release`).
+3. A delivery: check it, then accept or return it (the item gives the commands). An accepted task merges into your
+   route's branch, in your worktree; then remove its worktree and branch as the output says. What the user set
+   (decision rule, scope, budget, constraints) is not yours: `rl request --stuck .. --options .. --recommend ..`.
 4. Your hypothesis is a route; its stages are yours. The tree may hold its first stages (kind stage, each statement
    a gate); add one as you go on, under the route or the stage you continue from: `rl hypothesis add --kind stage
    --parent H-x --title .. --statement "<what passes, what fails>" --purpose .. --cost ".."`. Experiments test it
    (`--hypotheses H-y`), its result is a verdict on it.
 5. Verdict: a draft, a review, then final (the output of each gives the next). Deliver your task last, with no
-   worktree or branch of yours left but its own.
+   worktree or branch of yours left but its own; the coordinator's acceptance takes your route to the mainline.
 ```
 
 ```
@@ -531,7 +639,7 @@ test, deliver.
 - A result that does not say what it ran is not evidence. List every raw output, failed attempts' too, under
   `artifacts`. After an import, run the cleanup it prints and record it; delete nothing else nobody decided on.
 - Checkpoints and other raw files stay out of Git.
-Preparation task: write the code, commit, merge the mainline, `rl task test T-x` until the done check passes, deliver.
-Before you deliver, merge your subagents' branches into the task's branch and remove their worktrees and branches.
-Delivery and acceptance run no test: yours counts.
+Preparation task: write the code, commit, merge the branch your task goes into (the pack names it), `rl task test
+T-x` until the done check passes, deliver. Before you deliver, merge your subagents' branches into the task's branch
+and remove their worktrees and branches. Delivery and acceptance run no test: yours counts.
 ```
