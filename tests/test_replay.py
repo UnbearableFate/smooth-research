@@ -225,7 +225,7 @@ def test_a_researcher_that_finds_a_missing_prerequisite_records_it_and_nobody_is
     code, out, _ = rl("--json", "task", "accept", "T-0002", who=S)
     assert code == 0 and "researcher-T-0003" in json.loads(out)["wake"]
     [card] = flow.items(project, "researcher-T-0003")
-    assert card.type == "task-card" and "T-0002 is accepted and not in the branch: merge the mainline" in card.note
+    assert card.type == "task-card" and "T-0002 is accepted and not in the branch: merge the route's branch" in card.note
     pane = opened(project)["researcher-T-0003"]["herdr_pane"]
     assert any(p == pane and "check rl inbox" in text for p, text in fake.prompts[before:])
     assert all_flags(project) == []
@@ -402,7 +402,7 @@ def test_handing_on_an_early_branch_says_to_merge_the_prerequisite(project, rl, 
     ok(rl("task", "dispatch", "T-0002", who=S))
     build_and_deliver(project, rl, "T-0002", "env")
     ok(rl("task", "accept", "T-0002", who=S))
-    merge = "T-0002 is accepted and not in the branch: merge the mainline"
+    merge = "T-0002 is accepted and not in the branch: merge the route's branch"
     ok(rl("task", "claim", "T-0003", who="researcher-T-0003"))  # taken as it is
     [card] = flow.items(project, "researcher-T-0003")
     assert merge in card.note
@@ -411,9 +411,9 @@ def test_handing_on_an_early_branch_says_to_merge_the_prerequisite(project, rl, 
     [card] = flow.items(project, "researcher-T-0003")
     assert merge in card.note and "use host A" in card.note
     wt = gitops.checkout_in(project.project, "T-0003")
-    git(wt, "merge", "-q", "--no-edit", gitops.mainline(project.project))
+    git(wt, "merge", "-q", "--no-edit", gitops.branch_name(project.project, "T-0001"))  # what T-0002 was accepted into
     [card] = flow.items(project, "researcher-T-0003")
-    assert "merge the mainline" not in (card.note or "")
+    assert "not in the branch" not in (card.note or "")
 
 
 def test_a_researchers_follow_up_task_sits_under_the_hypothesis(project, rl, fake):
@@ -600,7 +600,7 @@ def test_when_git_cannot_say_the_card_says_nothing_and_every_list_still_works(pr
         tx.update("T-0002", {"state": "accepted", "merge_commit": "0123456789abcdef0123456789abcdef01234567"})
         tx.link("depends_on", "T-0003", "T-0002")
     [card] = flow.items(project, "researcher-T-0003")
-    assert "merge the mainline" not in (card.note or "")
+    assert "not in the branch" not in (card.note or "")
     def no_repo(project_):
         raise RLError("INVALID", "no repository here")
     monkeypatch.setattr(gitops, "top", no_repo)
@@ -643,7 +643,7 @@ def test_a_researcher_whose_branch_has_the_prerequisite_already_hears_it_was_acc
     pane = opened(project)["researcher-T-0003"]["herdr_pane"]
     assert any(p == pane and "T-0003" in text for p, text in fake.prompts[before:])
     [card] = flow.items(project, "researcher-T-0003")
-    assert "merge the mainline" not in (card.note or "")
+    assert "not in the branch" not in (card.note or "")
 
 
 def test_a_scientist_whose_own_task_runs_a_job_waits(project, rl, fake):

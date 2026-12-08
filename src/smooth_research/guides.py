@@ -59,8 +59,8 @@ tree open --from <answer document> --note "<their words>"`; the tree builder dra
           "work of minutes goes to a subagent of your own",
           """Work of minutes (a short prep task, a trial run), and reading code, logs or results, may go to a subagent on a
 lower model tier: the one the pack head names. Reading needs no task: a read-only subagent. A prep task's subagent
-works alone in the task's worktree (`rl show T-x`; stay out of it meanwhile), commits, merges the mainline and runs `rl
-task test T-x` until the done check passes; you deliver and accept. A subagent claims no task, writes no record and
+works alone in the task's worktree (`rl show T-x`; stay out of it meanwhile), commits, merges the task's target (its
+route's branch, else the mainline) and runs `rl task test T-x` until the done check passes; you deliver and accept. A subagent claims no task, writes no record and
 talks to no other session. The tree is drafted by a session of its own (the tree builder), not by a subagent.""",
           {"claude": """Claude Code: the Agent tool. Start a fresh subagent with your brief, not `fork`: a fork keeps your model and
 rereads your whole conversation. One subagent per worktree, without `isolation: worktree` (that makes a worktree rl
@@ -132,7 +132,7 @@ handoff"."""),
     Guide("blockers", ("researcher",),
           "you need another task's output, or a decision that is not yours",
           """Needing another task's output: `rl link T-x depends_on T-y --note ".."`, do what you can; when T-y is accepted,
-merge the mainline and go on. Blocked on a decision: `rl task block T-x --reason design|mandate|question --note ".."`;
+merge what it was accepted into (the item says) and go on. Blocked on a decision: `rl task block T-x --reason design|mandate|question --note ".."`;
 the answer comes back as an item."""),
     Guide("tree-inplace", ("tree",),
           "the approved changes were made in place, not through rl tree record",

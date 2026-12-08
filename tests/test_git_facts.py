@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 from conftest import git
-from test_accept_merge import S, move_mainline, prep
+from test_accept_merge import S, move_target, prep, route_of
 from test_handoff import ok, types
 
 from smooth_research import gitops
@@ -63,7 +63,7 @@ def _flagged(project, rl) -> str:
     prep(project, rl)
     ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who="researcher-T-0002"))
-    move_mainline(project)
+    move_target(project)
     ok(rl("task", "accept", "T-0002", who=S))
     with project.read() as tx:
         return tx.require("T-0002")["merge_commit"]
@@ -83,13 +83,14 @@ def test_status_pack_and_inbox_ask_git_only_outside_the_lock(project, rl, watche
     assert watched == []  # kept: not asked again
 
 
-def test_a_pass_at_a_later_mainline_tip_that_holds_the_merge_settles_it(project, rl, watched):
+@pytest.mark.parametrize("key", ["target_tip", "mainline"])  # (an older record names the tip of the mainline)
+def test_a_pass_at_a_later_target_tip_that_holds_the_merge_settles_it(project, rl, watched, key):
     m = _flagged(project, rl)
-    tip = move_mainline(project, "later.txt")
-    assert git(project.project.root, "merge-base", "--is-ancestor", m, tip) == ""
-    with project.write() as tx:  # a result recorded while the mainline was at that very commit
+    tip = move_target(project, "later.txt")
+    assert git(route_of(project)[0], "merge-base", "--is-ancestor", m, tip) == ""
+    with project.write() as tx:  # a result recorded while the merge target was at that very commit
         t = tx.require("T-0002")
-        later = {**t["tests"][-1], "commit": tip, "mainline": tip, "outcome": "pass", "at": "2099-01-01T00:00:00Z",
+        later = {**t["tests"][-1], "commit": tip, key: tip, "outcome": "pass", "at": "2099-01-01T00:00:00Z",
                  "by": S}
         tx.update("T-0002", {"tests": [*t["tests"], later]})
     _forget(project)
@@ -102,7 +103,7 @@ def test_a_pass_at_a_later_mainline_tip_that_holds_the_merge_settles_it(project,
 
 def test_a_pass_at_a_commit_with_the_same_tree_counts_and_its_tree_is_kept(project, rl, watched):
     m = _flagged(project, rl)
-    root = project.project.root
+    root = route_of(project)[0]
     git(root, "commit", "-q", "--allow-empty", "-m", "same tree")
     same = git(root, "rev-parse", "HEAD")
     with project.write() as tx:
@@ -139,8 +140,8 @@ def test_read_only_writes_no_cache_and_a_negative_answer_is_not_kept(project, rl
     ok(rl("--read-only", "status"))
     assert not (project.project.state_dir / "git-facts.json").exists()
     gitops.PERSIST["on"] = True  # (as the next command without --read-only sets it)
-    head = git(project.project.root, "rev-parse", "HEAD")
-    first = git(project.project.root, "rev-list", "--max-parents=0", "HEAD")
+    head = git(route_of(project)[0], "rev-parse", "HEAD")
+    first = git(route_of(project)[0], "rev-list", "--max-parents=0", "HEAD")
     assert gitops.contains(project.project, head, first) is False  # head is not in the first commit
     assert gitops.contains(project.project, first, head) is True
     kept = gitops._facts(project.project)

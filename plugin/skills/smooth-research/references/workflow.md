@@ -249,13 +249,14 @@ executor); its run keeps the test command, commit and experiment revision of tha
 commit, then `{{rl}} task test T-x --record pass|fail --attempt <ATT>` (once per job). A command or revision changed
 afterwards needs a new job.
 
-Delivery and acceptance run no test. Before delivering, the researcher merges the mainline into the task branch
-and runs `{{rl}} task test T-x` in its own worktree (submodules initialized there:
+Delivery and acceptance run no test. A task is merged into the branch of the route (hypothesis task) it is part of,
+else into the mainline: its branch starts from that target and `Task.merge_into` records it. Before delivering, the
+researcher merges the target into the task branch and runs `{{rl}} task test T-x` in its own worktree (submodules initialized there:
 `git -C <worktree> submodule update --init --recursive`). `{{rl}} task accept T-x` only merges: it is never refused
-for a test, and there is no `--force`. When the mainline it moves to holds a commit no test record covers (an
-untested delivery, or the mainline moved since), the task is flagged `untested` and its acceptor gets a
-`merge-check` item: test that mainline commit as the item says (in the worktree, or as a design-test job with
-`--commit`), then `{{rl}} task test T-x`. A failure is a `merge-failed` item: fix it on the mainline (a new task or a
+for a test, and there is no `--force`. When the target it moves holds a commit no test record covers (an
+untested delivery, or the target moved since), the task is flagged `untested` and its acceptor gets a
+`merge-check` item: test that target commit as the item says (in the worktree, or as a design-test job with
+`--commit`), then `{{rl}} task test T-x`. A failure is a `merge-failed` item: fix it on the target (a new task or a
 fix) and test again. A merge conflict is never merged: resolve it on the branch and deliver again (`{{rl}} task
 deliver` replaces a delivery that is not accepted yet, every delivery stays in the task's record; `{{rl}} task return`
 is not needed). What an acceptance merges is the delivered commit, the one that was reviewed and tested; commits the

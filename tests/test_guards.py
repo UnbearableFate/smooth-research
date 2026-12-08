@@ -22,11 +22,11 @@ def test_acceptance_merges_the_delivery_not_a_later_commit(project, rl):
     (wt / "elsewhere.txt").write_text("not delivered\n")
     git(wt, "add", "-A")
     git(wt, "commit", "-qm", "after delivery")
-    top = gitops.top(project.project)
+    route = flow.worktree(project, "T-0001")  # the route's branch is what the acceptance moves
     out = ok(rl("task", "accept", "T-0002", who="scientist-H1"))
     assert "accepted" in out and "1 commit(s) the accepted commit" in out and "does not include" in out
-    assert not (top / "elsewhere.txt").exists()
-    assert gitops.is_ancestor(project.project, delivered, git(top, "rev-parse", "HEAD"))
+    assert not (route / "elsewhere.txt").exists()
+    assert gitops.is_ancestor(project.project, delivered, git(route, "rev-parse", "HEAD"))
     with project.read() as tx:
         task = tx.require("T-0002")
         assert task["state"] == "accepted" and task["delivered_commit"] == delivered

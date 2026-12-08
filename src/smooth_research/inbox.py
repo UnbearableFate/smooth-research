@@ -257,7 +257,8 @@ class Rules:
 
     def behind(self, task: dict) -> str | None:
         """The accepted prerequisites whose merge commit is not in the task's branch (it was made before they were
-        accepted, however it changed hands since): its holder merges the mainline. Read from git, so a claim, a
+        accepted, however it changed hands since): its holder merges what they were accepted into (the mainline, or the
+        route's branch). Read from git, so a claim, a
         dispatch or an answer on the way changes nothing (design 11, item 15). None when they are all in."""
         deps = [d for d in self.deps(task) if d["state"] == "accepted" and d.get("merge_commit")]
         if not deps or not task.get("branch") or self.project is None:
@@ -455,10 +456,12 @@ class Rules:
 
     def merge_check(self, t: dict) -> None:
         """An accepted task whose merge commit nobody tested (llm-opt bugfix design 1.3): its acceptor tests the
-        mainline (merge-check), or, when the mainline failed its tests, repairs or reverts it (merge-failed)."""
-        from .tasks import acceptance_made_merge, decider, merge_flag, merge_state, refuted
+        mainline or its route's branch (merge-check), or, when that failed its tests, repairs or reverts it
+        (merge-failed)."""
+        from .tasks import acceptance_made_merge, decider, merge_flag, merge_state, refuted, target_label
         if self.project is None:
             return
+        lab = target_label(t.get("merge_into"))  # what the acceptance merged into: the mainline, or its route's branch
         owed = merge_flag(t)
         if owed:  # a check is owed: what it may need of git is all named now, in the first pass of the warm-up
             self.want_git_for_merge_check(t, owed["about"]["commit"])
@@ -470,11 +473,11 @@ class Rules:
         if state.outcome == "fail":
             made = acceptance_made_merge(self.tx, t)  # two facts: whether this acceptance moved the mainline, and
             if made is False:  # what the commit tests as; a mainline that held the delivery has no merge to take back
-                ask = (f"the mainline at {state.commit[:12]} fails {t['id']}'s tests, but {t['id']}'s acceptance did "
-                       "not move the mainline (it held the delivery already): open a repair task")
+                ask = (f"{lab} at {state.commit[:12]} fails {t['id']}'s tests, but {t['id']}'s acceptance did "
+                       f"not move {lab} (it held the delivery already): open a repair task")
             else:
-                ask = (f"the mainline at {state.commit[:12]} fails {t['id']}'s tests: open a repair task, or take "
-                       "the change back off the mainline")
+                ask = (f"{lab} at {state.commit[:12]} fails {t['id']}'s tests: open a repair task, or take "
+                       f"the change back off {lab}")
             cmd = f"rl task create .. | {revert_command(self.project, t, m, made)}"
             self.add(type="merge-failed", to=to, subject=t["id"], extra={"rev": state.key}, ask=ask, cmd=cmd,
                      since=self.since([t["id"]]), frm=(state.record or {}).get("by") or "cli",
@@ -485,7 +488,7 @@ class Rules:
         withdrawn = [e["summary"].split(":", 1)[0] for e in self.tx.events("task.test-source", t["id"])
                      if refuted((e.get("summary") or "").split(": ", 1)[-1])]
         self.add(type="merge-check", to=to, subject=t["id"], extra={"rev": withdrawn[-1]} if withdrawn else {},
-                 ask=f"test the mainline: {t['id']}'s merge commit "
+                 ask=f"test {lab}: {t['id']}'s merge commit "
                  f"{m[:12]} has no passing test", cmd=f"rl task test {t['id']}", since=self.since([t["id"]]),
                  frm="cli", note=merge_check_steps(self.project, t, m))
 
@@ -500,7 +503,7 @@ class Rules:
         for done in t.get("tests") or []:
             if done.get("commit"):
                 gitops.tree_of(self.project, done["commit"])
-        gitops.mainline_known(self.project)
+        gitops.mainline_known(self.project, t.get("merge_into"))
         if tests_mode(self.project.config) != "job" and gitops.worktree_path(self.project, t["id"]).is_dir():
             gitops.head_known(self.project, t["id"])
             gitops.dirty_known(self.project, t["id"])
@@ -554,7 +557,10 @@ class Rules:
                 gone = [d["id"] for d in self.deps(t) if d["state"] == "cancelled"]
                 came = self.behind(t)
                 if came:  # its branch was made before they were in (a dependency found later, a task taken early)
-                    note = (f"{came.replace(',', ', ')} is accepted and not in the branch: merge the mainline into it"
+                    from .tasks import target_label
+                    into = " and ".join(sorted({target_label(d.get("merge_into")) for d in self.deps(t)
+                                                if d["id"] in came.split(",")}))
+                    note = (f"{came.replace(',', ', ')} is accepted and not in the branch: merge {into} into it"
                             + (f" · {note}" if note else ""))
                 ended = ",".join(sorted(d["id"] for d in self.deps(t) if d["state"] in TASK_DONE))
                 if ended:  # news to a researcher that waited on them, whether or not its branch has them already
@@ -599,7 +605,9 @@ class Rules:
                 to = decider(t) if public else sci
                 ask = f"accept {t['id']} (it merges) or return it"
                 if conflict:
-                    ask = ("its researcher merges the mainline into the branch and delivers again, or open a small "
+                    from .tasks import merge_target, target_label
+                    lab = target_label(merge_target(self.tx, t))  # what the acceptance merges into
+                    ask = (f"its researcher merges {lab} into the branch and delivers again, or open a small "
                            "task to resolve it" if not public else f"{t['id']} did not merge: accept it again or return it")
                 elif t["kind"] == "execute":
                     ask += "; check the raw artifacts the dispatch note does not cover"
@@ -1480,33 +1488,43 @@ def revert_command(project, task: dict, m: str, made: bool | None) -> str:
     When the mainline held the delivery already there is no merge of it to revert; when an older record does not
     say who made the commit, the acceptor looks first."""
     from . import gitops
-    look = f"git log <the mainline before the acceptance>..{m[:12]}"
+    from .tasks import target_label
+    into = task.get("merge_into")
+    lab = target_label(into)
+    look = f"git log <{lab} before the acceptance>..{m[:12]}"
     if made is False:
-        return f"{look} (the mainline held the delivery: no merge of it to revert)"
+        return f"{look} ({lab} held the delivery: no merge of it to revert)"
     parents = gitops.parents_of(project, m) or []
     if made and len(parents) == 2 and parents[0] == task.get("delivered_commit"):
-        return f"git revert -m 2 {m[:12]}"
+        # on the target: the main checkout has the mainline, the route's worktree has its branch
+        return (f"git -C {gitops.branch_worktree(project, into)} revert -m 2 {m[:12]}" if into
+                else f"git revert -m 2 {m[:12]}")
     return f"{look} (the records do not say whether the acceptance made {m[:12]}: look before reverting)"
 
 
 def merge_check_steps(project, task: dict, m: str) -> str:
-    """How the acceptor tests the mainline for a task's merge check (1.3; 009 design 2.3 when the worktree is gone):
-    in its worktree when tests run here, else as a design-test job at the mainline's commit. Written from what git
-    answered outside the lock (gitops.probe): what it has not said yet reads as unknown, never starts git here."""
+    """How the acceptor tests what the task merged into (the mainline, or its route's branch) for its merge check (1.3; 009
+    design 2.3 when the worktree is gone): in its worktree when tests run here, else as a design-test job at the target's
+    commit. Written from what git answered outside the lock (gitops.probe): what it has not said yet reads as unknown,
+    never starts git here."""
     from . import gitops
     from .project import tests_mode
+    from .tasks import target_label
     tid = task["id"]
+    into = task.get("merge_into")
+    lab = target_label(into)
+    held = "a mainline commit" if not into else f"a commit of {into}"
     try:
         path = gitops.worktree_path(project, tid)
         inner = gitops.checkout_in(project, tid)
     except RLError:
-        return f"merge commit {m[:12]}; test a mainline commit that holds it (git cannot say more here)"
-    known = gitops.mainline_known(project)
+        return f"merge commit {m[:12]}; test {held} that holds it (git cannot say more here)"
+    known = gitops.mainline_known(project, into)
     changed = at = None
     if tests_mode(project.config) != "job" and path.is_dir():  # asked with the mainline: one round of asking
         changed, at = gitops.dirty_known(project, tid), gitops.head_known(project, tid)
     if known is None:
-        return f"merge commit {m[:12]}; test a mainline commit that holds it (git cannot say more here)"
+        return f"merge commit {m[:12]}; test {held} that holds it (git cannot say more here)"
     tip, links = known
     if tests_mode(project.config) == "job":
         return (f"rl run register --task {tid} --request-id <new id> --purpose design-test --commit {tip[:12]} "
@@ -1519,12 +1537,12 @@ def merge_check_steps(project, task: dict, m: str) -> str:
                 + f"; then rl task test {tid} (in {inner})")
     if changed:
         return (f"its worktree has uncommitted changes ({', '.join(changed[:5])}): deal with them before testing "
-                f"there (checking out the mainline would carry or clobber them), or test it as a design-test job")
+                f"there (checking out {lab} would carry or clobber them), or test it as a design-test job")
     if at != tip:
         return (f"the task is accepted: git -C {path} checkout --detach {tip[:12]}"
                 + (f"; git -C {path} submodule update --init --recursive" if links else "")
                 + f", then rl task test {tid}")
-    return f"its worktree is at the mainline ({tip[:12]}): rl task test {tid}"
+    return f"its worktree is at {lab} ({tip[:12]}): rl task test {tid}"
 
 
 def age(minutes: float) -> str:

@@ -1,6 +1,9 @@
-"""Acceptance only merges (llm-opt bugfix design 1, tests of 8.1): no test runs at delivery or acceptance; a mainline
-commit no result covers is flagged untested and its acceptor's merge check; the result that counts is chosen by one
-rule; a test whose worktree changed while it ran records nothing; older merge-test requests stay idempotent."""
+"""Acceptance only merges (llm-opt bugfix design 1, tests of 8.1): no test runs at delivery or acceptance; a merge commit
+no result covers is flagged untested and its acceptor's merge check; the result that counts is chosen by one rule; a
+test whose worktree changed while it ran records nothing; older merge-test requests stay idempotent. A task under a
+route merges into the route's branch (design 2026-12-08, 3.2): the scientist's worktree T-0001, which these tests move
+and read where they once moved and read the main checkout; a task with no route above it merges into the mainline
+(tests/test_replay.py, the public preparation tasks)."""
 
 from __future__ import annotations
 
@@ -24,12 +27,18 @@ def prep(project, rl, check="true") -> None:
     commit_in(project, "T-0002")
 
 
-def move_mainline(project, name="main.txt") -> str:
-    root = project.project.root
-    (root / name).write_text("on the mainline\n")
-    git(root, "add", name)
-    git(root, "commit", "-qm", f"mainline {name}")
-    return git(root, "rev-parse", "HEAD")
+def route_of(project):
+    """The route's worktree: where T-0002's acceptance merges, and its branch."""
+    return flow.worktree(project, "T-0001"), gitops.branch_name(project.project, "T-0001")
+
+
+def move_target(project, name="main.txt") -> str:
+    """The merge target goes on: a commit on the route's branch, in the scientist's worktree."""
+    route, _ = route_of(project)
+    (route / name).write_text("on the route's branch\n")
+    git(route, "add", name)
+    git(route, "commit", "-qm", f"route {name}")
+    return git(route, "rev-parse", "HEAD")
 
 
 def untested(project, tid) -> list[dict]:
@@ -53,7 +62,7 @@ def test_a_mainline_moved_since_delivery_is_merged_flagged_and_settled_by_its_te
     prep(project, rl)
     ok(rl("task", "test", "T-0002", who=R))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
-    move_mainline(project)
+    move_target(project)
     real = tasks.run_check
     monkeypatch.setattr(tasks, "run_check", lambda *a, **k: pytest.fail("acceptance ran a test"))
     out = ok(rl("task", "accept", "T-0002", who=S))
@@ -79,7 +88,7 @@ def test_a_failed_merge_check_is_merge_failed_and_a_pass_of_the_delivery_does_no
     ok(rl("task", "test", "T-0002", who=R))
     delivered_at = gitops.head(project.project, "T-0002")
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
-    move_mainline(project)
+    move_target(project)
     ok(rl("task", "accept", "T-0002", who=S))
     with project.write() as tx:  # the merge commit's own run failed (a job, say), later than the delivery's pass
         t = tx.require("T-0002")
@@ -140,7 +149,7 @@ def test_a_snapshot_of_records_only_still_shows_the_task(project, rl, tmp_path, 
     prep(project, rl)
     ok(rl("task", "test", "T-0002", who=R))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
-    move_mainline(project)
+    move_target(project)
     ok(rl("task", "accept", "T-0002", who=S))
     out = tmp_path / "snap"
     snapshot.export(project, str(out))
@@ -157,12 +166,12 @@ def test_a_snapshot_of_records_only_still_shows_the_task(project, rl, tmp_path, 
 # -- code review of 186314d -----------------------------------------------------------------------------------
 
 
-def test_the_suggested_revert_keeps_the_mainlines_own_work(project, rl):
-    """Finding 1: the merge commit has the delivery first and the mainline second; reverting it to its second
-    parent takes the task's changes off and keeps what the mainline had."""
+def test_the_suggested_revert_keeps_the_targets_own_work(project, rl):
+    """Finding 1: the merge commit has the delivery first and the target second; reverting it to its second
+    parent takes the task's changes off and keeps what the target had."""
     prep(project, rl, check="test ! -f f.txt")  # the task's file breaks the check
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
-    move_mainline(project)
+    move_target(project)
     ok(rl("task", "accept", "T-0002", who=S))
     with project.read() as tx:
         m = tx.require("T-0002")["merge_commit"]
@@ -170,10 +179,10 @@ def test_the_suggested_revert_keeps_the_mainlines_own_work(project, rl):
     from smooth_research import inbox
     with project.read() as tx:
         [item] = [i for i in inbox.for_recipient(tx, project.project.config, S) if i.type == "merge-failed"]
-    assert f"git revert -m 2 {m[:12]}" in item.cmd
-    root = project.project.root
-    git(root, "revert", "--no-edit", "-m", "2", m)
-    assert (root / "main.txt").exists() and not (root / "f.txt").exists()
+    route, _ = route_of(project)
+    assert f"git -C {route} revert -m 2 {m[:12]}" in item.cmd  # on the target: the route's worktree has its branch
+    git(route, "revert", "--no-edit", "-m", "2", m)
+    assert (route / "main.txt").exists() and not (route / "f.txt").exists()
 
 
 def test_an_exact_failure_at_an_unflagged_merge_reaches_its_acceptor(project, rl):
@@ -237,15 +246,15 @@ def test_an_interrupted_contained_acceptance_finishes_as_contained(project, rl, 
 
 
 def test_a_contained_acceptance_on_an_ordinary_merge_suggests_no_revert(project, rl):
-    """Recheck finding 1: the mainline held the delivery; its tip is a merge of something else."""
+    """Recheck finding 1: the target held the delivery; its tip is a merge of something else."""
     prep(project, rl, check="test ! -f f.txt")
-    root = project.project.root
+    root, branch = route_of(project)
     tip = gitops.head(project.project, "T-0002")
     git(root, "checkout", "-q", "-b", "topic")
     (root / "unrelated.txt").write_text("x\n")
     git(root, "add", "unrelated.txt")
     git(root, "commit", "-qm", "topic")
-    git(root, "checkout", "-q", "main")
+    git(root, "checkout", "-q", branch)
     git(root, "merge", "-q", "--no-ff", tip, "-m", "task in")
     git(root, "merge", "-q", "--no-ff", "topic", "-m", "topic in")
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
@@ -268,7 +277,7 @@ def test_the_first_failure_at_an_unflagged_merge_wakes_its_acceptor_and_shows_on
     prep(project, rl, check=check)
     ok(rl("task", "test", "T-0002", who=R))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
-    move_mainline(project)
+    move_target(project)
     ok(rl("task", "accept", "T-0002", who=S))
     with project.write() as tx:  # as if accepted on a same-tree pass: no untested flag
         t = tx.require("T-0002")
@@ -276,26 +285,26 @@ def test_the_first_failure_at_an_unflagged_merge_wakes_its_acceptor_and_shows_on
     code, out, err = rl("--json", "task", "test", "T-0002", who=R)
     result = json.loads(out)
     assert result["passed"] is False and result.get("wake") == [S]
-    assert "FAILED on the mainline" in ok(rl("task", "check", "T-0002", who=S))
+    assert "FAILED on the route's branch" in ok(rl("task", "check", "T-0002", who=S))
 
 
 def test_an_older_record_of_a_contained_acceptance_is_read_from_its_event(project, rl):
-    """Recheck finding 8: a mainline merge whose first parent is the delivery is not taken for an acceptance's."""
+    """Recheck finding 8: a merge on the target whose first parent is the delivery is not taken for an acceptance's."""
     prep(project, rl)
-    root = project.project.root
+    root, branch = route_of(project)
     d = gitops.head(project.project, "T-0002")
-    x = move_mainline(project)
+    x = move_target(project)
     git(root, "checkout", "-q", "--detach", d)
-    git(root, "merge", "-q", "--no-ff", x, "-m", "merge the mainline into the delivery")
+    git(root, "merge", "-q", "--no-ff", x, "-m", "merge the route into the delivery")
     m = git(root, "rev-parse", "HEAD")
-    git(root, "checkout", "-q", "main")
+    git(root, "checkout", "-q", branch)
     git(root, "merge", "-q", "--ff-only", m)
     ok(rl("task", "test", "T-0002", who=R))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
     with project.write() as tx:
-        tx.update("T-0002", {"merge_state": "merging", "merge_commit": m, "merge_contained": None})
-        tx.event("task.merging", "T-0002", f"merge commit {m[:12]} of delivery {d[:12]} (the mainline holds the "
-                                           "delivery)")
+        tx.update("T-0002", {"merge_state": "merging", "merge_commit": m, "merge_contained": None, "merge_into": branch})
+        tx.event("task.merging", "T-0002", f"merge commit {m[:12]} of delivery {d[:12]} (the route's branch {branch} holds "
+                                           "the delivery)")
     out = ok(rl("task", "accept", "T-0002", who=S))
     assert "holds the delivery already" in out and not untested(project, "T-0002")
 
@@ -348,14 +357,14 @@ def test_a_merge_the_records_cannot_place_gets_no_revert_command(project, rl):
     from smooth_research import inbox
     prep(project, rl, check="test ! -f f.txt")
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
-    move_mainline(project)
+    move_target(project)
     ok(rl("task", "accept", "T-0002", who=S))
     with project.write() as tx:
         tx.update("T-0002", {"merge_contained": None})
         for e in tx.all("Event", entity_id="T-0002"):
             if e["type"] == "task.merging":
                 tx.update(e["id"], {"summary": "candidate of an older format"})
-    rl("task", "test", "T-0002", who=S)  # fails: f.txt is on the mainline
+    rl("task", "test", "T-0002", who=S)  # fails: f.txt is on the route's branch
     with project.read() as tx:
         [item] = [i for i in inbox.for_recipient(tx, project.project.config, S) if i.type == "merge-failed"]
     assert "revert -m" not in item.cmd and "look before reverting" in item.cmd

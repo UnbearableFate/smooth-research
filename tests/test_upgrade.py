@@ -70,7 +70,7 @@ def test_dispatch_wait_survives_restore_and_older_tasks_keep_no_wait(tmp_path, r
             older.setattr(module, "SCHEMA_VERSION", 9)
         snapshot.restore(str(FROZEN / "schema-9"), str(old))
     code, out, err = rl("--project", old, "upgrade")
-    assert code == 0 and "from format 9 to 12 in place" in out, err
+    assert code == 0 and f"from format 9 to {schema.SCHEMA_VERSION} in place" in out, err
     with Store(find_project(str(old)), "test").read() as tx:
         assert tx.meta()["schema_version"] == schema.SCHEMA_VERSION
         assert not any(t.get("dispatch_wait_on") for t in tx.all("Task"))
@@ -106,10 +106,10 @@ def test_format_12_upgrades_a_format_11_project_and_leaves_its_consultations_and
     data = json.loads((FROZEN / "schema-11" / "snapshot.json").read_text())
     monkeypatch.chdir(root)
     code, out, err = rl("upgrade")
-    assert code == 0 and "from format 11 to 12 in place" in out, err
+    assert code == 0 and f"from format 11 to {schema.SCHEMA_VERSION} in place" in out, err
     assert len(list((root / "research/state/backups").glob("schema-11-*"))) == 1
     with Store(find_project(str(root)), "test").read() as tx:
-        assert tx.meta()["schema_version"] == 12
+        assert tx.meta()["schema_version"] == schema.SCHEMA_VERSION
         old = tx.require("RV-0001")
         assert old["review_kind"] == "design" and old.get("routes") is None  # what was there is unchanged
         assert len(tx.all("Ticket")) == len(data["nodes"]["Ticket"])
@@ -130,7 +130,7 @@ def test_a_guide_prints_in_a_project_of_the_older_format_without_upgrading_it(tm
     assert code == 0 and "plan review" in out, err
     assert not list((root / "research/state/backups").glob("schema-*"))  # nothing was upgraded or copied
     code, out, err = rl("upgrade")
-    assert code == 0 and "from format 11 to 12 in place" in out, err  # it was still in format 11
+    assert code == 0 and f"from format 11 to {schema.SCHEMA_VERSION} in place" in out, err  # it was still in format 11
 
 
 def test_the_frozen_format_12_project_holds_a_consultation_on_routes_and_a_plan_review(tmp_path, monkeypatch):
@@ -139,6 +139,33 @@ def test_the_frozen_format_12_project_holds_a_consultation_on_routes_and_a_plan_
     assert json.loads(tickets["AD-0001"]["routes"]) == ["H-0001"]
     assert tickets["RV-0002"]["review_kind"] == "plan" and tickets["RV-0002"]["status"] == "passed"
     assert tickets["RV-0001"].get("routes") is None  # the format 11 records are as they were
+
+
+def test_the_frozen_format_13_project_holds_a_task_accepted_into_its_routes_branch(tmp_path, monkeypatch):
+    _, data = restored("schema-13", tmp_path, monkeypatch)
+    tasks = {t["id"]: t for t in data["nodes"]["Task"]}
+    assert tasks["T-0002"]["merge_into"] == tasks["T-0001"]["branch"] and tasks["T-0002"]["state"] == "accepted"
+    assert tasks["T-0001"]["state"] == "accepted" and tasks["T-0001"].get("merge_into") is None  # into the mainline
+    assert [t["target_tip"] for t in json.loads(tasks["T-0002"]["tests"])]  # the test records name the target's tip
+
+
+def test_format_13_upgrades_a_format_12_project_and_reads_its_accepted_tasks_as_merged_into_the_mainline(tmp_path, rl,
+                                                                                                         monkeypatch):
+    from smooth_research import tasks
+    root = tmp_path / "old"
+    with monkeypatch.context() as older:  # restored as the format 12 plugin does
+        for module in (schema, snapshot, store_mod, upgrade):
+            older.setattr(module, "SCHEMA_VERSION", 12)
+        snapshot.restore(str(FROZEN / "schema-12"), str(root))
+    monkeypatch.chdir(root)
+    code, out, err = rl("upgrade")
+    assert code == 0 and "from format 12 to 13 in place" in out, err
+    assert len(list((root / "research/state/backups").glob("schema-12-*"))) == 1
+    with Store(find_project(str(root)), "test").write() as tx:
+        tx.update("T-0002", {"state": "accepted", "merge_state": "merged", "merge_commit": "a" * 40})  # as an old acceptance
+        assert tx.require("T-0002").get("merge_into") is None
+        assert tasks.merge_target(tx, tx.require("T-0002")) is None  # the mainline, as every older record
+        assert tasks.target_label(None) == "the mainline"
 
 
 def test_a_project_from_before_the_redesign_is_refused_with_what_to_do(tmp_path, rl, monkeypatch):

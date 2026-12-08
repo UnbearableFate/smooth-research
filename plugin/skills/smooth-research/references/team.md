@@ -60,8 +60,8 @@ cannot be built is one line with the error and the command that reads the same; 
 - A session opens only for work that can start now. A task that depends on tasks not yet accepted
   (`--depends-on`, or `{{rl}} link T-x depends_on T-y` when its researcher finds the need) is nobody's to-do while
   it waits: dispatched before then, it records its researcher and opens nothing, and `{{rl}} task accept` of the
-  last prerequisite makes its branch from the mainline and tells the researcher; one already worked on is told to
-  merge the mainline. To start earlier: `{{rl}} task claim T-x` makes the branch now, or `{{rl}} session open
+  last prerequisite makes its branch from where it will merge (its route's branch, else the mainline) and tells the
+  researcher; one already worked on is told to merge what the prerequisite was accepted into. To start earlier: `{{rl}} task claim T-x` makes the branch now, or `{{rl}} session open
   researcher-T-x`.
 - `{{rl}} task claim T-x` also takes a task back: its creator or the coordinator becomes the holder and the earlier
   holder is told.

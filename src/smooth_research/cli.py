@@ -1194,7 +1194,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--estimate")
     s.add_argument("--mandate", help="a mandate document file")
     s.add_argument("--depends-on", help="tasks whose outputs it uses (T-x,T-y): it waits without a worktree until they "
-                   "are accepted, then its branch is made from the mainline; pieces that use each other's output are one "
+                   "are accepted, then its branch is made from where it will merge (its route's branch, else the mainline); "
+                   "pieces that use each other's output are one "
                    "task, or ordered like this, not dispatched side by side")
     for name in ("claim", "check"):
         ss.add_parser(name).add_argument("id")

@@ -23,8 +23,15 @@ FIRST = ("research/work/T-0002/mean3-0.json",)
 SECOND = ("research/work/T-0002/single-0.json", "research/work/T-0002/notes.md")
 
 
+def route_of(project):
+    """T-0002's merge target (design 2026-12-08, 3.2): the route's branch, which the scientist's worktree T-0001 has
+    checked out, and its name."""
+    return flow.worktree(project, "T-0001"), gitops.branch_name(project.project, "T-0001")
+
+
 def conflicting_mainline(project) -> None:
-    root = project.project.root
+    """The target goes on with a file of its own that the delivery also has (the route's branch here)."""
+    root, _ = route_of(project)
     (root / "src" / "avg").mkdir(parents=True, exist_ok=True)
     (root / "src" / "avg" / "sim.py").write_text("# the mainline's own sim\n")
     git(root, "add", "-A")
@@ -59,7 +66,7 @@ def test_a_conflict_the_mainline_merged_in_and_a_second_delivery_that_is_accepte
     assert task(project)["merge_state"] == "conflict" and task(project)["state"] == "delivered"
     # the researcher merges the mainline into the branch, tests, and delivers again: no return needed
     wt = flow.worktree(project, "T-0002")
-    git(wt, "merge", "-q", "-X", "ours", "main", "-m", "merge the mainline")
+    git(wt, "merge", "-q", "-X", "ours", route_of(project)[1], "-m", "merge the route's branch")
     (wt / "research" / "work" / "T-0002" / "notes.md").write_text("two seeds, both arms\n")
     git(wt, "add", "-A")
     git(wt, "commit", "-qm", "notes")
@@ -83,7 +90,7 @@ def test_a_conflict_the_mainline_merged_in_and_a_second_delivery_that_is_accepte
         assert refs.check(tx, project.project, [FIRST[0], SECOND[0]]) == [FIRST[0], SECOND[0]]
     out = ok(rl("task", "accept", "T-0002", who=S))
     assert "accepted" in out and task(project)["state"] == "accepted"
-    assert gitops.is_ancestor(project.project, second, git(project.project.root, "rev-parse", "HEAD"))
+    assert gitops.is_ancestor(project.project, second, git(route_of(project)[0], "rev-parse", "HEAD"))
 
 
 def test_a_task_that_has_been_accepted_is_not_delivered_again(project, rl):
@@ -223,21 +230,21 @@ def test_git_that_cannot_make_a_merge_is_not_a_conflict_of_the_task(project, rl)
     assert not task(project).get("merge_state")
 
 
-def test_a_mainline_that_moved_while_the_merge_was_made_is_merged_again_once(project, rl, monkeypatch):
+def test_a_target_that_moved_while_the_merge_was_made_is_merged_again_once(project, rl, monkeypatch):
     delivered_once(project, rl)
-    root = project.project.root
-    real = gitops.move_mainline
+    root, _ = route_of(project)
+    real = gitops.move_target
     calls = []
 
-    def moved_first(project_, commit):  # another acceptance (or the user) moves the mainline just before this one
+    def moved_first(project_, commit, target=None):  # another acceptance (or the scientist) moves it just before this one
         if not calls:
             calls.append(1)
-            (root / "meanwhile.txt").write_text("the mainline went on\n")
+            (root / "meanwhile.txt").write_text("the route's branch went on\n")
             git(root, "add", "meanwhile.txt")
             git(root, "commit", "-qm", "meanwhile")
         calls.append(2)
-        return real(project_, commit)
-    monkeypatch.setattr(gitops, "move_mainline", moved_first)
+        return real(project_, commit, target)
+    monkeypatch.setattr(gitops, "move_target", moved_first)
     out = ok(rl("task", "accept", "T-0002", who=S))
     assert "accepted and merged" in out and calls == [1, 2, 2]
     assert (root / "meanwhile.txt").exists() and (root / "research" / "work" / "T-0002" / "mean3-0.json").exists()
@@ -246,25 +253,28 @@ def test_a_mainline_that_moved_while_the_merge_was_made_is_merged_again_once(pro
     assert len(said) == 2 and "made again" in said[1]
 
 
-def test_a_main_checkout_that_refuses_the_fast_forward_says_where_to_look(project, rl):
+def test_a_worktree_that_refuses_the_fast_forward_says_where_to_look(project, rl):
     delivered_once(project, rl)
-    root = project.project.root
-    # a tracked file the merge changes, edited and not committed in the main checkout
+    root, branch = route_of(project)
+    # a tracked file the merge changes, edited and not committed in the route's worktree
     (root / "src" / "avg").mkdir(parents=True, exist_ok=True)
     (root / "src" / "avg" / "arms.yaml").write_text("mine\n")
     git(root, "add", "-A")
-    git(root, "commit", "-qm", "arms on the mainline")
+    git(root, "commit", "-qm", "arms on the route's branch")
     wt = flow.worktree(project, "T-0002")
-    git(wt, "merge", "-q", "-X", "ours", "main", "-m", "merge")
+    git(wt, "merge", "-q", "-X", "ours", branch, "-m", "merge")
     (wt / "src" / "avg" / "arms.yaml").write_text("the branch's\n")
     git(wt, "commit", "-qam", "arms on the branch")
     ok(rl("task", "test", "T-0002", who=R))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "c", "--limitations", "l", "--outputs", FIRST[0], who=R))
-    (root / "src" / "avg" / "arms.yaml").write_text("edited in the main checkout, not committed\n")
+    (root / "src" / "avg" / "arms.yaml").write_text("edited in the route's worktree, not committed\n")
     out = ok(rl("task", "accept", "T-0002", who=S))
-    assert "the mainline did not move" in out and "main checkout refused it" in out
+    assert "the route's branch" in out and "did not move" in out and f"checked out in {root}" in out
+    assert "Commit or stash what is in the way in that worktree" in out
     t = task(project)
     assert t["state"] == "delivered" and t["merge_state"] == "conflict"
+    git(root, "checkout", "--", "src/avg/arms.yaml")  # cleaned: the acceptance goes through
+    assert "accepted and merged" in ok(rl("task", "accept", "T-0002", who=S))
 
 
 # -- D4: two facts, kept apart ----------------------------------------------------------------------------------
@@ -273,8 +283,8 @@ def test_a_main_checkout_that_refuses_the_fast_forward_says_where_to_look(projec
 def test_a_failing_test_after_an_acceptance_that_moved_nothing_does_not_suggest_taking_a_merge_back(project, rl):
     delivered_once(project, rl)
     t = task(project)
-    root = project.project.root
-    git(root, "merge", "-q", "--no-ff", t["delivered_commit"], "-m", "the user merged it")  # the mainline holds it
+    root, _ = route_of(project)
+    git(root, "merge", "-q", "--no-ff", t["delivered_commit"], "-m", "the scientist merged it")  # the route's branch has it
     out = ok(rl("task", "accept", "T-0002", who=S))
     assert "holds the delivery already" in out
     with project.write() as tx:
@@ -284,7 +294,7 @@ def test_a_failing_test_after_an_acceptance_that_moved_nothing_does_not_suggest_
                 "at": "2099-01-01T00:00:00Z", "by": S, "detail": "x"}
         tx.update("T-0002", {"tests": [*(t.get("tests") or []), fail]})
     [item] = [i for i in flow.items(project, S) if i.type == "merge-failed"]
-    assert "did not move the mainline" in item.ask and "take the change back" not in item.ask
+    assert "did not move the route's branch" in item.ask and "take the change back" not in item.ask
     assert "no merge of it to revert" in item.cmd and "revert -m" not in item.cmd
 
 
@@ -292,28 +302,29 @@ class Killed(BaseException):
     """A process that dies (not an error the commands catch)."""
 
 
-def test_a_candidate_made_again_is_recorded_before_the_mainline_moves_to_it(project, rl, monkeypatch):
+def test_a_candidate_made_again_is_recorded_before_the_target_moves_to_it(project, rl, monkeypatch):
     delivered_once(project, rl)
-    root = project.project.root
-    real, calls = gitops.move_mainline, []
+    root, _ = route_of(project)
+    real, calls = gitops.move_target, []
 
-    def moved_then_killed(project_, commit):
+    def moved_then_killed(project_, commit, target=None):
         calls.append(commit)
-        if len(calls) == 1:  # the user commits on the mainline just before the first fast-forward
-            (root / "meanwhile.txt").write_text("the mainline went on\n")
+        if len(calls) == 1:  # the scientist commits on the route's branch just before the first fast-forward
+            (root / "meanwhile.txt").write_text("the route's branch went on\n")
             git(root, "add", "meanwhile.txt")
             git(root, "commit", "-qm", "meanwhile")
-            return real(project_, commit)  # it fails: the mainline moved
-        real(project_, commit)  # the second fast-forward succeeds ...
+            return real(project_, commit, target)  # it fails: the target moved
+        real(project_, commit, target)  # the second fast-forward succeeds ...
         raise Killed()  # ... and the process dies before it records anything more
-    monkeypatch.setattr(gitops, "move_mainline", moved_then_killed)
+    monkeypatch.setattr(gitops, "move_target", moved_then_killed)
     with pytest.raises(Killed):
         rl("task", "accept", "T-0002", who=S)
-    monkeypatch.setattr(gitops, "move_mainline", real)
+    monkeypatch.setattr(gitops, "move_target", real)
     second = calls[1]
-    assert git(root, "rev-parse", "HEAD") == second  # the mainline is at the candidate made again
+    assert git(root, "rev-parse", "HEAD") == second  # the route's branch is at the candidate made again
     t = task(project)
     assert t["merge_state"] == "merging" and t["merge_commit"] == second and t["merge_contained"] is False
+    assert t["merge_into"] == route_of(project)[1]  # recorded with the commit: the next command finishes it there
     out = ok(rl("task", "accept", "T-0002", who=S))  # the next command finishes what the record names
     assert "accepted and merged" in out and "[untested]" in out  # the merge commit holds a file no test covered
     t = task(project)
@@ -327,7 +338,7 @@ def test_the_commit_an_acceptance_makes_is_not_counted_as_one_it_left_out(projec
     out = ok(rl("task", "accept", "T-0002", who=S))
     assert "accepted and merged" in out and "commit(s)" not in out  # the branch follows the merge commit: nothing is left out
     wt = flow.worktree(project, "T-0002")
-    assert git(wt, "rev-parse", "HEAD") == git(project.project.root, "rev-parse", "HEAD")
+    assert git(wt, "rev-parse", "HEAD") == git(route_of(project)[0], "rev-parse", "HEAD")
 
 
 # -- review point 3 (first round): a scientist's delivery keeps what it is given, an output is kept by its plain name -----

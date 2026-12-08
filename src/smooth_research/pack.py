@@ -27,7 +27,8 @@ from .roles import Actor, parse, task_of
 from .runs import attempt_status, executing
 from .schema import TASK_DONE
 from .store import Store, Tx, _sort_key
-from .tasks import command_text, dispatch_wait, phase_tasks, schedule_lines, waits_on, work_dir
+from .tasks import (command_text, dispatch_wait, merge_target, phase_tasks, schedule_lines, target_label, waits_on,
+                    work_dir)
 from .usage_view import task_usage_short, usage_line
 from .util import RLError, now_utc
 from .verify import design_count, hypothesis_lines, task_lines
@@ -580,15 +581,19 @@ def _task_card(store: Store, tx: Tx, t: dict) -> list[str]:
         if t.get(key) not in (None, ""):
             value = _worktree(store, t) if key == "worktree" else str(t[key])
             lines.append(f"{key}: {value if len(value) <= 400 else value[:400] + f'… (rl show {t['id']})'}")
+    if t["kind"] in ("execute", "prep") and merge_target(tx, t):  # a task under a route: its code goes to the route's branch
+        lines.append(f"merges into: {merge_target(tx, t)} (the route's branch: accepting it brings its code there, the "
+                     "route reaches the mainline when it is accepted)")
     wait = dispatch_wait(tx, t)
     if wait:
         lines.append(f"dispatch wait: {wait.text}")
     waiting = [dep for dep in waits_on(tx, t["id"]) if not wait or dep != wait.target]
     if waiting:
+        into = " and ".join(sorted({target_label(merge_target(tx, tx.require(d, "Task"))) for d in waiting}))
         lines.append(f"waits on {', '.join(waiting)} (not accepted yet): " + (
-            "do what does not need it (you may end your turn: when it is accepted you are told, and rl inbox lists it), "
-            "then merge the mainline into the branch" if t.get("worktree") else "its branch is made from the mainline when it is "
-            "accepted, and its holder is told"))
+            f"do what does not need it (you may end your turn: when it is accepted you are told, and rl inbox lists it), "
+            f"then merge {into} into the branch" if t.get("worktree") else f"its branch is made from "
+            f"{target_label(merge_target(tx, t))} when it is accepted, and its holder is told"))
     lines += [f"flag: {flagline(f)}" for f in open_flags(tx, store.project, t)]  # the ones still standing (5.3)
     return lines
 
@@ -604,7 +609,7 @@ def source_lines(store: Store, h: dict) -> list[str]:
     return [f"  source: {where}{missing}" + (f" § {section}" if section else "")]
 
 
-def _output_where(store: Store, tid: str, path: str, commit: str | None = None) -> str:
+def _output_where(store: Store, tid: str, path: str, commit: str | None = None, into: str = "the mainline") -> str:
     """An output of another task, as it can be read from here (design 12-01, G1; review point 5): the file of the commit that
     task delivered, which stays what it was, named by the repository's own object name (the commit and the path from the
     top of the repository, one quoted word: the same file from any directory, a name with spaces too). Nothing is asked of
@@ -621,7 +626,7 @@ def _output_where(store: Store, tid: str, path: str, commit: str | None = None) 
     except RLError:  # restored away from its repository (rl restore): the commit and the path are what the records hold
         return (f"{path} (delivered in {commit[:12]}: read it in the repository the project came from, where the path is "
                 "relative to the project's directory)")
-    return f"{path} (as delivered: git show {shlex.quote(name)}; once {tid} is accepted and you have merged the mainline, " \
+    return f"{path} (as delivered: git show {shlex.quote(name)}; once {tid} is accepted and you have merged {into}, " \
            "the same path in your own checkout)"
 
 
@@ -951,7 +956,8 @@ def _researcher(store: Store, tx: Tx, actor: Actor) -> list[Block]:
 
     def deps() -> list[str]:
         return [f"{d['id']} {tx.require(d['id'])['title']}: " + ", ".join(
-            _output_where(store, d["id"], o["path"] if isinstance(o, dict) else o, tx.require(d["id"]).get("delivered_commit"))
+            _output_where(store, d["id"], o["path"] if isinstance(o, dict) else o, tx.require(d["id"]).get("delivered_commit"),
+                          target_label(merge_target(tx, tx.require(d["id"]))))
             for o in tx.require(d["id"]).get("outputs") or [])
             for d in tx.out(t["id"], "depends_on")]
 

@@ -7,7 +7,7 @@ import json
 import flow
 import pytest
 from flow import ok
-from test_accept_merge import R, S, move_mainline, prep
+from test_accept_merge import R, S, move_target, prep
 from test_git_in_lock import busy  # noqa: F401  (a project with merge checks owed and a branch behind)
 
 from smooth_research import gitops, hooks, inbox
@@ -44,7 +44,7 @@ def owed(project, rl):
     prep(project, rl)
     ok(rl("task", "test", "T-0002", who=R))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who=R))
-    move_mainline(project)
+    move_target(project)
     assert "[untested]" in ok(rl("task", "accept", "T-0002", who=S))
     return project
 

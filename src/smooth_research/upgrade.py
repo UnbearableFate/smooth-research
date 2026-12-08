@@ -183,6 +183,9 @@ MIGRATIONS: list[Migration] = [
     Migration(11, "tree approval handoffs and prompt deliveries are recorded from this version on", lambda tx: []),
     Migration(12, "a consultation can name the routes it is about; a plan review is a review kind; existing records "
                   "have neither", lambda tx: []),
+    Migration(13, "a task records the branch its acceptance merged it into (Task.merge_into) and the tip of that target "
+                  "in its test records; existing records have neither and are read as merged into the mainline",
+              lambda tx: []),
 ]
 
 

@@ -1001,7 +1001,7 @@ def link(store: Store, source: str, rel: str, target: str, note: str | None = No
                                                                                               "cancelled"):
         # a researcher that found a missing prerequisite (ownership design 3.6): nobody is woken now
         nxt.append(f"{source} waits on {target}: do what you can without it (you may end your turn: when {target} is "
-                   f"accepted its holder is told, and merges the mainline then)")
+                   f"accepted its holder is told, and merges what it was accepted into then)")
     return {"summary": f"{source} {rel} {target}", "next": nxt} if nxt else {"summary": f"{source} {rel} {target}"}
 
 

@@ -1,12 +1,14 @@
 """Git for task branches and worktrees, design commits, protected scope and the merge on acceptance (design 6.5).
 
-Every task that is claimed gets a branch and a worktree <repository>-worktrees/<the branch without sr/>, made from the
-mainline at that moment: the branch is sr/<project id>/T-xxxx for a project made after design 12-01 (D2: a second
-project in the same repository does not meet the first one's branches and directories), sr/T-xxxx for an older one. Acceptance merges: a merge commit of the delivered commit and the mainline is made
-without touching any checkout and the mainline moves to it (a fast-forward of the main checkout); the task branch
-then follows. No test runs at acceptance (llm-opt bugfix design 1.3): the researcher tests in its own worktree
-before delivering, and a merge commit nobody tested is flagged for its acceptor to test. Only the CLI moves the
-mainline.
+Every task that is claimed gets a branch and a worktree <repository>-worktrees/<the branch without sr/>, made from where
+its acceptance will merge it at that moment (design 2026-12-08, 3.2: the branch of the route it is part of, else the
+mainline): the branch is sr/<project id>/T-xxxx for a project made after design 12-01 (D2: a second project in the same
+repository does not meet the first one's branches and directories), sr/T-xxxx for an older one. Acceptance merges: a
+merge commit of the delivered commit and the merge target is made without touching any checkout and the target moves to
+it (the mainline: a fast-forward of the main checkout; a route's branch: a fast-forward in the worktree that has it, else
+of the ref); the task branch then follows. No test runs at acceptance (llm-opt bugfix design 1.3): the researcher tests
+in its own worktree before delivering, and a merge commit nobody tested is flagged for its acceptor to test. Only the
+CLI moves a merge target.
 """
 
 from __future__ import annotations
@@ -114,13 +116,19 @@ def worktree_path(project: Project, task_id: str) -> Path:
     return project.worktrees_dir / branch_name(project, task_id).removeprefix("sr/")
 
 
+def branch_worktree(project: Project, branch: str) -> Path:
+    """Where a task branch's worktree is (the branch's name without its sr/), read from the name alone."""
+    return project.worktrees_dir / branch.removeprefix("sr/")
+
+
 def checkout_in(project: Project, task_id: str) -> Path:
     """The project's directory inside a task's worktree (where its sessions work)."""
     return worktree_path(project, task_id) / prefix(project)
 
 
-def make_worktree(project: Project, task_id: str) -> tuple[str, Path]:
-    """The task's branch and worktree, made from the mainline on first use, then reused."""
+def make_worktree(project: Project, task_id: str, start: str | None = None) -> tuple[str, Path]:
+    """The task's branch and worktree, made on first use from where its acceptance will merge it (start: the branch of
+    the route it is part of, design 2026-12-08, 3.2; none, or a branch that is gone: the mainline), then reused."""
     root, branch = top(project), branch_name(project, task_id)
     path = worktree_path(project, task_id)
     if not path.exists():
@@ -128,8 +136,34 @@ def make_worktree(project: Project, task_id: str) -> tuple[str, Path]:
         if git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False):
             git(root, "worktree", "add", str(path), branch)
         else:
-            git(root, "worktree", "add", "-b", branch, str(path), mainline(project))
+            from_ = start if start and rev(project, f"refs/heads/{start}") else mainline(project)
+            git(root, "worktree", "add", "-b", branch, str(path), from_)
     return branch, path
+
+
+def target_name(project: Project, target: str | None) -> str:
+    """The branch an acceptance merges into: a route's branch (target), else the mainline."""
+    return target or mainline(project)
+
+
+def target_tip(project: Project, target: str | None = None) -> str | None:
+    """The commit the merge target is at (the mainline when none), or None when git cannot say or the branch is gone."""
+    try:
+        return rev(project, f"refs/heads/{target}") if target else rev(project, mainline(project))
+    except RLError:
+        return None
+
+
+def checked_out_in(project: Project, branch: str) -> Path | None:
+    """The worktree that has the branch checked out (git allows one), or None."""
+    out = git(top(project), "worktree", "list", "--porcelain", check=False)
+    here = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            here = Path(line[len("worktree "):])
+        elif line == f"branch refs/heads/{branch}":
+            return here
+    return None
 
 
 def head(project: Project, task_id: str) -> str:
@@ -329,13 +363,17 @@ def commits_after_known(project: Project, base: str, delivered: str | None, bran
     return probe(f"commits-after {base} {delivered or ''} {branch or ''}", lambda: _quietly(ask))
 
 
-def merge_candidate(project: Project, task_id: str, delivered: str) -> tuple[str | None, list[str], bool]:
-    """The commit an acceptance tests and moves the mainline to, made from the delivered commit itself (never from
-    whatever the task branch holds now) without touching any checkout: a merge commit of the delivery (first
-    parent) and the mainline. (commit, [], contained) or (None, conflicting files, False). A mainline that already
-    holds the delivery is its own candidate (contained: decided here, from the one reading of the mainline)."""
+def merge_candidate(project: Project, task_id: str, delivered: str,
+                    target: str | None = None) -> tuple[str | None, list[str], bool]:
+    """The commit an acceptance tests and moves its merge target to (the mainline, or the branch of the route the task is
+    part of), made from the delivered commit itself (never from whatever the task branch holds now) without touching
+    any checkout: a merge commit of the delivery (first parent) and the target. (commit, [], contained) or (None,
+    conflicting files, False). A target that already holds the delivery is its own candidate (contained: decided here,
+    from the one reading of the target)."""
     root = top(project)
-    main = rev(project, mainline(project))
+    main = target_tip(project, target)
+    if not main:
+        raise RLError("INVALID", f"{target} is not a branch of this repository any more: the acceptance has no target to merge into")
     if is_ancestor(project, delivered, main):
         return main, [], True
     out = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", delivered, main],
@@ -348,7 +386,7 @@ def merge_candidate(project: Project, task_id: str, delivered: str) -> tuple[str
                                  f"{out.returncode}): {(out.stderr or out.stdout).strip()[-300:]}")
     tree = lines[0].strip()
     commit = git(root, "commit-tree", tree, "-p", delivered, "-p", main, "-m",
-                 f"Merge {mainline(project)} into {branch_name(project, task_id)} for acceptance of {task_id}")
+                 f"Merge {target_name(project, target)} into {branch_name(project, task_id)} for acceptance of {task_id}")
     return commit, [], False
 
 
@@ -418,15 +456,64 @@ def move_mainline(project: Project, commit: str) -> tuple[str, str] | None:
     return "other", why
 
 
+def move_target(project: Project, commit: str, target: str | None = None) -> tuple[str, str] | None:
+    """Fast-forward the merge target to commit: the mainline in the main checkout (move_mainline), or a route's branch, in
+    the worktree that has it checked out (the scientist's: its code is there at once), else by moving the ref. None when
+    it moved; else (kind, why) as move_mainline says, "checkout" naming the worktree that refused."""
+    if target is None:
+        return move_mainline(project, commit)
+    tip = target_tip(project, target)
+    if not tip:
+        return "other", f"{target} is not a branch of this repository any more"
+    if tip == commit:
+        return None
+    here = checked_out_in(project, target)
+    if here is None:
+        out = subprocess.run(["git", "update-ref", f"refs/heads/{target}", commit, tip], cwd=top(project),
+                             capture_output=True, text=True, timeout=120)
+        if out.returncode == 0:
+            return None
+    else:
+        out = subprocess.run(["git", "merge", "--ff-only", commit], cwd=here, capture_output=True, text=True, timeout=120)
+        if out.returncode == 0:
+            return None
+    why = (out.stderr or out.stdout).strip()[-400:]
+    now = target_tip(project, target)
+    if now and now != commit and not is_ancestor(project, now, commit):
+        return "moved", f"{target} is at {now[:12]} now, not the commit this merge was made on: {why}"
+    if here is not None:
+        return "checkout", (f"{target} is checked out in {here}, which refused the merge (uncommitted changes in the way, or "
+                            f"files or permissions): {why}")
+    return "other", why
+
+
+def own_paths(project: Project, head: str, merged: list[tuple[str, str]], other: str | None) -> list[str]:
+    """The paths the commits of a branch's own owner changed on it: its commits that are no merge and not on `other` (the
+    mainline), leaving out the commits of the tasks accepted into it (merged: each one's (delivery, target) parents of
+    its merge commit, so the owner's earlier commits that the task started from stay). Nothing here asks what a merge
+    commit's conflict resolution changed (design 2026-12-08, 3.2)."""
+    root = top(project)
+
+    def listed(*spec: str) -> list[str]:
+        out = git(root, "log", "--no-merges", "--format=%H", *spec, check=False)
+        return [x for x in out.split() if x]
+
+    mine = listed(head, *([f"^{other}"] if other else []))
+    taken = {c for delivery, before in merged for c in listed(delivery, f"^{before}")}
+    paths: list[str] = []
+    for commit in mine:
+        if commit in taken:
+            continue
+        out = subprocess.run(["git", "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit], cwd=root,
+                             capture_output=True, text=True, errors="replace", timeout=60)
+        paths += [x for x in out.stdout.split("\0") if x]
+    return list(dict.fromkeys(paths))
+
+
 def only_under(project: Project, base: str, tip: str, allowed: str) -> list[str]:
     """Paths changed between base and tip outside the project-relative directory allowed."""
     want = prefix(project) + allowed.rstrip("/") + "/"
     return [p for p in changed_paths(project, base, tip) if not p.startswith(want)]
-
-
-def fork_point(project: Project, task_id: str) -> str | None:
-    """Where the task branch left the mainline."""
-    return git(top(project), "merge-base", mainline(project), branch_name(project, task_id), check=False) or None
 
 
 def output_path(path: str, root: Path | None = None) -> str | None:
@@ -597,13 +684,13 @@ def holds_known(project: Project, commit: str, ref: str) -> bool | None:
     return probe(f"holds {ref} {commit}", lambda: contains(project, commit, ref))
 
 
-def mainline_known(project: Project) -> tuple[str, list[str]] | None:
-    """The commit the mainline is at and the submodule paths it records, asked as one question (probe); None when git
-    cannot say or has not been asked."""
+def mainline_known(project: Project, target: str | None = None) -> tuple[str, list[str]] | None:
+    """The commit the merge target (the mainline, or a route's branch) is at and the submodule paths it records, asked as
+    one question (probe); None when git cannot say or has not been asked."""
     def ask():
-        tip = mainline_tip(project)
+        tip = target_tip(project, target)
         return (tip, gitlinks(project, tip)) if tip else None
-    return probe("mainline", ask)
+    return probe(f"mainline {target}" if target else "mainline", ask)
 
 
 def head_known(project: Project, task_id: str) -> str | None:

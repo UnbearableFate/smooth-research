@@ -142,7 +142,7 @@ def test_the_cards_say_what_to_test_before_review_merge_and_clean_up():
     rev = " ".join(cards.card("reviewer", "design").split())
     assert "test records in your pack" in rev and "a method finding" in rev and "counts in the review request" not in rev
     res = " ".join(cards.RESEARCHER.split())
-    assert "merge the mainline" in res and "Delivery and acceptance run no test" in res
+    assert "merge the target" in res and "Delivery and acceptance run no test" in res
     p = build_parser()
     sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction)).choices["experiment"]
     sset = next(a for a in sub._actions if isinstance(a, argparse._SubParsersAction)).choices["set"]

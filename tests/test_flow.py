@@ -202,27 +202,41 @@ def test_a_note_does_not_hide_an_end_and_a_job_id_of_two_executors_is_not_guesse
         assert tx.require("ATT-0002-1")["execution_state"] == "queued"
 
 
-def test_acceptance_merges_into_the_mainline_after_tests(project, rl):
+def test_acceptance_merges_into_the_routes_branch_and_the_route_reaches_the_mainline_when_it_is_accepted(project, rl):
     flow.delivered(project, rl)
     s = "scientist-H1"
     assert types(project, s) == ["hypothesis-task", "task-conclusion"]
     out = ok(rl("task", "accept", "T-0002", who=s))
-    assert "merged" in out
-    top = gitops.top(project.project)
-    assert (top / "src" / "avg" / "sim.py").is_file()  # the mainline moved to the merge
+    assert "merged" in out and "the route's branch" in out
+    top, route = gitops.top(project.project), flow.worktree(project, "T-0001")
+    assert (route / "src" / "avg" / "sim.py").is_file()  # the scientist's worktree has the code at once
+    assert (route / "research" / "work" / "T-0002" / "mean3-0.json").is_file()
+    assert not (top / "src" / "avg" / "sim.py").exists()  # the mainline has it when the route is accepted
+    with project.read() as tx:
+        assert tx.require("T-0002")["merge_into"] == gitops.branch_name(project.project, "T-0001")
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "d", "--means", "m", who=s))
+    ok(rl("review", "request", "D-0003", who=s))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", "D-0003", who="reviewer-RV-0002"))
+    ok(rl("decide", "--final", "D-0003", who=s))
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "averaging helps", who=s))
+    ok(rl("task", "accept", "T-0001", who="coordinator"))
+    assert (top / "src" / "avg" / "sim.py").is_file()  # now the mainline moved to the route's merge
     assert (top / "research" / "work" / "T-0002" / "mean3-0.json").is_file()
+    with project.read() as tx:
+        assert tx.require("T-0001").get("merge_into") is None  # a hypothesis task goes into the mainline
 
 
-def test_a_merge_conflict_leaves_the_mainline_and_goes_to_the_scientist(project, rl):
+def test_a_merge_conflict_leaves_the_routes_branch_and_goes_to_the_scientist(project, rl):
     flow.delivered(project, rl)
-    top = gitops.top(project.project)
-    (top / "src" / "avg").mkdir(parents=True, exist_ok=True)
-    (top / "src" / "avg" / "sim.py").write_text("x = 1\n")
-    git(top, "add", "-A")
-    git(top, "commit", "-qm", "conflicting change")
-    before = git(top, "rev-parse", "HEAD")
-    rl("task", "accept", "T-0002", who="scientist-H1")
-    assert git(top, "rev-parse", "HEAD") == before
+    route = flow.worktree(project, "T-0001")
+    (route / "src" / "avg").mkdir(parents=True, exist_ok=True)
+    (route / "src" / "avg" / "sim.py").write_text("x = 1\n")
+    git(route, "add", "-A")
+    git(route, "commit", "-qm", "conflicting change")
+    before = git(route, "rev-parse", "HEAD")
+    out = ok(rl("task", "accept", "T-0002", who="scientist-H1"))
+    assert git(route, "rev-parse", "HEAD") == before and "NOT merged, the route's branch" in out and "did not move" in out
     assert "merge-conflict" in types(project, "scientist-H1")
 
 

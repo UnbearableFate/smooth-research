@@ -51,7 +51,7 @@ def mainline_text(tx: Tx, project: Project, task: dict) -> str | None:
     an acceptance."""
     if task["state"] != "accepted" or not task.get("merge_commit"):
         return None
-    from .tasks import merge_state, test_state
+    from .tasks import merge_state, target_label, test_state
     state = merge_state(tx, project, task)  # flagged, or failed at the merge commit since (owed a check then)
     if state is not None:
         if state.outcome == "unknown":
@@ -59,7 +59,7 @@ def mainline_text(tx: Tx, project: Project, task: dict) -> str | None:
         if state.outcome == "pass":
             return f"merge {state.commit[:12]} " + state.text()
         if state.outcome == "fail":
-            return f"merge test FAILED on the mainline: {state.text()} (merge-failed)"
+            return f"merge test FAILED on {target_label(task.get('merge_into'))}: {state.text()} (merge-failed)"
         return f"merge {state.commit[:12]} not tested (flag untested)"
     accepted = [e for e in tx.all("Event", entity_id=task["id"]) if e["type"] == "task.accepted"]
     newer = accepted and any(e["type"] == "task.merging" for e in tx.all("Event", entity_id=task["id"])
@@ -221,13 +221,16 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
         except RLError:
             lines.append(f"protected  {UNKNOWN}")
 
+        from .tasks import merge_target, target_label
+        into = merge_target(tx, task)
+        where = target_label(into)  # what the acceptance merges into: the mainline, or the route's branch
+
         def on_main() -> str:
-            main = gitops.mainline(project)
+            main = gitops.target_name(project, into)
             fork = gitops.git(gitops.top(project), "merge-base", base, main, check=False)
             found = ", ".join(gitops.protected_changes(project, fork, main, units)) if fork else ""
-            return (f"changed on the mainline since design: {found}" if found
-                    else "unchanged on the mainline since design")
-        lines.append("protected  on the mainline: " + _safe(on_main, default=UNKNOWN))
+            return (f"changed on {where} since design: {found}" if found else f"unchanged on {where} since design")
+        lines.append(f"protected  on {where}: " + _safe(on_main, default=UNKNOWN))
     if tip and task["kind"] in ("execute", "prep"):
         from .tasks import test_command, test_state
         what = "semantic tests" if task["kind"] == "execute" else "done check"
@@ -235,7 +238,8 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
                      f"({test_command(tx, task)})")
     main_line = mainline_text(tx, project, task)
     if main_line:
-        lines.append(f"mainline   {main_line}")
+        lines.append(f"route      into {task['merge_into']}: {main_line}" if task.get("merge_into")
+                     else f"mainline   {main_line}")
     lines.append("usage      " + usage_line(tx, task))
     outputs = task.get("outputs") or []
     lines.append(f"outputs    {len(outputs)} registered" + (f": {', '.join(o['path'] for o in outputs[:4])}"

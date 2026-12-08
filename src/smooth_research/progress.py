@@ -23,6 +23,7 @@ from .research import (IDLE_NEXT, STAGE, design_id, last_final, parent_of, range
 from .runs import attempt_status, executing, hears, settled
 from .schema import TASK_DONE
 from .store import Tx
+from .tasks import merge_target, target_label
 
 MOST = 3  # lines of one answer
 HINT_SECONDS = 8  # what working out a hint may take in all: past it the command prints no hint
@@ -168,8 +169,9 @@ def _test_how(tx: Tx, project, task: dict, head: str | None, changed: list[str])
 
 
 def _commit_and_test(tx: Tx, project, task: dict, tested: tuple, merge: bool = True) -> list[str] | None:
-    """The step before a delivery (or, for a design, before its review): commit what is to be tested, bring the mainline
-    in (not for a design), test. None when the tests pass at the committed head (or none is asked)."""
+    """The step before a delivery (or, for a design, before its review): commit what is to be tested, bring in what the
+    acceptance merges into (the mainline, or the route's branch; not for a design), test. None when the tests pass at the
+    committed head (or none is asked)."""
     passed, changed, head = tested
     if passed is None or (passed and not changed):
         return None
@@ -179,7 +181,8 @@ def _commit_and_test(tx: Tx, project, task: dict, tested: tuple, merge: bool = T
         lead = "commit what you changed since, "
     else:
         lead = "commit what is to be tested, "
-    return [f"{lead}{'merge the mainline into your branch, ' if merge else ''}then "
+    into = target_label(merge_target(tx, task))
+    return [f"{lead}{f'merge {into} into your branch, ' if merge else ''}then "
             f"{_test_how(tx, project, task, head, changed)}"]
 
 
@@ -612,8 +615,8 @@ def _after_evidence(tx: Tx, project, actor, tid: str) -> list[str]:
     left = _runs_left(tx, project, task)
     if left or _unsettled_ends(tx, task):
         return left[:MOST]
-    return [f"commit what you deliver (checkpoints and other raw files stay out of Git), merge the mainline into your "
-            f"branch, then {_test_how(tx, project, task, None, [])}; after it passes, rl task deliver {tid} "
+    return [f"commit what you deliver (checkpoints and other raw files stay out of Git), merge "
+            f"{target_label(merge_target(tx, task))} into your branch, then {_test_how(tx, project, task, None, [])}; after it passes, rl task deliver {tid} "
             "--conclusion \"..\" --limitations \"..\" [--outputs ..]"]
 
 
