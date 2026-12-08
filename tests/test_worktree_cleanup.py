@@ -35,11 +35,11 @@ def test_an_accept_with_nothing_left_gives_the_remove_command_and_removes_nothin
     path = gitops.worktree_path(project.project, "T-0002")
     assert f"git worktree remove {path}" in out and "no --force" in out
     branch = gitops.branch_name(project.project, "T-0002")
-    assert "no session or background process" in out and f"{branch} stays" in out
+    assert "no session or background process" in out and f"git update-ref -d refs/heads/{branch} " in out
     assert path.is_dir() and git(project.project.root, "rev-parse", "--verify", branch)
     assert "rm -rf" not in out and "prune" not in out
     doctor = ok(rl("doctor"))
-    assert "worktrees of accepted tasks still there (1)" in doctor and f"git worktree remove {path}" in doctor
+    assert "worktrees and branches of finished tasks still there (1)" in doctor and f"git worktree remove {path}" in doctor
 
 
 def test_a_merge_check_holds_the_worktree_until_its_test_passes(project, rl):

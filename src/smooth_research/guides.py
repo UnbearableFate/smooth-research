@@ -55,19 +55,25 @@ The answer comes back to you as an advice item. The scientist of each route stil
 stages for that route are theirs to adopt. What concerns the rest (new main hypotheses, stages of a route not yet
 tested or already decided, a route to retire) is the user's: tell them, and for what they want taken forward run `rl
 tree open --from <answer document> --note "<their words>"`; the tree builder drafts only what they ask for."""),
-    Guide("subagents", ("scientist",),
+    Guide("subagents", ("scientist", "researcher"),
           "work of minutes goes to a subagent of your own",
           """Work of minutes (a short prep task, a trial run), and reading code, logs or results, may go to a subagent on a
-lower model tier: the one the pack head names. Reading needs no task: a read-only subagent. A prep task's subagent
-works alone in the task's worktree (`rl show T-x`; stay out of it meanwhile), commits, merges the task's target (its
-route's branch, else the mainline) and runs `rl task test T-x` until the done check passes; you deliver and accept. A subagent claims no task, writes no record and
-talks to no other session. The tree is drafted by a session of its own (the tree builder), not by a subagent.""",
+lower model tier: the one the pack head names. Reading needs no task: a read-only subagent. A subagent for part of a
+task works alone in the task's worktree (`rl show T-x`; stay out of it meanwhile), commits, merges the task's target (its
+route's branch, else the mainline) and runs `rl task test T-x` until the done check passes; you deliver (a scientist
+accepts too). A subagent claims no task, writes no record and talks to no other session. The tree is drafted by a session
+of its own (the tree builder), not by a subagent.
+Several subagents changing code at the same time each get a worktree and a branch of their own, made from the task's
+branch; before you deliver, `git merge` their branches into the task's branch, then remove their worktrees and branches
+(`git worktree remove <path>`, `git branch -d <name>`). `rl task test` and `rl task deliver` list the ones left.""",
           {"claude": """Claude Code: the Agent tool. Start a fresh subagent with your brief, not `fork`: a fork keeps your model and
-rereads your whole conversation. One subagent per worktree, without `isolation: worktree` (that makes a worktree rl
-does not know). Its family is the pack head's `model` (sonnet, opus, haiku, fable), its @effort is `effort`.""",
+rereads your whole conversation. One subagent at a time works in the task's worktree; for several at once give each
+`isolation: worktree`, which makes a worktree and branch rl does not know: clear them as above. Its family is the pack
+head's `model` (sonnet, opus, haiku, fable), its @effort is `effort`.""",
            "codex": """Codex: start a new subagent with your brief alone, not one that carries your conversation. Give it rl's
-absolute path (it is not on PATH) and, for a task's work, the task's worktree; one subagent per worktree. It runs on
-the model the pack head names, at its @effort."""}),
+absolute path (it is not on PATH) and, for a task's work, the task's worktree. One subagent at a time works there; for
+several at once make each a worktree from the task's branch (`git worktree add -b <name> <path>`, run in the task's
+worktree). It runs on the model the pack head names, at its @effort."""}),
     Guide("stages", ("scientist",),
           "a stage fails or will not be run, or a different claim comes up",
           """A stage that fails: go on from an earlier one, try another way, or stop. Retire the stages you will not run:

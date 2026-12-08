@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import compute, documents, flags, gitops, manifest
+from . import branches, compute, documents, flags, gitops, manifest
 from .flags import Flags
 from .project import tests_mode
 from .research import design_key, sealed_copy, task_design, task_experiment
@@ -405,7 +405,7 @@ def cancel(store: Store, actor: Actor, tid: str, reason: str) -> dict:
     return _result(tid, f"{tid} cancelled: {reason} (running jobs are not cancelled by this)", fl, close=[tid],
                    wake=list(dict.fromkeys(told)) or None, warnings=warnings,
                    next=[f"{d['id']} waited on {tid} and waits on nothing now: its holder or creator decides how it "
-                         "goes on" for d in freed])
+                         "goes on" for d in freed] + worktree_hint(store, tid))
 
 
 # -- tests ----------------------------------------------------------------------------------------------------
@@ -607,6 +607,8 @@ def test(store: Store, actor: Actor, tid: str, record: str | None = None, commit
     if same:
         said = f"\n{attempt}'s result ({outcome}) was recorded already; its source check is now {checked}" + (
             "" if checked == "ok" else ": it no longer counts for any commit")
+    if ok and not record:  # the last step before delivering: what no task owns is listed now (design 3.3)
+        warnings = warnings + _leftover_warnings(store, tid)
     out = {**_result(tid, f"{tid} tests {'pass' if ok else 'FAIL'} at {at[:12]} ({command})"
                      + ("" if ok else f": {detail}") + _manifest_note(store, tid, at) + said
                      + "".join(f"\n{t}" for t in tidy), fl, warnings=warnings),
@@ -1215,37 +1217,122 @@ def cleanup_waits(tx: Tx, project, task: dict) -> list[str]:
     return waits
 
 
-def removal_text(tid: str, path, branch: str) -> str:
-    """How an accepted task's worktree is removed, when the records know of nothing left to do there."""
-    return (f"{tid}'s worktree {path}: the records know of no merge check, job or result handling left there. "
-            f"The acceptor decides whether to remove it: git worktree remove {path} (no --force; it removes "
+def ended_target(tx: Tx, task: dict) -> str | None:
+    """The merge target an ended task's branch is judged against: what its acceptance recorded; for a cancelled task, where
+    its code would go now (the branch of the route above it that still takes work, else the mainline)."""
+    return task.get("merge_into") if task["state"] == "accepted" else merge_target(tx, task)
+
+
+def branch_lines(tx: Tx, project, task: dict, f: branches.Facts | None) -> list[str]:
+    """The lines about an ended task's own branch (branches.deletion_lines): none while git has not said (f is None)."""
+    if f is None:
+        return []
+    runs = branches.runs_on(tx, task["id"], f.all_ahead) if f.all_ahead else []
+    branch = task.get("branch") or gitops.branch_name(project, task["id"])
+    return branches.deletion_lines(branch, target_label(ended_target(tx, task)), f, runs)
+
+
+def _owned(tx: Tx, project, tasks: list[dict] | None = None) -> dict[str, str]:
+    """The task worktrees of the records: path -> task id."""
+    out = {}
+    for t in tasks if tasks is not None else tx.all("Task"):
+        if t.get("worktree"):
+            try:
+                out[str(gitops.worktree_path(project, t["id"]))] = t["id"]
+            except RLError:
+                pass
+    return out
+
+
+def _holder_note(task: dict) -> str | None:
+    """Whose session has to stop before the worktree goes: a cancelled task's holder, or the scientist of a route the
+    coordinator accepted (its session directory is this worktree)."""
+    if task.get("holder") and (task["state"] == "cancelled" or task["kind"] == "hypothesis"):
+        return task["holder"]
+    return None
+
+
+def removal_text(tid: str, path, lines: list[str], session: str | None = None, nested: list[str] = ()) -> str:
+    """How an ended task's worktree is removed, when the records know of nothing left to do there, and what comes after:
+    the commands that delete its branch (branches.deletion_lines)."""
+    wait = f"; {session}'s session has to stop first: its directory is this worktree" if session else ""
+    inside = (" Others are inside it, and git worktree remove refuses while they are: " + "; ".join(nested) + ".") \
+        if nested else ""
+    after = (" " + " ".join(lines)) if lines else ""
+    return (f"{tid}'s worktree {path}: the records know of no merge check, job or result handling left there.{inside} "
+            f"The one who decides whether to remove it: git worktree remove {path} (no --force; it removes "
             f"ignored files such as .venv too; first make sure no session or background process still works "
-            f"there; the branch {branch} stays). If git refuses (submodules, changes, "
+            f"there{wait}).{after} If git refuses (submodules, changes, "
             "untracked files), look at the worktree and its submodules and keep what is needed")
 
 
-def worktree_hint(store: Store, tid: str) -> list[str]:
-    """The lines about an accepted task's worktree for its acceptor (009 design 2.3): what the records still have
-    to do there, or the command that removes it with what to look at first; the registered results read from it.
-    rl never removes it: whether nobody works there and nothing in it is needed only its acceptor can see."""
+def _kids_left(store: Store, kids: list[dict]) -> list[str]:
+    """The worktrees and branches that ended tasks left, as lines (the ones that opened them clear them)."""
+    out = []
+    for kid in kids:
+        if kid["state"] not in ("accepted", "cancelled"):
+            continue
+        try:
+            kpath, kbranch = gitops.worktree_path(store.project, kid["id"]), kid.get("branch")
+        except RLError:
+            continue
+        have = [x for x in (f"worktree {kpath}" if kpath.is_dir() else "",
+                            f"branch {kbranch}" if kbranch and gitops.target_tip(store.project, kbranch) else "") if x]
+        if have:
+            out.append(f"{kid['id']} ({kid['state']}) left its {' and '.join(have)}: its scientist clears it, or you do")
+    return out
+
+
+def _leftover_warnings(store: Store, tid: str, children: bool = False) -> list[str]:
+    """The worktrees and branches no task of the records owns (branches.extras), and with children the ones the route's
+    ended tasks left: listed to the one about to deliver, with git's commands. A warning only: nothing is refused or
+    recorded (design 2026-12-08, 3.3)."""
     try:
         with store.read() as tx:
             task = tx.require(tid, "Task")
-            if task["state"] != "accepted" or not task.get("worktree"):
-                return []
-            path = gitops.worktree_path(store.project, tid)
-            if not path.is_dir():
-                return []
-            waits = cleanup_waits(tx, store.project, task)
-            read_here, maybe = _results_in(tx, store.project, task, path)
+            owned = _owned(tx, store.project)
+            kids = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")] if children else []
+        found = branches.extras(store.project, owned, task)
+        return _kids_left(store, kids) + branches.extra_lines(store.project, found, task)
     except RLError:
         return []
+
+
+def worktree_hint(store: Store, tid: str) -> list[str]:
+    """The lines about an ended (accepted or cancelled) task's worktree and branch for the one who decides (009 design
+    2.3; design 2026-12-08, 3.4): what the records still have to do there, or the command that removes it with what to look
+    at first, then the commands that delete its branch, locally and on the remote; the registered results read from it.
+    rl never removes anything: whether nobody works there and nothing in it is needed only the person can see."""
+    try:
+        with store.read() as tx:
+            task = tx.require(tid, "Task")
+            if task["state"] not in ("accepted", "cancelled") or not task.get("worktree"):
+                return []
+            path = gitops.worktree_path(store.project, tid)
+            here = path.is_dir()
+            waits = cleanup_waits(tx, store.project, task) if here else []
+            read_here, maybe = _results_in(tx, store.project, task, path) if here else ([], [])
+            owned = _owned(tx, store.project)
+            target = ended_target(tx, task)
+            kids = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")] if task["kind"] == "hypothesis" else []
+    except RLError:
+        return []
+    branch = task.get("branch") or gitops.branch_name(store.project, tid)
+    try:  # git, outside the records' lock; what it cannot say is left out
+        f = branches.facts(store.project, branch, target)
+        nested = [e for e in branches.extras(store.project, owned, task) if e.kind == "worktree" and e.mine] if here else []
+    except RLError:
+        f, nested = None, []
+    with store.read() as tx:
+        lines = branch_lines(tx, store.project, task, f)
     out = []
-    if waits:
-        out.append(f"keep {tid}'s worktree {path} for now (the acceptor decides): still to do there: "
-                   + "; ".join(waits))
-    else:
-        out.append(removal_text(tid, path, task.get("branch") or gitops.branch_name(store.project, tid)))
+    if here and waits:
+        out.append(f"keep {tid}'s worktree {path} for now (the acceptor decides): still to do there: " + "; ".join(waits))
+    elif here:
+        out.append(removal_text(tid, path, lines, _holder_note(task), branches.extra_lines(store.project, nested, task)))
+    elif lines:
+        out.append(f"{tid}'s worktree is gone; its branch: " + " ".join(lines))
+    out += _kids_left(store, kids)  # what the scientist left of its own tasks: it does not stop the route's worktree going
     if read_here:
         out.append(f"registered results read from {tid}'s worktree (keep a copy elsewhere or confirm they are not "
                    f"needed; all {len(read_here)}): " + "; ".join(read_here))
@@ -1691,7 +1778,7 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
     to = decider(task) if public else answerer(None, task)
     out = _result(tid, f"{tid} delivered at {head[:12]}" + (" (replacing its earlier delivery, which stays in "
                                                            "Task.deliveries)" if replaces else ""), fl,
-                  warnings=warnings, wake=[to], next=nxt)
+                  warnings=warnings + _leftover_warnings(store, tid), wake=[to], next=nxt)
     if public and not any(f["code"] == "done-check" for f in fl.items):
         # the CLI accepts a public preparation task on its done check (6.4), as rl task accept would
         out["summary"] += "; " + _merge(store, tid, task["revision"], "cli", "merged automatically on delivery")
@@ -1809,7 +1896,9 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
                   f"comes back to you: merge the mainline into {gitops.branch_name(store.project, tid)}, resolve the "
                   f"conflicts, and deliver again to spare that"]
     return _result(tid, f"{tid} delivered; the coordinator receives it", fl,
-                   warnings=warnings + ([warn_stages] if warn_stages else []), next=behind, wake=[task["creator"]])
+                   warnings=warnings + ([warn_stages] if warn_stages else [])
+                   + (_leftover_warnings(store, tid, children=True) if task["kind"] == "hypothesis" else []),
+                   next=behind, wake=[task["creator"]])
 
 
 # -- acceptance -----------------------------------------------------------------------------------------------

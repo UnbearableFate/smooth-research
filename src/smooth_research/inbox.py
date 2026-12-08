@@ -389,10 +389,10 @@ class Rules:
         return self.items
 
     def other_worktrees(self) -> None:
-        """The worktrees of accepted hypothesis (and older tree and phase) tasks: reported like an execute task's
-        once nothing under them needs them (5.3)."""
+        """The worktrees of accepted hypothesis (and older tree and phase) tasks, and of cancelled tasks of any kind:
+        reported like an execute task's once nothing under them needs them (5.3; 2026-12-08, 3.4)."""
         for t in self.tasks:
-            if t["state"] == "accepted" and t["kind"] not in ("execute", "prep"):
+            if (t["state"] == "accepted" and t["kind"] not in ("execute", "prep")) or t["state"] == "cancelled":
                 self.cleanup_worktree(t)
 
     def scientist_tasks(self) -> None:
@@ -510,11 +510,14 @@ class Rules:
             gitops.dirty_known(self.project, t["id"])
 
     def cleanup_worktree(self, t: dict) -> None:
-        """An accepted task's worktree that the records need nothing from any more (design 2026-11-30 bugfix
-        010-012, 5.3): reported to its acceptor (to the coordinator when the acceptor's session is closed); it
-        leaves once the directory is gone or a reason to keep it appears. It is only listed (DELIVERY)."""
-        from . import gitops
-        from .tasks import _results_in, cleanup_waits, decider, removal_text
+        """An ended (accepted or cancelled) task's worktree that the records need nothing from any more (design
+        2026-11-30 bugfix 010-012, 5.3; 2026-12-08, 3.4): reported to the one who decides (to the coordinator when that
+        one's session is closed); it leaves once the directory is gone or a reason to keep it appears. It is only
+        listed (DELIVERY). The commands that delete its branch, locally and on the remote, come with it where git has
+        said the merge target holds it."""
+        from . import branches, gitops
+        from .tasks import (_holder_note, _owned, _results_in, branch_lines, cleanup_waits, decider, ended_target,
+                            removal_text)
         if self.project is None or not t.get("worktree"):
             return
         path = gitops.worktree_path(self.project, t["id"])
@@ -527,9 +530,15 @@ class Rules:
         if to != "coordinator" and not any(s["name"] == to and s["status"] == "open" for s in self.sessions):
             to = "coordinator"
         branch = t.get("branch") or gitops.branch_name(self.project, t["id"])
+        facts = branches.facts_known(self.project, branch, ended_target(self.tx, t))
+        found = branches.extras_known(self.project, _owned(self.tx, self.project, self.tasks), t)  # inside it: git refuses to remove it
+        nested = [e for e in found or [] if e.kind == "worktree" and e.mine]
+        what = "accepted" if t["state"] == "accepted" else "cancelled"
         self.add(type="cleanup-worktree", to=to, subject=t["id"], ask=f"remove {t['id']}'s worktree if nothing in "
-                 "it is needed", cmd=f"git worktree remove {path}", since=self.accepted_at(t),
-                 frm="cli", note=removal_text(t["id"], path, branch))
+                 "it is needed", cmd=f"git worktree remove {path}",
+                 since=self.accepted_at(t) if what == "accepted" else self.since([t["id"]]), frm="cli",
+                 note=removal_text(t["id"], path, branch_lines(self.tx, self.project, t, facts), _holder_note(t),
+                                   branches.extra_lines(self.project, nested, t)))
 
     def accepted_at(self, t: dict) -> str:
         """When a task was accepted, by its task.accepted event (the last one: a task accepted again after an interrupted
@@ -1544,10 +1553,8 @@ def merge_check_steps(project, task: dict, m: str) -> str:
     if tests_mode(project.config) == "job":
         return (f"rl run register --task {tid} --request-id <new id> --purpose design-test --commit {tip[:12]} "
                 f"--minutes N [--resource R], then rl task test {tid} --record pass|fail --attempt <ATT>")
-    if not path.is_dir():
-        branch = task.get("branch") or gitops.branch_name(project, tid)
-        return (f"its worktree is gone: git worktree add {path} {branch}; "
-                f"git -C {path} checkout --detach {tip[:12]}"
+    if not path.is_dir():  # (its branch may be deleted too: the check needs the target's commit, not the branch)
+        return (f"its worktree is gone: git worktree add --detach {path} {tip[:12]}"
                 + (f"; git -C {path} submodule update --init --recursive" if links else "")
                 + f"; then rl task test {tid} (in {inner})")
     if changed:

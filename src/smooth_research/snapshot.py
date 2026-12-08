@@ -278,12 +278,38 @@ def doctor(store: Store) -> dict:
     if check["unregistered_objects"]:
         lines.append("unregistered objects (an interrupted seal; harmless, re-run the command that sealed them): "
                      + ", ".join(check["unregistered_objects"]))
-    from .tasks import worktree_hint  # accepted tasks whose worktree is still there (009 design 2.3)
+    from . import branches
+    from .tasks import _owned, worktree_hint  # the worktrees and branches that ended tasks left (009 design 2.3; 2026-12-08, 3.6)
     with store.read() as tx:
-        accepted = [t["id"] for t in tx.all("Task") if t["state"] == "accepted" and t.get("worktree")]
-    kept = [(tid, hint) for tid in accepted if (hint := worktree_hint(store, tid))]
+        ended = [t for t in tx.all("Task") if t["state"] in ("accepted", "cancelled") and t.get("worktree")]
+        owned = _owned(tx, store.project)
+    kept = [(t["id"], hint) for t in ended if (hint := worktree_hint(store, t["id"]))]
     if kept:
-        lines.append(f"worktrees of accepted tasks still there ({len(kept)}):")
+        lines.append(f"worktrees and branches of finished tasks still there ({len(kept)}):")
         lines += [f"  {line}" for _, hint in kept for line in hint]
+    kept_branches = [{"task": t["id"], "branch": t.get("branch") or gitops.branch_name(store.project, t["id"])}
+                     for t in ended if gitops.target_tip(store.project, t.get("branch") or gitops.branch_name(store.project, t["id"]))]
+    extra_worktrees: list[dict] = []
+    merged: list[str] = []
+    stale: list[str] = []
+    try:  # what no task owns, and the records git keeps of worktrees that are gone (git only; never changes anything)
+        found = branches.extras(store.project, owned, None)
+        extra_worktrees = [{"path": e.name, "branch": e.branch} for e in found if e.kind == "worktree"]
+        if found:
+            lines.append(f"worktrees and branches no task of the records owns ({len(found)}):")
+            lines += [f"  {x}" for x in branches.extra_lines(store.project, found, None, limit=None)]
+        merged = branches.merged_branches(store.project)
+        if merged:
+            lines.append(f"branches the mainline holds entirely, which git branch -d deletes without losing a commit "
+                         f"({len(merged)}): {', '.join(merged)}")
+        stale = [str(w.path) for w in branches.prunable(store.project)]
+        if stale:
+            lines.append(f"worktrees whose directory is gone and git still records ({len(stale)}): {', '.join(stale)}; "
+                         "git worktree prune clears the records, and with them any submodule repository kept under "
+                         ".git/worktrees/<name>/modules/ (keep what you need first)")
+    except RLError:
+        pass
     return {**check, "record_problems": dangling, "kept_worktrees": [tid for tid, _ in kept],
+            "kept_branches": kept_branches, "extra_worktrees": extra_worktrees, "merged_branches": merged,
+            "prunable_worktrees": stale,
             "summary": "\n".join(lines)}

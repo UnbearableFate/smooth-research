@@ -109,7 +109,7 @@ closed by hand stay closed. The observer leaves closing to the session that rece
 
 Any session may start its host's own subagents for parts of its work, on a lower model tier (Anthropic:
 Fable → Opus or below, Opus → Sonnet or Haiku, Sonnet → Haiku; OpenAI: a smaller model or a lower effort).
-Subagents do not claim tasks, write records or talk to other sessions. The coordinator answers the user's
+Subagents do not claim tasks, write records or talk to other sessions. One subagent works in the task's worktree; several changing code at once each get a worktree and branch of their own, merged back into the task's branch and removed before delivery (`{{rl}} guide subagents`). The coordinator answers the user's
 questions about code, logs and outputs through a read-only subagent, so the material stays out of its context.
 The hypothesis tree is drafted by a session, not a subagent: the tree builder (`tree-builder`, role `tree`, on
 `models.tree`: claude opus at effort high by default, then codex at xhigh), which the coordinator opens with `{{rl}} tree open`

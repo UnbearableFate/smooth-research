@@ -307,7 +307,7 @@ def test_every_pack_is_within_its_cap_on_an_ordinary_day(project, rl):
     for who in (C, S, R, "reviewer-RV-0002"):
         text = within(rl, who)
         assert len(text) <= pack.CAPS[who.split("-")[0]]
-    assert pack.CAPS == {"coordinator": 9050, "scientist": 16500, "researcher": 10000, "reviewer": 9300, "advisor": 14000,
+    assert pack.CAPS == {"coordinator": 9050, "scientist": 16500, "researcher": 10100, "reviewer": 9300, "advisor": 14000,
                          "tree": 14450}  # the card limits (cards.LIMITS) plus the budgets, the advisor's budget 12000
 
 

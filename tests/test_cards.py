@@ -5,14 +5,14 @@ or help, an item's text, or the skill's references."""
 import flow
 from flow import ok
 
-from smooth_research import cards
+from smooth_research import cards, gitops
 
 C, S = "coordinator", "scientist-H1"
 
 
 def test_every_card_is_within_its_length_and_the_common_part_within_its_own():
     assert len(cards.COMMON.strip()) <= cards.COMMON_LIMIT == 900
-    assert cards.LIMITS == {"coordinator": 3050, "scientist": 4500, "researcher": 3000, "reviewer": 3300, "tree": 2450,
+    assert cards.LIMITS == {"coordinator": 3050, "scientist": 4500, "researcher": 3100, "reviewer": 3300, "tree": 2450,
                             "advisor": 2000}
     assert set(cards.LIMITS) == set(cards.CARDS)
     for role, limit in cards.LIMITS.items():
@@ -121,9 +121,11 @@ def test_the_skill_holds_the_plugin_problem_details_and_the_manifest_formats():
 
 def test_the_acceptance_says_how_to_clean_up_the_worktree_since_no_card_does(project, rl):
     flow.concluded(project, rl)  # T-0002 is accepted: its worktree is left for its acceptor to look at
-    from smooth_research import tasks
+    from smooth_research import gitops, tasks
     hint = " ".join(tasks.worktree_hint(project, "T-0002"))
-    assert "git worktree remove" in hint and "no --force" in hint and "The acceptor decides whether to remove it" in hint
+    assert "git worktree remove" in hint and "no --force" in hint and "The one who decides whether to remove it" in hint
+    branch = gitops.branch_name(project.project, "T-0002")
+    assert f"delete the branch: git update-ref -d refs/heads/{branch}" in hint and "stays" not in hint
 
 
 # At a61000f (the cards before this change), the same flow: 5 packs, 13 handoffs, 4 commands whose options a card does not

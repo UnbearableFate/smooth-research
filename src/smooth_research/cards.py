@@ -184,7 +184,7 @@ DEFAULT_KIND = {"reviewer": "design", "advisor": "other"}
 
 # What each card may take (len(card(role)), COMMON and the When lines included, with the longest of its kinds): the card
 # is read at every start, so it stays short.
-LIMITS = {"coordinator": 3050, "scientist": 4500, "researcher": 3000, "reviewer": 3300, "tree": 2450, "advisor": 2000}
+LIMITS = {"coordinator": 3050, "scientist": 4500, "researcher": 3100, "reviewer": 3300, "tree": 2450, "advisor": 2000}
 COMMON_LIMIT = 900
 
 
