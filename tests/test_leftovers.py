@@ -3,6 +3,7 @@ commands that delete a finished task's branch, locally and on the remote that rl
 
 import json
 import subprocess
+import time
 
 import flow
 import yaml
@@ -11,7 +12,7 @@ from flow import ok
 from test_handoff import commit_in, released
 from test_worktree_cleanup import prep
 
-from smooth_research import branches, gitops, inbox
+from smooth_research import branches, gitops
 
 S = "scientist-H1"
 
@@ -79,6 +80,7 @@ def test_a_staged_source_is_not_an_extra_and_a_worktree_whose_directory_is_gone_
     gone = tmp_path / "gone"
     git(top, "worktree", "add", "-q", "-b", "gone", str(gone))
     subprocess.run(["rm", "-rf", str(gone)], check=True)
+    gitops.new_epoch()  # (the worktree listing is asked once per command)
     assert [str(w.path) for w in branches.prunable(project.project)] == [str(gone)]
     assert branches.extras(project.project, owned(project), None) == []  # it is the prune's to clear, not a listing
 
@@ -88,6 +90,7 @@ def test_the_command_that_deletes_a_branch_the_target_holds_deletes_it_and_one_t
     ok(rl("task", "accept", "T-0002", who=S))
     t = task(project, "T-0002")
     branch = t["branch"]
+    gitops.new_epoch()  # (git is asked once per command)
     f = branches.facts(project.project, branch, t["merge_into"])
     assert f.contained is True and f.tip == gitops.rev(project.project, f"refs/heads/{branch}")
     [line] = branches.deletion_lines(branch, "the route's branch", f)
@@ -101,6 +104,7 @@ def test_the_command_that_deletes_a_branch_the_target_holds_deletes_it_and_one_t
     out = subprocess.run(command.split(), cwd=gitops.top(project.project), capture_output=True, text=True)
     assert out.returncode != 0  # git refuses: the commit is kept
     assert gitops.rev(project.project, f"refs/heads/{branch}") != f.tip
+    gitops.new_epoch()  # (git is asked once per command)
     f2 = branches.facts(project.project, branch, t["merge_into"])
     assert f2.contained is False and [c for c, _ in f2.ahead]
     [line] = branches.deletion_lines(branch, "the route's branch", f2, run_ids=["RUN-0001"])
@@ -130,27 +134,47 @@ def test_a_branch_pushed_to_the_code_remote_is_deleted_there_once_the_target_is_
     t = task(project, "T-0002")
     branch, top = t["branch"], gitops.top(project.project)
     git(top, "push", "-q", "-u", "origin", f"refs/heads/{branch}")  # as rl compute sync pushed it, with -u
+    tip = gitops.rev(project.project, f"refs/heads/{branch}")
+    gitops.new_epoch()  # (git is asked once per command)
     f = branches.facts(project.project, branch, t["merge_into"])
-    assert f.remotes == {"origin": (True, False)}  # the remote has the branch, not yet the route's branch that holds it
+    assert f.remotes == {"origin": (True, False, tip)}  # the remote has the branch, not yet the route's branch that holds it
     lines = branches.deletion_lines(branch, "the route's branch", f)
-    assert any("it is not pushed with the route's branch yet" in x and f"git push origin --delete {branch}" in x
-               for x in lines)
+    assert any("is not held by origin's the route's branch" in x and f"origin --delete {branch}" in x for x in lines)
     git(top, "push", "-q", "origin", f"refs/heads/{t['merge_into']}")
+    gitops.new_epoch()  # (git is asked once per command)
     f = branches.facts(project.project, branch, t["merge_into"])
-    assert f.remotes == {"origin": (True, True)}
+    assert f.remotes == {"origin": (True, True, tip)}
     lines = branches.deletion_lines(branch, "the route's branch", f)
-    assert f"and on origin: git push origin --delete {branch}" in lines[-1]
-    git(top, "push", "-q", "origin", "--delete", branch)  # the printed command works
-    assert git(bare, "branch", "--list", branch) == ""
+    command = f"git push --force-with-lease=refs/heads/{branch}:{tip} origin --delete {branch}"
+    assert f"and on origin: {command}" in lines[-1]
+    # the remote went on since (another clone): the printed command refuses and the newer history stays
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", str(bare), str(other))
+    git(other, "checkout", "-q", branch)
+    (other / "newer.txt").write_text("newer\n")
+    git(other, "add", "-A")
+    git(other, "commit", "-qm", "newer")
+    git(other, "push", "-q", "origin", branch)
+    refused = subprocess.run(command.split(), cwd=top, capture_output=True, text=True)
+    assert refused.returncode != 0 and git(bare, "branch", "--list", branch) != ""
+    git(top, "fetch", "-q", "origin")
+    gitops.new_epoch()  # (git is asked once per command)
+    f = branches.facts(project.project, branch, t["merge_into"])  # the commit there is not held by the route's branch there
+    assert f.remotes["origin"][:2] == (True, False) and f.remotes["origin"][2] != tip
+    git(other, "push", "-q", "origin", "--delete", branch)  # (the printed command, with the tip as it was, works when it did not move)
+
 
 
 # -- what the commands say ---------------------------------------------------------------------------------------
 
 
 def _subagent(project, tid="T-0002", name="sub"):
-    """A subagent's worktree and branch inside the task's worktree, with a commit (as `isolation: worktree` makes one)."""
+    """A subagent's worktree and branch inside the task's worktree (an ignored directory there), with a commit."""
     wt = gitops.checkout_in(project.project, tid)
-    inside = wt.parent / ".claude" / "worktrees" / name
+    common = git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    with open(f"{common}/info/exclude", "a") as out:
+        out.write(".claude/\n")
+    inside = flow.worktree(project, tid) / ".claude" / "worktrees" / name
     git(wt, "worktree", "add", "-q", "-b", name, str(inside))
     (inside / f"{name}.txt").write_text("x\n")
     git(inside, "add", "-A")
@@ -177,7 +201,7 @@ def test_an_acceptance_lists_a_nested_worktree_first_and_names_the_branch_comman
     ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
     ok(rl("task", "deliver", "T-0002", "--conclusion", "p", "--limitations", "none", who="researcher-T-0002"))
     out = ok(rl("task", "accept", "T-0002", who=S))
-    assert "Others are inside it, and git worktree remove refuses while they are" in out and str(inside) in out
+    assert "Others are inside it: clear them first" in out and str(inside) in out
     branch = gitops.branch_name(project.project, "T-0002")
     assert f"git update-ref -d refs/heads/{branch} " in out
 
@@ -256,3 +280,115 @@ def test_doctor_lists_what_no_task_owns_merged_branches_and_stale_registrations(
     assert [w["path"] for w in data["extra_worktrees"]] == [str(elsewhere)]
     assert "merged-already" in data["merged_branches"] and data["prunable_worktrees"] == [str(gone)]
     assert data["kept_branches"] == []  # no task has ended
+
+
+# -- code review of ee8c599, round 1 ---------------------------------------------------------------------------
+
+
+def test_the_local_deletion_waits_while_another_worktree_has_the_branch_checked_out(project, rl, tmp_path):
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    t = task(project, "T-0002")
+    top = gitops.top(project.project)
+    git(top, "worktree", "remove", "--force", str(flow.worktree(project, "T-0002")))
+    look = tmp_path / "look"
+    git(top, "worktree", "add", "-q", str(look), t["branch"])  # attached somewhere else to be looked at
+    gitops.new_epoch()  # (git is asked once per command)
+    f = branches.facts(project.project, t["branch"], t["merge_into"])
+    [line] = branches.deletion_lines(t["branch"], "the route's branch", f, own=flow.worktree(project, "T-0002"))
+    assert f"{look} has it checked out: remove or switch that worktree first, then delete the branch" in line
+
+
+def test_a_branch_whose_route_was_taken_in_and_deleted_is_judged_against_the_mainline(project, rl):
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    t = task(project, "T-0002")
+    wt, route_branch = flow.worktree(project, "T-0001"), t["merge_into"]
+    top = gitops.top(project.project)
+    git(top, "merge", "-q", "--no-edit", route_branch)  # the route went into the mainline, then its branch was cleaned up
+    git(top, "worktree", "remove", "--force", str(wt))
+    git(top, "branch", "-D", route_branch)
+    gitops.new_epoch()  # (git is asked once per command)
+    f = branches.facts(project.project, t["branch"], route_branch)
+    assert f.fell_back and f.target is None and f.contained is True
+    [line] = branches.deletion_lines(t["branch"], "the mainline", f)
+    assert "judged against the mainline" in line and "git update-ref -d" in line
+
+
+def test_a_detached_worktree_with_a_commit_no_branch_has_says_to_save_it_before_removing(project, rl):
+    prep(project, rl)
+    inside = _subagent(project, name="det")
+    git(inside, "checkout", "-q", "--detach")
+    (inside / "lost.txt").write_text("only here\n")
+    git(inside, "add", "-A")
+    git(inside, "commit", "-qm", "only here")
+    git(gitops.checkout_in(project.project, "T-0002"), "branch", "-D", "det")  # no branch has the commit now
+    out = ok(rl("task", "test", "T-0002", who="researcher-T-0002"))
+    assert "is detached at" in out and "a commit no branch has: save it first" in out
+
+
+def test_a_siblings_worktree_that_shares_the_routes_commits_is_not_called_this_tasks(project, rl, tmp_path):
+    released(project, rl)
+    commit_in(project, "T-0001", "route.txt")  # the route's commit that both siblings start from
+    for title in ("a", "b"):  # T-0002, T-0003
+        ok(rl("task", "create", "--kind", "prep", "--title", title, "--requirement", "r", "--done-check", "true", who=S))
+    for tid in ("T-0002", "T-0003"):
+        ok(rl("task", "dispatch", tid, who=S))
+        commit_in(project, tid, f"{tid}.txt")
+    sibling = tmp_path / "b-sub"
+    git(gitops.checkout_in(project.project, "T-0003"), "worktree", "add", "-q", "-b", "b-sub", str(sibling))
+    (sibling / "b.txt").write_text("b\n")
+    git(sibling, "add", "-A")
+    git(sibling, "commit", "-qm", "b")
+    gitops.new_epoch()
+    found = branches.extras(project.project, owned(project), task(project, "T-0002"))
+    assert [(e.name, e.mine) for e in found if e.kind == "worktree"] == [(str(sibling), False)]
+    assert branches.nested(found, flow.worktree(project, "T-0002")) == []  # by path: it is not inside T-0002's
+
+
+def test_a_nested_worktree_is_named_by_its_path_and_a_non_utf8_name_does_not_fail_a_command(project, rl):
+    prep(project, rl)
+    inside = _subagent(project, name="inner")
+    gitops.new_epoch()
+    found = branches.extras(project.project, owned(project), None)
+    assert [e.name for e in branches.nested(found, flow.worktree(project, "T-0002"))] == [str(inside)]
+    wt = gitops.checkout_in(project.project, "T-0002")
+    subprocess.run([b"git", b"worktree", b"add", b"--detach", b"../legacy-\xff"], cwd=wt, check=True, capture_output=True)
+    out = ok(rl("task", "cancel", "T-0002", "--reason", "x", who=S))
+    assert "cancelled" in out
+
+
+def test_the_inbox_asks_for_the_worktree_listing_once_however_many_cancelled_tasks_have_a_worktree(project, rl, monkeypatch):
+    released(project, rl)
+    for n in range(2, 8):  # T-0002 .. T-0007, each with a worktree, cancelled
+        ok(rl("task", "create", "--kind", "prep", "--title", f"p{n}", "--requirement", "r", "--done-check", "true", who=S))
+        ok(rl("task", "dispatch", f"T-{n:04d}", who=S))
+        ok(rl("task", "cancel", f"T-{n:04d}", "--reason", "x", who=S))
+    calls = []
+    real = subprocess.run
+
+    def counting(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd[:1] == ["git"]:
+            calls.append(cmd[1:3])
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counting)
+    gitops.new_epoch()
+    items = flow.items(project, "coordinator", reports=True)
+    assert len([i for i in items if i.type == "cleanup-worktree"]) == 6
+    assert calls.count(["worktree", "list"]) <= 2, calls  # (one listing for the whole computation, and once more)
+    assert len(calls) < 6 * 8 + 10, len(calls)
+
+
+def test_a_report_only_probe_under_a_spent_deadline_is_unknown_and_starts_no_git(project, rl, monkeypatch):
+    flow.delivered(project, rl)
+    ok(rl("task", "accept", "T-0002", who=S))
+    t = task(project, "T-0002")
+    calls = []
+    real = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k: (calls.append(cmd), real(cmd, *a, **k))[1])
+    gitops.new_epoch()
+    with gitops.within(time.monotonic() - 1):  # a Stop hook whose time is spent
+        assert branches.facts_known(project.project, t["branch"], t["merge_into"]) is None
+        assert branches.extras_known(project.project, owned(project)) is None
+    assert not [c for c in calls if isinstance(c, list) and c[:1] == ["git"]]

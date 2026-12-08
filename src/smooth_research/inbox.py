@@ -531,8 +531,8 @@ class Rules:
             to = "coordinator"
         branch = t.get("branch") or gitops.branch_name(self.project, t["id"])
         facts = branches.facts_known(self.project, branch, ended_target(self.tx, t))
-        found = branches.extras_known(self.project, _owned(self.tx, self.project, self.tasks), t)  # inside it: git refuses to remove it
-        nested = [e for e in found or [] if e.kind == "worktree" and e.mine]
+        found = branches.extras_known(self.project, _owned(self.tx, self.project, self.tasks))  # asked once for all tasks
+        nested = branches.nested(found or [], path)  # inside it: removing this one takes them along
         what = "accepted" if t["state"] == "accepted" else "cancelled"
         self.add(type="cleanup-worktree", to=to, subject=t["id"], ask=f"remove {t['id']}'s worktree if nothing in "
                  "it is needed", cmd=f"git worktree remove {path}",

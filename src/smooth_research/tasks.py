@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 import shlex
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ from .store import Store, Tx
 from .util import RLError, digest_json, now_utc, parse_time
 
 NOTE_CHARS = 300
+GUIDANCE_SECONDS = 8  # what the git questions of a hint about leftovers may take in all (progress.HINT_SECONDS)
 WORK = "research/work"
 
 
@@ -1229,7 +1231,11 @@ def branch_lines(tx: Tx, project, task: dict, f: branches.Facts | None) -> list[
         return []
     runs = branches.runs_on(tx, task["id"], f.all_ahead) if f.all_ahead else []
     branch = task.get("branch") or gitops.branch_name(project, task["id"])
-    return branches.deletion_lines(branch, target_label(ended_target(tx, task)), f, runs)
+    try:
+        own = gitops.worktree_path(project, task["id"])
+    except RLError:
+        own = None
+    return branches.deletion_lines(branch, target_label(f.target), f, runs, own)
 
 
 def _owned(tx: Tx, project, tasks: list[dict] | None = None) -> dict[str, str]:
@@ -1252,15 +1258,18 @@ def _holder_note(task: dict) -> str | None:
     return None
 
 
-def removal_text(tid: str, path, lines: list[str], session: str | None = None, nested: list[str] = ()) -> str:
+def removal_text(tid: str, path, lines: list[str], session: str | None = None, nested: list[str] = (),
+                 unsaved: str | None = None) -> str:
     """How an ended task's worktree is removed, when the records know of nothing left to do there, and what comes after:
     the commands that delete its branch (branches.deletion_lines)."""
     wait = f"; {session}'s session has to stop first: its directory is this worktree" if session else ""
-    inside = (" Others are inside it, and git worktree remove refuses while they are: " + "; ".join(nested) + ".") \
-        if nested else ""
+    inside = (" Others are inside it: clear them first, because removing this one deletes them with what is in them "
+              "(an ignored directory goes with its contents): " + "; ".join(nested) + ".") if nested else ""
+    detached = (f" Its worktree is detached at {unsaved[:12]}, a commit no branch has: save it first (git -C {path} branch "
+                "<name>), or removing the worktree loses it.") if unsaved else ""
     after = (" " + " ".join(lines)) if lines else ""
-    return (f"{tid}'s worktree {path}: the records know of no merge check, job or result handling left there.{inside} "
-            f"The one who decides whether to remove it: git worktree remove {path} (no --force; it removes "
+    return (f"{tid}'s worktree {path}: the records know of no merge check, job or result handling left there.{inside}"
+            f"{detached} The one who decides whether to remove it: git worktree remove {path} (no --force; it removes "
             f"ignored files such as .venv too; first make sure no session or background process still works "
             f"there{wait}).{after} If git refuses (submodules, changes, "
             "untracked files), look at the worktree and its submodules and keep what is needed")
@@ -1292,9 +1301,10 @@ def _leftover_warnings(store: Store, tid: str, children: bool = False) -> list[s
             task = tx.require(tid, "Task")
             owned = _owned(tx, store.project)
             kids = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")] if children else []
-        found = branches.extras(store.project, owned, task)
-        return _kids_left(store, kids) + branches.extra_lines(store.project, found, task)
-    except RLError:
+        with gitops.within(time.monotonic() + GUIDANCE_SECONDS):
+            found = branches.extras(store.project, owned, task)
+            return _kids_left(store, kids) + branches.extra_lines(store.project, found, task)
+    except Exception:  # noqa: BLE001 -- guidance after the work is done never fails the command
         return []
 
 
@@ -1302,7 +1312,16 @@ def worktree_hint(store: Store, tid: str) -> list[str]:
     """The lines about an ended (accepted or cancelled) task's worktree and branch for the one who decides (009 design
     2.3; design 2026-12-08, 3.4): what the records still have to do there, or the command that removes it with what to look
     at first, then the commands that delete its branch, locally and on the remote; the registered results read from it.
-    rl never removes anything: whether nobody works there and nothing in it is needed only the person can see."""
+    rl never removes anything: whether nobody works there and nothing in it is needed only the person can see. Guidance:
+    asked within a time, and never an error."""
+    try:
+        with gitops.within(time.monotonic() + GUIDANCE_SECONDS):
+            return _worktree_hint(store, tid)
+    except Exception:  # noqa: BLE001 -- a command that has recorded its work does not fail on its advice
+        return []
+
+
+def _worktree_hint(store: Store, tid: str) -> list[str]:
     try:
         with store.read() as tx:
             task = tx.require(tid, "Task")
@@ -1320,16 +1339,20 @@ def worktree_hint(store: Store, tid: str) -> list[str]:
     branch = task.get("branch") or gitops.branch_name(store.project, tid)
     try:  # git, outside the records' lock; what it cannot say is left out
         f = branches.facts(store.project, branch, target)
-        nested = [e for e in branches.extras(store.project, owned, task) if e.kind == "worktree" and e.mine] if here else []
+        inside = branches.nested(branches.extras(store.project, owned, None), path) if here else []
+        unsaved = None
+        if here and gitops.checked_out_branch(store.project, tid) is None:  # detached: its commit may be kept by nothing
+            unsaved = branches.unsaved_head(store.project, gitops.head(store.project, tid))
     except RLError:
-        f, nested = None, []
+        f, inside, unsaved = None, [], None
     with store.read() as tx:
         lines = branch_lines(tx, store.project, task, f)
     out = []
     if here and waits:
         out.append(f"keep {tid}'s worktree {path} for now (the acceptor decides): still to do there: " + "; ".join(waits))
     elif here:
-        out.append(removal_text(tid, path, lines, _holder_note(task), branches.extra_lines(store.project, nested, task)))
+        out.append(removal_text(tid, path, lines, _holder_note(task), branches.extra_lines(store.project, inside, task),
+                                unsaved))
     elif lines:
         out.append(f"{tid}'s worktree is gone; its branch: " + " ".join(lines))
     out += _kids_left(store, kids)  # what the scientist left of its own tasks: it does not stop the route's worktree going

@@ -50,7 +50,7 @@ def git(cwd: Path, *args: str, check: bool = True, timeout: int = 120) -> str:
             raise RLError("GIT", f"git {' '.join(args)}: not asked, the hook's time is spent")
         timeout = min(timeout, left)
     try:
-        out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RLError("GIT", f"git {' '.join(args)}: {exc}") from None
     if check and out.returncode != 0:

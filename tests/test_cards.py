@@ -5,7 +5,7 @@ or help, an item's text, or the skill's references."""
 import flow
 from flow import ok
 
-from smooth_research import cards, gitops
+from smooth_research import cards
 
 C, S = "coordinator", "scientist-H1"
 
