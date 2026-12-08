@@ -24,25 +24,30 @@ CALLS = ("command", "release")
 
 def declared(tx: Tx, att: dict) -> dict | None:
     """The cleanup an attempt's run was designed with ({command, keep, release}); None when there is none (a test job has
-    none). An evidence run keeps its design's cleanup as it was sealed (spec.design.cleanup: a later revision does not
-    change what an earlier run's outputs are for); an older run, or a trial, reads the task's sealed design, as long as that is
-    still the manifest the run recorded."""
+    none). A run keeps the cleanup of the design it was registered under (Run.cleanup: a later revision does not change what
+    its outputs are for); an older run reads the task's sealed design, as long as that is still the manifest it recorded
+    (spec.design); one with no record of either is not given a newer revision's."""
     run = tx.get(att["run_id"], "Run")
     if not run or run.get("purpose"):
         return None
+    if run.get("cleanup") is not None:
+        return run["cleanup"].get("cleanup")
     design = (run.get("spec") or {}).get("design") or {}
-    if "cleanup" in design:
-        return design["cleanup"]
 
     def read():
         try:
             exp = task_design(tx, run["task_id"])
-            if design.get("manifest_digest") and (exp or {}).get("manifest_digest") != design["manifest_digest"]:
-                return None  # the design it ran under was replaced: what it would say here is another revision's
+            if not design.get("manifest_digest") or (exp or {}).get("manifest_digest") != design["manifest_digest"]:
+                return None  # no record of the design it ran under, or it was replaced: another revision's cleanup is not its
             return declared_in(exp)
         except RLError:
             return None
     return tx.memo(f"cleanup of {run['task_id']} for {design.get('manifest_digest')}", read)
+
+
+def snapshot(exp: dict | None) -> dict:
+    """What a run registered under this design keeps of its cleanup (Run.cleanup)."""
+    return {"design": (exp or {}).get("manifest_digest"), "cleanup": declared_in(exp)}
 
 
 def declared_in(exp: dict | None) -> dict | None:
@@ -111,13 +116,13 @@ def variables(project, att: dict, run: dict) -> list[tuple[str, str | None]]:
 
 
 def script(project, att: dict, run: dict, text: str) -> list[str]:
-    """The lines of one subshell: the variables exported, the code's directory entered (the command text, whatever its
-    statements, never runs anywhere else when that fails), then the command. An attempt placed nowhere ran in its caller's
-    checkout."""
+    """The lines of one subshell: the variables exported, the code's directory entered when the records place the attempt
+    (the command text, whatever its statements, never runs anywhere else when that fails), then the command text as it is.
+    An attempt placed nowhere has no directory the records know: it runs where it is started."""
     res = att.get("resource") or {}
-    code = res.get("project") or res.get("checkout") or str(project.checkout)
+    code = res.get("project") or res.get("checkout")
     lines = [f"export {name}={shlex.quote(value)}" for name, value in variables(project, att, run) if value is not None]
-    return [*lines, f"cd {shlex.quote(str(code))} || exit 1", text]
+    return [*lines, *([f"cd {shlex.quote(str(code))} || exit 1"] if code else []), text]
 
 
 def command_lines(project, tx: Tx, att: dict, release: bool = False) -> list[str]:
@@ -135,21 +140,22 @@ def command_lines(project, tx: Tx, att: dict, release: bool = False) -> list[str
         return [f"{what}: the manifest's cleanup has no {call}" + (f" (it keeps: {d['keep']})" if d.get("keep") else "")]
     res = att.get("resource") or {}
     body = script(project, att, run, d[call])
-    missing = "" if variables(project, att, run)[0][1] else (
-        f"\n   rl planned no run directory for {att['id']}: set SR_RUN_DIR to where its outputs are before running")
+    unplaced = not res
+    missing = (f"\n   rl placed {att['id']} nowhere: set SR_RUN_DIR to where its outputs are, and run this in the checkout "
+               "the run used") if unplaced else ""
     keeps = f"\n   it keeps: {d['keep']}" if d.get("keep") and not release else ""
     if release and res.get("layout") in ("worktree", "snapshot") and res.get("source"):
         keeps += (f"\n   its code is the staged source {res['source']}, which goes once the cleanup is recorded: if it is "
                   f"gone, stage it again (the first script of rl compute steps --attempt {att['id']}, only that one: it "
-                  "does not start the job again) or run the release from a checkout of the code, with the same SR_RUN_DIR")
+                  "does not start the job again) and, when the release has run, drop the claim that script made (it prints "
+                  "the command), or run the release from a checkout of the code, with the same SR_RUN_DIR")
     if res.get("kind") == "remote":
         recorded = compute._recorded_resource(res) if res.get("connect") else None
         placed = recorded or compute.placed_resource(project, res)[0]
         if placed is not None:
-            return [f"{what}: run on {res.get('host') or res.get('name')} ({call}):\n" + compute._remote(placed, "\n".join(body))
-                    + missing + keeps]
-    return [f"{what}: run on this machine ({call}):\n   (\n" + "\n".join(f"     {line}" for line in body) + "\n   )"
-            + missing + keeps]
+            return [f"{what}: run on {res.get('host') or res.get('name')} ({call}):\n"
+                    + compute._remote(placed, "\n".join(body), literal=True) + missing + keeps]
+    return [f"{what}: run on this machine ({call}):\n(\n" + "\n".join(body) + "\n)" + missing + keeps]
 
 
 def after_import(project, tx: Tx, attempts: list[str]) -> list[str]:

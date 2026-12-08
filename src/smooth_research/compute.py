@@ -395,14 +395,15 @@ def _local_steps(project: Project, res: Resource, commit: str | None, facts: dic
     return lines
 
 
-def _remote(res: Resource, script: str) -> str:
-    """How to run a shell script on the resource's host."""
+def _remote(res: Resource, script: str, literal: bool = False) -> str:
+    """How to run a shell script on the resource's host. literal: the script is printed as it is, with no indent added to its
+    lines (a command of the manifest may hold a heredoc, whose terminator must stay at column one)."""
+    body = script if literal else _indent(script)
     if res.connect == "local":
-        return f"   sh -s <<'SR_EOF'\n{_indent(script)}\nSR_EOF"  # the delimiter at column one, or the shell misses it
+        return f"   sh -s <<'SR_EOF'\n{body}\nSR_EOF"  # the delimiter at column one, or the shell misses it
     if res.connect == "pi-env-mcp":
-        return (f"   pi-env-mcp bash (server {res.server or 'pi-env-mcp'}, host {res.host}), command:\n"
-                + _indent(script))
-    return f"   ssh -T -o BatchMode=yes {_sh(res.host)} sh -s <<'SR_EOF'\n{_indent(script)}\nSR_EOF"
+        return f"   pi-env-mcp bash (server {res.server or 'pi-env-mcp'}, host {res.host}), command:\n" + body
+    return f"   ssh -T -o BatchMode=yes {_sh(res.host)} sh -s <<'SR_EOF'\n{body}\nSR_EOF"
 
 
 def _indent(text: str) -> str:
@@ -1427,12 +1428,14 @@ def _cleanup_attempt(store: Store, name: str | None, attempt: str) -> dict:
     src, claim = where["source"], where.get("claim") or attempt
     lines = [f"{attempt} on {res.name}{' (the resource you gave; the records place it nowhere)' if assumed else ''}: "
              f"release its use of {src}, then remove the stage if nothing else uses it:"]
-    from .cleanups import owes
+    from .cleanups import owed
     with store.read() as tx:
-        att = tx.get(attempt, "Attempt")
-        if att and owes(tx, att):  # (the printed commands are yours to run: this says what removing the stage costs)
-            lines.append(f"note: {attempt}'s design has a cleanup that is not recorded, and it runs in this source: "
-                         f"rl run cleanup {attempt} prints it; once the stage is removed its command cannot cd here")
+        sharing = [a for group in _stages(tx).values() for a in group if a["resource"].get("source") == src]
+        owing = sorted(owed(tx, sharing) | owed(tx, [x for x in [tx.get(attempt, "Attempt")] if x]))
+        if owing:  # (the printed commands are yours to run: this says what removing the stage costs)
+            lines.append(f"note: {', '.join(owing)} (this stage's attempts) have a cleanup that is not recorded, and it runs "
+                         f"in this source: rl run cleanup {','.join(owing)} prints it; once the stage is removed its command "
+                         "cannot enter this directory")
     if said:
         lines.append(f"note: {said}; this uses what {attempt} recorded")
     lines += ["1. release (a job killed hard leaves its use noted; do it once the job is gone):",

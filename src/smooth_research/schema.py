@@ -171,7 +171,10 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
     _e("Run", "RUN", task_id=F(required=True), experiment_id=F(), category=F(required=True, enum="run_category"),
        arm=F(), seed=F(), deviates=F("bool"), deviation=F(), request_id=F(required=True), spec=F("json", True),
        spec_digest=F(required=True), attempt_count=F("int", True), code_commit=F(), minutes=F("float"),
-       purpose=F(), ticket_id=F(), flags=F("json")),
+       purpose=F(), ticket_id=F(), flags=F("json"),
+       # schema 13: the cleanup of the design it was registered under, {design: its manifest digest, cleanup: {command, keep,
+       # release} or None}: a later revision does not change what an earlier run's outputs are for
+       cleanup=F("json")),
     _e("Attempt", "ATT", run_id=F(required=True), index=F("int", True), request_id=F(),
        execution_state=F(required=True, enum="execution_state"), outcome=F(required=True, enum="outcome"),
        result_status=F(required=True, enum="result_status"), last_trusted_state=F(), last_trusted_at=F(),

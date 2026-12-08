@@ -152,6 +152,8 @@ def test_the_frozen_format_13_project_holds_a_task_accepted_into_its_routes_bran
     assert attempts["ATT-0002-1"][0]["ran"] == "rm -rf out/single" and attempts["ATT-0002-1"][0]["exit"] == 0
     experiments = {e["id"]: e for e in data["nodes"]["Experiment"]}
     assert "cleanup" in json.loads(experiments["E-0001"]["manifest"])  # the manifest the records sealed
+    run = json.loads(next(r for r in data["nodes"]["Run"] if r["id"] == "RUN-0001")["cleanup"])  # what the run was designed with
+    assert run["design"] == experiments["E-0001"]["manifest_digest"] and run["cleanup"]["keep"] == "the final checkpoint"
 
 
 def test_format_13_upgrades_a_format_12_project_and_reads_its_accepted_tasks_as_merged_into_the_mainline(tmp_path, rl,
