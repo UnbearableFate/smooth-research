@@ -121,7 +121,8 @@ def register(store: Store, actor: Actor, task_id: str, request_id: str, arm: str
             design = {"experiment": exp["id"], "revision": exp["revision"], "manifest_digest": exp["manifest_digest"],
                       "design_commit": exp["design_commit"], "question": exp.get("question"),  # (the question it was sealed with)
                       "arm": manifest.arm(exp["manifest"], arm),
-                      "allowed": list(exp["manifest"].get("allowed") or [])}
+                      "allowed": list(exp["manifest"].get("allowed") or []),
+                      "cleanup": cleanups.declared_in(exp)}  # (its policy for the outputs: a later revision does not change it)
     # a test job is bound to the command it runs (tasks.test --record)
     tested = None
     if purpose in ("design-test", "review-test"):

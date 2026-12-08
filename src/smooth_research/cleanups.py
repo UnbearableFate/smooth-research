@@ -23,18 +23,26 @@ CALLS = ("command", "release")
 
 
 def declared(tx: Tx, att: dict) -> dict | None:
-    """The cleanup of the design the attempt's task was given ({command, keep, release}), for an attempt of an experiment
-    (a test job has none); None when there is none or the sealed manifest cannot be read."""
+    """The cleanup an attempt's run was designed with ({command, keep, release}); None when there is none (a test job has
+    none). An evidence run keeps its design's cleanup as it was sealed (spec.design.cleanup: a later revision does not
+    change what an earlier run's outputs are for); an older run, or a trial, reads the task's sealed design, as long as that is
+    still the manifest the run recorded."""
     run = tx.get(att["run_id"], "Run")
     if not run or run.get("purpose"):
         return None
+    design = (run.get("spec") or {}).get("design") or {}
+    if "cleanup" in design:
+        return design["cleanup"]
 
     def read():
         try:
-            return declared_in(task_design(tx, run["task_id"]))
+            exp = task_design(tx, run["task_id"])
+            if design.get("manifest_digest") and (exp or {}).get("manifest_digest") != design["manifest_digest"]:
+                return None  # the design it ran under was replaced: what it would say here is another revision's
+            return declared_in(exp)
         except RLError:
             return None
-    return tx.memo(f"cleanup of {run['task_id']}", read)
+    return tx.memo(f"cleanup of {run['task_id']} for {design.get('manifest_digest')}", read)
 
 
 def declared_in(exp: dict | None) -> dict | None:
@@ -61,29 +69,31 @@ def wrote(att: dict) -> bool:
     return bool(att.get("started_at") or att["outcome"] in ("success", "failed") or att["result_status"] != "absent")
 
 
-def owed(tx: Tx) -> set[str]:
-    """The attempts whose manifest has a cleanup that no recorded run of its command has taken care of (the ones that
-    wrote anything)."""
-    return {a["id"] for a in tx.all("Attempt") if wrote(a) and declared(tx, a) and not entries(a, "command", True)}
+def owes(tx: Tx, att: dict) -> bool:
+    """The attempt ran, its design has a cleanup, and no run of its command with exit 0 is recorded."""
+    return wrote(att) and bool(declared(tx, att)) and not entries(att, "command", True)
+
+
+def owed(tx: Tx, atts: list[dict]) -> set[str]:
+    """Of these attempts (a staged source's, a delivery's), the ones that owe their cleanup."""
+    return {a["id"] for a in atts if owes(tx, a)}
 
 
 def owing(tx: Tx, atts: list[dict]) -> list[dict]:
     """The attempts of atts that are settled (their end disposed of) and still owe their cleanup."""
     from . import compute
     from .runs import settled
+    todo = [a for a in atts if owes(tx, a)]
+    if not todo:
+        return []
     recorded, runs = compute._recorded_tests(tx), compute._runs(tx)
-    return [a for a in atts if a["id"] in owed(tx) and settled(a, recorded, runs.get(a["run_id"]))]
+    return [a for a in todo if settled(a, recorded, runs.get(a["run_id"]))]
 
 
 def release_owed(tx: Tx, atts: list[dict]) -> list[dict]:
-    """The attempts of atts whose cleanup keeps files (keep) and has a release that no run of it has been recorded for."""
-    out = []
-    for a in atts:
-        d = declared(tx, a)
-        if d and d.get("keep") and d.get("release") and wrote(a) and entries(a, "command", True) \
-                and not entries(a, "release", True):
-            out.append(a)
-    return out
+    """The attempts of atts whose cleanup keeps files (keep), cleaned by its command, with no release recorded."""
+    return [a for a in atts if (declared(tx, a) or {}).get("keep") and entries(a, "command", True)
+            and not entries(a, "release", True)]
 
 
 # -- the command, with its variables ---------------------------------------------------------------------------
@@ -101,12 +111,13 @@ def variables(project, att: dict, run: dict) -> list[tuple[str, str | None]]:
 
 
 def script(project, att: dict, run: dict, text: str) -> list[str]:
-    """The lines of one subshell: the variables exported, the code's directory entered (a command never runs anywhere else
-    when that fails), then the command."""
+    """The lines of one subshell: the variables exported, the code's directory entered (the command text, whatever its
+    statements, never runs anywhere else when that fails), then the command. An attempt placed nowhere ran in its caller's
+    checkout."""
     res = att.get("resource") or {}
-    code = res.get("project") or res.get("checkout") or str(project.root)
+    code = res.get("project") or res.get("checkout") or str(project.checkout)
     lines = [f"export {name}={shlex.quote(value)}" for name, value in variables(project, att, run) if value is not None]
-    return [*lines, f"cd {shlex.quote(str(code))} && {text}"]
+    return [*lines, f"cd {shlex.quote(str(code))} || exit 1", text]
 
 
 def command_lines(project, tx: Tx, att: dict, release: bool = False) -> list[str]:
@@ -118,8 +129,8 @@ def command_lines(project, tx: Tx, att: dict, release: bool = False) -> list[str
     call = "release" if release else "command"
     what = f"{att['id']} ({run.get('arm') or 'no arm'}{'' if run.get('seed') is None else f' seed {run['seed']}'})"
     if not d:
-        return [f"{what}: its design has no cleanup (the dispatch note says what to do with its outputs; whatever you "
-                f"run, record it: rl run cleanup {att['id']} --record --exit N --ran \"<what you ran>\")"]
+        return [(f"{what}: its design has no cleanup (the dispatch note says what to do with its outputs; whatever you "
+                 f"run, record it: rl run cleanup {att['id']} --record --exit N --ran \"<what you ran>\")")]
     if not d.get(call):
         return [f"{what}: the manifest's cleanup has no {call}" + (f" (it keeps: {d['keep']})" if d.get("keep") else "")]
     res = att.get("resource") or {}
@@ -127,6 +138,10 @@ def command_lines(project, tx: Tx, att: dict, release: bool = False) -> list[str
     missing = "" if variables(project, att, run)[0][1] else (
         f"\n   rl planned no run directory for {att['id']}: set SR_RUN_DIR to where its outputs are before running")
     keeps = f"\n   it keeps: {d['keep']}" if d.get("keep") and not release else ""
+    if release and res.get("layout") in ("worktree", "snapshot") and res.get("source"):
+        keeps += (f"\n   its code is the staged source {res['source']}, which goes once the cleanup is recorded: if it is "
+                  f"gone, stage it again (the first script of rl compute steps --attempt {att['id']}, only that one: it "
+                  "does not start the job again) or run the release from a checkout of the code, with the same SR_RUN_DIR")
     if res.get("kind") == "remote":
         recorded = compute._recorded_resource(res) if res.get("connect") else None
         placed = recorded or compute.placed_resource(project, res)[0]
@@ -138,12 +153,13 @@ def command_lines(project, tx: Tx, att: dict, release: bool = False) -> list[str
 
 
 def after_import(project, tx: Tx, attempts: list[str]) -> list[str]:
-    """The cleanup command lines for these attempts, those that were seen running and whose manifest has one that is not
-    recorded yet (printed after an import or `handled`: the one who ran them runs the cleanup now)."""
+    """The cleanup command lines for these attempts that have ended and whose design has a cleanup that is not recorded
+    yet (printed after an import or `handled`: the one who ran them runs the cleanup now; one still running, whose
+    partial result was imported, gets it when its end is recorded: progress._after_run)."""
     out: list[str] = []
     for a in attempts:
         att = tx.get(a, "Attempt")
-        if att and wrote(att) and declared(tx, att) and not entries(att, "command", True):
+        if att and att["execution_state"] == "ended" and owes(tx, att):
             out += command_lines(project, tx, att)
             out.append(f"   then record it: rl run cleanup {a} --record --exit <its exit code> [--ran \"<what you "
                        "ran, if not this>\"] [--log <file>]")
@@ -212,13 +228,20 @@ def record(store: Store, actor: Actor, attempts: list[str], release: bool, code:
 
 
 def artifact_note(att: dict, d: dict | None) -> str:
-    """What the check and the result show beside an attempt's artifacts: cleaned (by whom, when, how), or what the
-    records know of its outputs."""
-    done = entries(att)
-    if not done:
+    """What the check and the result show of an attempt's cleanups: the ones that succeeded (the outputs were deleted on
+    purpose), the ones that exited with another code (not counted), and what the manifest says it keeps."""
+    done, failed = entries(att, ok_only=True), [c for c in entries(att) if c.get("exit") != 0]
+    if not done and not failed:
         return ""
-    keeps = f"; kept: {d['keep']}" if d and d.get("keep") and not entries(att, "release", True) else ""
-    return f"cleaned by {att['id']}'s cleanup: " + "; ".join(describe(c) for c in done[-3:]) + keeps
+    parts = []
+    if done:
+        parts.append(f"cleaned by {att['id']}'s cleanup: " + "; ".join(describe(c) for c in done[-3:]))
+    if failed:
+        parts.append(f"{att['id']}'s cleanup was run and exited with an error, which does not count: "
+                     + "; ".join(describe(c) for c in failed[-3:]))
+    if done and d and d.get("keep") and not entries(att, "release", True):
+        parts.append(f"the manifest keeps: {d['keep']}")
+    return "; ".join(parts)
 
 
 def owed_lines(project, tx: Tx, atts: list[dict], accept: bool = False) -> list[str]:
@@ -227,23 +250,25 @@ def owed_lines(project, tx: Tx, atts: list[dict], accept: bool = False) -> list[
     todo = owing(tx, atts)
     if not todo:
         return []
-    ids = ", ".join(a["id"] for a in todo)
+    ids = ",".join(a["id"] for a in todo)
     if not accept:
-        return [f"no cleanup recorded for {ids}: its design's cleanup deletes its outputs (rl run cleanup {todo[0]['id']} "
-                "prints it; record it with --record); or say in the delivery why the outputs are kept"]
-    return [f"no cleanup recorded for {ids}; the command: rl run cleanup {' '.join(a['id'] for a in todo)}"]
+        return [(f"no cleanup recorded for {ids}: its design's cleanup deletes its outputs (rl run cleanup {ids} prints it; "
+                 "record it with --record); or say in the delivery why the outputs are kept")]
+    return [f"no cleanup recorded for {ids}; the command: rl run cleanup {ids}"]
 
 
 def release_lines(tx: Tx, atts: list[dict]) -> list[str]:
-    """What a route's end owes: the files its cleanups kept, with the release command, for the attempts that have not
-    had it run."""
+    """What a route's end owes: the files its cleanups kept (keep), for the attempts that have no release recorded, with
+    the command for those whose manifest has one."""
     todo = release_owed(tx, atts)
     if not todo:
         return []
     keeps = "; ".join(f"{a['id']}: {declared(tx, a)['keep']}" for a in todo[:5])
-    return [f"{len(todo)} attempt(s) kept files that nothing has released yet ({keeps}): when nothing uses them, "
-            f"rl run cleanup {' '.join(a['id'] for a in todo)} --release prints the command (record it with --record); "
-            "files a later route needs stay: say for whom in the delivery"]
+    ids = ",".join(a["id"] for a in todo if declared(tx, a).get("release"))
+    how = (f"rl run cleanup {ids} --release prints the manifest's release; " if ids else "") + \
+        "record what you did: rl run cleanup <ids> --release --record --exit N [--ran \"..\"]"
+    return [(f"{len(todo)} attempt(s) kept files that nothing has released yet ({keeps}): when nothing uses them, release "
+             f"them ({how}); files a later route needs stay: say for whom in the delivery")]
 
 
 def attempts_of(tx: Tx, task_ids: list[str]) -> list[dict]:

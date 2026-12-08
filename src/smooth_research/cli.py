@@ -848,12 +848,13 @@ def cmd_run(args):
     if a == "handled":
         return runs.handled(store, actor, L(args.attempts), args.note, args.minutes)
     if a == "cleanup":
+        attempts = [x for item in args.attempts for x in L(item)]  # ATT-x ATT-y, or ATT-x,ATT-y
         if not args.record and (args.exit is not None or args.ran or args.log):
             raise RLError("INVALID", "--exit, --ran and --log record what was run: add --record (without it the command "
                                      "only prints what to run)")
         if args.record:
-            return cleanups.record(store, actor, L(args.attempts), args.release, args.exit, args.ran, args.log)
-        return cleanups.show(store, L(args.attempts), args.release)
+            return cleanups.record(store, actor, attempts, args.release, args.exit, args.ran, args.log)
+        return cleanups.show(store, attempts, args.release)
     if a == "usage":
         use = {"accounting_ref": args.accounting_ref, "quantity": args.quantity, "unit": args.unit,
                "resource_type": args.resource_type, "hardware": args.hardware, "basis": args.basis,
@@ -1409,7 +1410,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = ss.add_parser("cleanup", description="The cleanup of a run's outputs (the experiment manifest's cleanup): prints the "
                       "command for each attempt with its variables set (SR_RUN_DIR, SR_ATTEMPT_ID, SR_ARM, SR_SEED) and where "
                       "to run it; with --record it records that it was run. rl runs and deletes nothing.")
-    s.add_argument("attempts", help="comma-separated attempt ids (ATT-x,ATT-y)")
+    s.add_argument("attempts", nargs="+", help="attempt ids, space- or comma-separated (ATT-x ATT-y, ATT-x,ATT-y)")
     s.add_argument("--release", action="store_true", help="the manifest's release (what lets go of the files cleanup kept) "
                                                           "instead of its command")
     s.add_argument("--record", action="store_true", help="record that it was run (needs --exit)")

@@ -16,7 +16,7 @@ from __future__ import annotations
 import shlex
 import time
 
-from . import gitops
+from . import cleanups, gitops
 from .project import compute_default, coordinator_is_login, tests_mode
 from .research import (IDLE_NEXT, STAGE, design_id, last_final, parent_of, range_of, route_idle, stages_of, task_design,
                        task_experiment)
@@ -508,8 +508,7 @@ def _route(tx: Tx, project, task: dict) -> list[str]:
     missing = [h for h in targets if h not in finals]
     if missing:
         return [_judge_line(tx, missing[0])]
-    from .cleanups import attempts_of, family, release_lines
-    return [*release_lines(tx, attempts_of(tx, family(tx, tid))),
+    return [*cleanups.release_lines(tx, cleanups.attempts_of(tx, cleanups.family(tx, tid))),
             f"every hypothesis of {tid} is decided: rl task deliver {tid} --conclusion \"<one sentence, direction "
             "only>\""]
 
@@ -648,7 +647,8 @@ def _after_run(tx: Tx, project, actor, args, result: dict, action: str) -> list[
             if not att or att["execution_state"] != "ended" or run.get("purpose") or not task:
                 continue
             recorded = {t.get("attempt") for t in task.get("tests") or [] if t.get("attempt")}
-            if settled(att, recorded, run):  # an end that was dealt with (a result imported, handled): nothing is owed
+            if settled(att, recorded, run):  # an end that was dealt with (a result imported, handled): its cleanup is owed
+                lines += cleanups.after_import(project, tx, [att_id])
                 continue
             lines.append(f"{att_id} ended: rl run import-result --attempt {att_id} --request-id <unique> --manifest "
                          f"{manifest_file(project, att)} (a run that wrote no results: rl run handled {att_id} --note "

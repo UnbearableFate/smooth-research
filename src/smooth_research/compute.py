@@ -1340,10 +1340,13 @@ def cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
 
 def _cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
     from .cleanups import owed
-    recorded, runs, owing = _recorded_tests(tx), _runs(tx), owed(tx)
+    recorded, runs = _recorded_tests(tx), _runs(tx)
     out: list[str] = []
     for group in _stages(tx).values():
-        if not any(a["id"] in attempts for a in group) or not all(_done(a, recorded, runs, owing) for a in group):
+        if not any(a["id"] in attempts for a in group):  # (only the stages this operation touched are looked at)
+            continue
+        owing = owed(tx, group)
+        if not all(_done(a, recorded, runs, owing) for a in group):
             continue
         rec = next(a for a in group if a["id"] in attempts)["resource"]
         out += _removal(project, rec, group, releases=False)
@@ -1353,9 +1356,13 @@ def _cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
 def unused_stages(tx) -> list[tuple[str, str]]:
     """(resource, source) of the staged sources whose attempts are all ended and disposed of in the records."""
     from .cleanups import owed
-    recorded, runs, owing = _recorded_tests(tx), _runs(tx), owed(tx)
-    return sorted((group[-1]["resource"].get("name") or "?", key[-1]) for key, group in _stages(tx).items()
-                  if all(_done(a, recorded, runs, owing) for a in group))
+    recorded, runs = _recorded_tests(tx), _runs(tx)
+    out = []
+    for key, group in _stages(tx).items():
+        owing = owed(tx, group)
+        if all(_done(a, recorded, runs, owing) for a in group):
+            out.append((group[-1]["resource"].get("name") or "?", key[-1]))
+    return sorted(out)
 
 
 def cleanup(store: Store, name: str | None = None, attempt: str | None = None) -> dict:
@@ -1369,7 +1376,8 @@ def cleanup(store: Store, name: str | None = None, attempt: str | None = None) -
         return _cleanup_attempt(store, name, attempt)
     with store.read() as tx:
         from .cleanups import owed
-        stages, recorded, runs, owing = _stages(tx), _recorded_tests(tx), _runs(tx), owed(tx)
+        stages, recorded, runs = _stages(tx), _recorded_tests(tx), _runs(tx)
+        owing = owed(tx, [a for group in stages.values() for a in group])
     lines, removable, places = [], 0, {}
     for key, group in sorted(stages.items()):
         src = key[-1]
@@ -1419,6 +1427,12 @@ def _cleanup_attempt(store: Store, name: str | None, attempt: str) -> dict:
     src, claim = where["source"], where.get("claim") or attempt
     lines = [f"{attempt} on {res.name}{' (the resource you gave; the records place it nowhere)' if assumed else ''}: "
              f"release its use of {src}, then remove the stage if nothing else uses it:"]
+    from .cleanups import owes
+    with store.read() as tx:
+        att = tx.get(attempt, "Attempt")
+        if att and owes(tx, att):  # (the printed commands are yours to run: this says what removing the stage costs)
+            lines.append(f"note: {attempt}'s design has a cleanup that is not recorded, and it runs in this source: "
+                         f"rl run cleanup {attempt} prints it; once the stage is removed its command cannot cd here")
     if said:
         lines.append(f"note: {said}; this uses what {attempt} recorded")
     lines += ["1. release (a job killed hard leaves its use noted; do it once the job is gone):",

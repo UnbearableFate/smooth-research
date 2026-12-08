@@ -75,7 +75,7 @@ def printed(text: str) -> str:
 
 
 def run_printed(text: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["sh", "-c", printed(text)], capture_output=True, text=True)
+    return subprocess.run(["sh", "-c", printed(text)], check=False, capture_output=True, text=True)
 
 
 def test_the_command_printed_after_an_import_has_its_variables_set_and_runs_where_the_code_is(project, rl):
@@ -85,7 +85,7 @@ def test_the_command_printed_after_an_import_has_its_variables_set_and_runs_wher
     text = finish(project, rl, att)
     root = project.project.root
     assert f"export SR_RUN_DIR={root}/research/artifacts/{att}" in text and f"export SR_ATTEMPT_ID={att}" in text
-    assert "export SR_ARM=single" in text and "export SR_SEED=0" in text and f"cd {root} && echo cleaning" in text
+    assert "export SR_ARM=single" in text and "export SR_SEED=0" in text and f"cd {root} || exit 1\n     echo cleaning" in text
     assert "it keeps: the final checkpoint" in text and f"rl run cleanup {att} --record --exit" in text
     assert text.index("cleaning") < text.index("next: ")  # the cleanup first, then the next step
     done = run_printed(text)
@@ -109,7 +109,7 @@ def test_a_run_of_a_remote_resource_is_wrapped_as_its_connection_runs_things(pro
     assert res["run_dir"].startswith(str(tmp_path / "ws"))
     text = finish(project, rl, att)
     assert "sh -s <<'SR_EOF'" in text and f"export SR_RUN_DIR={res['run_dir']}" in text
-    assert f"cd {res['project']} && echo cleaning" in text and "SR_EOF" in text
+    assert f"cd {res['project']} || exit 1\n   echo cleaning" in text and "SR_EOF" in text
 
 
 def test_a_recorded_cleanup_is_shown_by_the_check_and_the_result_and_a_missing_one_is_said_at_delivery_and_acceptance(project, rl):
@@ -139,11 +139,12 @@ def test_a_recorded_cleanup_is_shown_by_the_check_and_the_result_and_a_missing_o
     assert f"no cleanup recorded for {b}" in out and a not in out.split("no cleanup recorded for ")[1].split(":")[0]
     check = ok(rl("task", "check", "T-0002", who=S))
     assert f"{a}: cleaned by {a}'s cleanup: command at" in check and "exit 0" in check
-    assert f"{b}: cleaned by {b}'s cleanup: other at" in check and "(ran: rm -rf nothing)" in check
-    assert "kept: the final checkpoint" in check
+    assert f"{b}: {b}'s cleanup was run and exited with an error, which does not count: other at" in check
+    assert "(ran: rm -rf nothing)" in check and f"its design's cleanup is not recorded as done (rl run cleanup {b})" in check
+    assert "the manifest keeps: the final checkpoint" in check
     assert "cleanup: " in ok(rl("show", "RES-0001"))
     out = ok(rl("task", "accept", "T-0002", who=S))
-    assert f"no cleanup recorded for {b}; the command: rl run cleanup {b}" in out
+    assert f"no cleanup recorded for {b}; the command: rl run cleanup {b}" in out and f"rl run cleanup {b}" in out
     ok(rl("run", "cleanup", b, "--record", "--exit", "0", who=R))
     assert "no cleanup recorded" not in ok(rl("task", "check", "T-0002", who=S))
 
@@ -232,3 +233,136 @@ def test_the_attempts_owing_a_cleanup_are_the_ones_that_ran_and_were_settled(pro
     with project.read() as tx:
         owing = [a["id"] for a in cleanups.owing(tx, [tx.require(x, "Attempt") for x in (ran, never)])]
     assert owing == [ran]
+
+
+# -- code review of d8fe8d9, round 1 ---------------------------------------------------------------------------
+
+
+def test_an_attempt_keeps_the_cleanup_of_the_design_it_ran_under_when_the_design_is_replaced(project, rl):
+    start(project, rl)
+    here(project)
+    att = register(rl, resource="here")
+    finish(project, rl, att)
+    newer = flow.ARMS + "cleanup:\n  command: echo new-policy\n  keep: nothing\n"
+    with project.write() as tx:  # a redispatch under a new revision: the task's sealed design is another one
+        sealed = dict(tx.require("T-0002")["sealed_design"])
+        sealed["manifest"] = manifest.parse(newer, "arms.yaml")
+        sealed["manifest_digest"] = "another"
+        tx.update("T-0002", {"sealed_design": sealed})
+    text = ok(rl("run", "cleanup", att, who=R))
+    assert "echo cleaning" in text and "new-policy" not in text and "it keeps: the final checkpoint" in text
+    # a run that did not record its policy (an older one) is not given a newer revision's
+    with project.write() as tx:
+        run = tx.require(tx.require(att, "Attempt")["run_id"])
+        design = {k: v for k, v in run["spec"]["design"].items() if k != "cleanup"}
+        tx.update(run["id"], {"spec": {**run["spec"], "design": design}})
+    text = ok(rl("run", "cleanup", att, who=R))
+    assert "new-policy" not in text and "echo cleaning" not in text and "has no cleanup" in text
+
+
+def test_a_partial_result_imported_while_the_attempt_runs_prints_no_cleanup_until_it_ends(project, rl):
+    start(project, rl)
+    here(project)
+    att = register(rl, resource="here")
+    wt = flow.worktree(project, "T-0002")
+    out_file = wt / "research" / "work" / "T-0002" / "single-0.json"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["python3", "sim.py", "--arm", "single", "--seed", "0", "--out", str(out_file)], cwd=wt / "src" / "avg", check=True)
+    ok(rl("run", "record", "--attempt", att, "--state", "running", "--source", "tool", who=R))
+    partial = json.loads(out_file.read_text()) | {"status": "partial"}
+    out = ok(rl("run", "import-result", "--attempt", att, "--request-id", "p1", "--manifest", json.dumps(partial), who=R))
+    assert "attempt is still running" in out and "echo cleaning" not in out
+    ended = ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who=R))
+    assert "echo cleaning" in ended and f"rl run cleanup {att} --record" in ended  # the end is when it is owed
+
+
+def test_a_printed_cleanup_stops_when_the_directory_cannot_be_entered_whatever_its_statements(project, rl, tmp_path):
+    from test_staging import configure, scripts, sh
+    marker = tmp_path / "ran-anyway"
+    start(project, rl, arms=flow.ARMS + f"cleanup: 'echo first; echo second > {marker}'\n")
+    configure(project, tmp_path / "ws")
+    att = register(rl, key="gone", resource="shared")  # never staged: the source directory is not there
+    text = finish(project, rl, att)
+    [block] = scripts(text)
+    done = sh(block)
+    assert done.returncode == 1 and "first" not in done.stdout and not marker.exists()
+
+
+def test_an_attempt_placed_nowhere_runs_its_cleanup_in_the_callers_checkout_and_a_release_says_the_stage_may_be_gone(project, rl, tmp_path):
+    from test_staging import configure
+    start(project, rl)
+    att = register(rl)
+    wt = flow.worktree(project, "T-0002")
+    project.project.checkout = wt  # the caller works in the task's worktree
+    with project.read() as tx:
+        lines = cleanups.script(project.project, tx.require(att, "Attempt"), tx.require(tx.require(att, "Attempt")["run_id"]), "pwd")
+    assert f"cd {wt} || exit 1" in lines
+    project.project.checkout = project.project.root
+    configure(project, tmp_path / "ws")
+    staged = register(rl, key="staged", resource="shared")
+    finish(project, rl, staged)
+    release = ok(rl("run", "cleanup", staged, "--release", who=R))
+    assert "which goes once the cleanup is recorded" in release and f"rl compute steps --attempt {staged}" in release
+
+
+def test_removing_a_stage_for_one_attempt_says_what_its_unrecorded_cleanup_costs_and_still_prints_the_commands(project, rl, tmp_path):
+    from test_staging import configure, scripts, stage
+    start(project, rl)
+    configure(project, tmp_path / "ws")
+    a = register(rl, key="targeted", resource="shared")
+    assert stage(rl, a).returncode == 0
+    ok(rl("run", "record", "--attempt", a, "--state", "ended", "--outcome", "success", who=R))
+    ok(rl("run", "handled", a, "--note", "no results", who=R))
+    text = ok(rl("compute", "steps", "--cleanup", "--attempt", a, who=R))
+    assert f"{a}'s design has a cleanup that is not recorded" in text and len(scripts(text)) == 2  # (both commands printed)
+
+
+def test_an_import_looks_only_at_the_stages_it_touched_for_owed_cleanups(project, rl, monkeypatch):
+    start(project, rl, arms=flow.ARMS)  # no cleanup anywhere
+    a = register(rl, key="x")
+    seen = []
+    real = cleanups.declared
+    monkeypatch.setattr(cleanups, "declared", lambda tx, att: (seen.append(att["id"]), real(tx, att))[1])
+    finish(project, rl, a)
+    assert set(seen) <= {a}  # the attempts of other runs are not asked
+
+
+def test_a_failed_cleanup_is_shown_as_failed_and_the_owed_line_stays(project, rl):
+    start(project, rl, arms=flow.ARMS + "cleanup: 'false'\n")
+    here(project)
+    att = register(rl, resource="here")
+    finish(project, rl, att)
+    ok(rl("run", "cleanup", att, "--record", "--exit", "1", who=R))
+    check = ok(rl("task", "check", "T-0002", who=S))
+    assert "cleaned by" not in check and "exited with an error, which does not count" in check
+    assert f"its design's cleanup is not recorded as done (rl run cleanup {att})" in check
+    shown = ok(rl("show", "RES-0001"))
+    assert "cleaned by" not in shown and "exited with an error" in shown
+
+
+def test_the_commands_the_summaries_generate_parse_and_files_kept_without_a_release_are_listed(project, rl):
+    start(project, rl, arms=flow.ARMS + "cleanup:\n  command: echo c\n  keep: the final checkpoint\n")
+    here(project)
+    a = register(rl, "single", key="1", resource="here")
+    b = register(rl, "mean3", key="2", resource="here")
+    finish(project, rl, a)
+    finish(project, rl, b, "mean3")
+    git(flow.worktree(project, "T-0002"), "add", "-A")
+    git(flow.worktree(project, "T-0002"), "commit", "-qm", "r")
+    ok(rl("evidence", "add", "--task", "T-0002", "--summary", "s", "--level", "diagnostic", "--results", "RES-0001,RES-0002", who=R))
+    ok(rl("task", "test", "T-0002", who=R))
+    out = ok(rl("task", "deliver", "T-0002", "--conclusion", "c (EV-0001)", "--limitations", "l", who=R))
+    assert f"rl run cleanup {a},{b}" in out  # comma-separated
+    assert "echo c" in ok(rl("run", "cleanup", f"{a},{b}", who=R)) and ok(rl("run", "cleanup", a, b, who=R)).count("echo c") == 2
+    ok(rl("run", "cleanup", a, b, "--record", "--exit", "0", who=R))
+    ok(rl("task", "accept", "T-0002", who=S))
+    ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",
+          "--supports", "EV-0001", "--did", "simulated", "--means", "helps", who=S))
+    ok(rl("review", "request", "D-0003", who=S))
+    ok(rl("review", "answer", "RV-0002", "--verdict", "pass", "--at", "D-0003", who="reviewer-RV-0002"))
+    ok(rl("decide", "--final", "D-0003", who=S))
+    ok(rl("task", "deliver", "T-0001", "--conclusion", "averaging helps", who=S))
+    ok(rl("task", "accept", "T-0001", who="coordinator"))
+    doctor = ok(rl("doctor"))
+    assert f"2 attempt(s) kept files that nothing has released yet ({a}: the final checkpoint; {b}: the final checkpoint)" in doctor
+    assert "--release --record --exit N" in doctor and "prints the manifest's release" not in doctor  # no release declared

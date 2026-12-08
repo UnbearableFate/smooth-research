@@ -155,10 +155,10 @@ def _cleanup_lines(tx: Tx, attempts: list[str]) -> list[str]:
             continue
         d = cleanups.declared(tx, att)
         note = cleanups.artifact_note(att, d)
-        if note:
-            out.append(f"  {a}: {note}")
-        elif d and cleanups.wrote(att):
-            out.append(f"  {a}: its design's cleanup is not recorded (rl run cleanup {a})")
+        owed = cleanups.owes(tx, att)
+        if note or owed:
+            out.append(f"  {a}: " + note + ("; " if note and owed else "")
+                       + (f"its design's cleanup is not recorded as done (rl run cleanup {a})" if owed else ""))
     return (["cleanup of the outputs (a file it deleted is not lost: the records say it did):", *out] if out else [])
 
 
