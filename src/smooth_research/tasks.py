@@ -1301,10 +1301,10 @@ def _leftover_warnings(store: Store, tid: str, children: bool = False) -> list[s
             task = tx.require(tid, "Task")
             owned = _owned(tx, store.project)
             kids = [tx.require(e["id"]) for e in tx.inc(tid, "part_of")] if children else []
-            target = merge_target(tx, task)
         with gitops.within(time.monotonic() + GUIDANCE_SECONDS):
-            found = branches.extras(store.project, owned, task, target)
-            return _kids_left(store, kids) + branches.extra_lines(store.project, found, task)
+            found = branches.extras(store.project, owned, task)
+            where = branches.merge_where(store.project, task)
+            return _kids_left(store, kids) + branches.extra_lines(store.project, found, where)
     except Exception:  # noqa: BLE001 -- guidance after the work is done never fails the command
         return []
 
@@ -1342,18 +1342,27 @@ def _worktree_hint(store: Store, tid: str) -> list[str]:
     branch = task.get("branch") or gitops.branch_name(store.project, tid)
     try:  # git, outside the records' lock; what it cannot say is left out
         f = branches.facts(store.project, branch, target)
-        inside = branches.nested(store.project, path) if here else []  # (by path, from the whole inventory)
-        unsaved = branches.unsaved_in(store.project, tid) if here else None  # detached: its commit may be kept by nothing
     except RLError:
-        f, inside, unsaved = None, [], None
+        f = None
+    inside, unsaved, checked = [], None, True
+    if here:
+        try:  # what removing the worktree would take along or lose: no removal command is given without these answers
+            inside = branches.nested(store.project, path)  # (by path, from the whole inventory)
+            unsaved = branches.unsaved_in(store.project, tid)  # detached: its commit may be kept by nothing
+        except RLError:
+            checked = False
     with store.read() as tx:
         lines = branch_lines(tx, store.project, task, f)
     out = []
     if here and waits:
         out.append(f"keep {tid}'s worktree {path} for now (the acceptor decides): still to do there: " + "; ".join(waits))
+    elif here and not checked:
+        out.append(f"{tid}'s worktree {path}: git did not say, in the time a hint has, whether other worktrees are inside "
+                   "it or its HEAD is a commit no branch has, so no removal command is given now: ask again (rl doctor)")
     elif here:
-        out.append(removal_text(tid, path, lines, _holder_note(task), branches.extra_lines(store.project, inside, task),
-                                unsaved))
+        where = branches.merge_where(store.project, task)
+        out.append(removal_text(tid, path, lines, _holder_note(task),
+                                branches.extra_lines(store.project, inside, where, limit=None), unsaved))
     elif lines:
         out.append(f"{tid}'s worktree is gone; its branch: " + " ".join(lines))
     out += _kids_left(store, kids)  # what the scientist left of its own tasks: it does not stop the route's worktree going

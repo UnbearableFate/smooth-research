@@ -1356,7 +1356,7 @@ def item(store: Store, who: str, n: int) -> dict:
     gitops.warm(store, scan=scan)
     with store.read() as tx:
         it, rec = subject(tx)
-        lines = inbox.render([it], who).splitlines()[1:]
+        lines = inbox.render([it], who, full=True).splitlines()[1:]
         lines += ["", "subject:"] + (refs.expand(tx, store.project, [it.subject.split("#")[0]]) if rec
                                      else [it.subject])
         if rec and rec["_label"] == "Task":

@@ -531,15 +531,18 @@ class Rules:
             to = "coordinator"
         branch = t.get("branch") or gitops.branch_name(self.project, t["id"])
         facts = branches.facts_known(self.project, branch, ended_target(self.tx, t))
-        nested = branches.nested_known(self.project, path) or []  # inside it: removing this one takes them along
-        unsaved = branches.unsaved_known(self.project, t["id"])  # a detached commit no branch has
+        nested = branches.nested_known(self.project, path)  # inside it: removing this one takes them along
+        unsaved = branches.unsaved_known(self.project, t["id"])  # a detached commit no branch has ("": none)
+        if nested is None or unsaved is None:  # git has not said: no removal command from half an answer (rl doctor asks again)
+            return
+        where = branches.merge_where_known(self.project, t)
         what = "accepted" if t["state"] == "accepted" else "cancelled"
         remove = [f"git worktree remove {e.name}" for e in nested] + [f"git worktree remove {path}"]  # (nested ones first)
         self.add(type="cleanup-worktree", to=to, subject=t["id"], ask=f"remove {t['id']}'s worktree if nothing in "
                  "it is needed", cmd=" && ".join(remove),
                  since=self.accepted_at(t) if what == "accepted" else self.since([t["id"]]), frm="cli",
                  note=removal_text(t["id"], path, branch_lines(self.tx, self.project, t, facts), _holder_note(t),
-                                   branches.extra_lines(self.project, nested, t), unsaved))
+                                   branches.extra_lines(self.project, nested, where, limit=None), unsaved or None))
 
     def accepted_at(self, t: dict) -> str:
         """When a task was accepted, by its task.accepted event (the last one: a task accepted again after an interrupted
@@ -1578,15 +1581,17 @@ def age(minutes: float) -> str:
     return f"{minutes / 1440:.1f} d"
 
 
-def render(items: list[Item], who: str) -> str:
-    """At most four lines per item: type and subject, ask, from whom and how long, a note (8.11)."""
+def render(items: list[Item], who: str, full: bool = False) -> str:
+    """At most four lines per item: type and subject, ask, from whom and how long, a note (8.11); the note is cut at 300
+    characters in a list, and whole in the view of one item (full): its next command is shown there, and what the note says
+    to do first may be past the cut."""
     lines = [f"inbox · {who} · {len(items)} item(s)"]
     for n, it in enumerate(items, 1):
         lines.append(f"{n} {it.type}  {it.subject}")
         lines.append(f"  ask   {it.ask}")
         lines.append(f"  from  {it.frm or '-'} · {age(minutes_since(it.since))}")
         if it.note:
-            lines.append(f"  note  {' '.join(str(it.note).split())[:300]}")
+            lines.append(f"  note  {' '.join(str(it.note).split())[:None if full else 300]}")
     return "\n".join(lines)
 
 

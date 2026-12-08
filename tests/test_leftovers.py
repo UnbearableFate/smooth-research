@@ -12,7 +12,8 @@ from flow import ok
 from test_handoff import commit_in, released
 from test_worktree_cleanup import prep
 
-from smooth_research import branches, gitops
+from smooth_research import branches, gitops, tasks
+from smooth_research.util import LOCK_HELD, RLError
 
 S = "scientist-H1"
 
@@ -41,7 +42,7 @@ def test_a_worktree_no_task_owns_is_listed_with_the_commands_that_take_it_in_and
     found = branches.extras(project.project, owned(project), task(project, "T-0002"))
     assert [(e.kind, e.branch, e.mine) for e in found if e.kind == "worktree"] == [("worktree", "sub", True),
                                                                                   ("worktree", "other", False)]
-    lines = branches.extra_lines(project.project, found, task(project, "T-0002"))
+    lines = branches.extra_lines(project.project, found, branches.merge_where(project.project, task(project, "T-0002")))
     wt = flow.worktree(project, "T-0002")
     assert f"worktree {inside} on sub is not a task's — this task's; merge: git -C {wt} merge sub; then clear it: " \
            f"git worktree remove {inside} && git branch -d sub" in lines[0]
@@ -64,7 +65,7 @@ def test_a_branch_with_commits_the_mainline_lacks_is_listed_and_rls_own_branches
     found = branches.extras(project.project, owned(project), task(project, "T-0002"))
     assert [(e.kind, e.name) for e in found] == [("branch", "topic")]
     assert found[0].commits and not found[0].mine
-    [line] = branches.extra_lines(project.project, found, task(project, "T-0002"))
+    [line] = branches.extra_lines(project.project, found, branches.merge_where(project.project, task(project, "T-0002")))
     assert "branch topic has 1 commit(s) the mainline does not — elsewhere in the repository" in line
     assert "git branch -d topic" in line
 
@@ -448,18 +449,122 @@ def test_a_work_only_computation_leaves_out_the_cleanup_listing_and_asks_git_not
     assert [i for i in flow.items(project, "coordinator", reports=True) if i.type == "cleanup-worktree"]  # asked for, it is there
 
 
-def test_a_task_at_the_routes_inherited_tip_has_no_commits_of_its_own_for_a_siblings_subagent_to_build_on(project, rl, tmp_path):
+def test_a_delivered_route_does_not_turn_a_siblings_worktree_into_this_tasks(project, rl, tmp_path):
     released(project, rl)
     commit_in(project, "T-0001", "route.txt")
-    for title in ("a", "b"):  # T-0002 and T-0003, both started from the route's tip; neither has a commit yet
+    for n, title in ((2, "a"), (3, "b")):  # both started from the route's tip; neither has a commit yet
         ok(rl("task", "create", "--kind", "prep", "--title", title, "--requirement", "r", "--done-check", "true", who=S))
-        ok(rl("task", "dispatch", f"T-000{2 if title == 'a' else 3}", who=S))
+        ok(rl("task", "dispatch", f"T-000{n}", who=S))
     sibling = tmp_path / "b-sub"
     git(gitops.checkout_in(project.project, "T-0003"), "worktree", "add", "-q", "-b", "b-sub", str(sibling))
     (sibling / "b.txt").write_text("b\n")
     git(sibling, "add", "-A")
     git(sibling, "commit", "-qm", "b")
+    for delivered in (False, True):  # the merge target moves to the mainline once the route is delivered
+        if delivered:
+            with project.write() as tx:
+                tx.update("T-0001", {"state": "delivered"})
+        gitops.new_epoch()
+        found = branches.extras(project.project, owned(project), task(project, "T-0002"))
+        assert [(e.name, e.mine) for e in found if e.kind == "worktree"] == [(str(sibling), False)]
+
+
+# -- code review of 387f404, round 3 ---------------------------------------------------------------------------
+
+
+def _cancelled_with_a_detached_commit(project, rl):
+    """T-0002 cancelled; its own worktree is detached at a commit no branch has."""
+    wt = flow.worktree(project, "T-0002")
+    git(wt, "checkout", "-q", "--detach")
+    (wt / "kept.txt").write_text("only here\n")
+    git(wt, "add", "kept.txt")
+    git(wt, "commit", "-qm", "only here")
+    git(wt, "branch", "-D", gitops.branch_name(project.project, "T-0002"))
+    return wt
+
+
+def test_a_branch_checked_out_in_the_main_checkout_is_not_judged_against_itself(project, rl, tmp_path):
+    prep(project, rl)
+    ok(rl("task", "cancel", "T-0002", "--reason", "x", who=S))
+    top, branch = gitops.top(project.project), gitops.branch_name(project.project, "T-0002")
+    bare = _remote(project, tmp_path)
+    git(top, "worktree", "remove", "--force", str(flow.worktree(project, "T-0002")))  # the branch stays, for inspection
+    main = git(top, "symbolic-ref", "--short", "HEAD")
+    git(top, "push", "-q", "origin", main, f"refs/heads/{branch}")
+    git(top, "switch", "-q", branch)  # the main checkout is on the finished branch: it counts as the mainline
     gitops.new_epoch()
-    route = gitops.branch_name(project.project, "T-0001")
-    found = branches.extras(project.project, owned(project), task(project, "T-0002"), route)
-    assert [(e.name, e.mine) for e in found if e.kind == "worktree"] == [(str(sibling), False)]
+    f = branches.facts(project.project, branch, None)
+    assert f.on_main
+    [line] = branches.deletion_lines(branch, "the mainline", f)
+    assert "update-ref" not in line and "--delete" not in line and "switch the main checkout back" in line
+    out = tasks.worktree_hint(project, "T-0002")
+    assert not [x for x in out if "update-ref" in x or "--delete" in x]
+    git(top, "switch", "-q", main)  # switched back: judged against the real mainline (the branch has its commit: not held)
+    gitops.new_epoch()
+    f = branches.facts(project.project, branch, None)
+    assert not f.on_main and f.contained is False
+    assert git(bare, "branch", "--list", branch)  # (nothing was deleted on the way)
+
+
+def test_the_item_view_shows_the_whole_note_and_every_detached_commit_the_command_would_lose(project, rl):
+    prep(project, rl)
+    inside = [_subagent(project, name=f"n{i}") for i in range(6)]  # more nested worktrees than a listing shows
+    git(inside[5], "checkout", "-q", "--detach")  # the sixth: detached at a commit nothing else keeps
+    (inside[5] / "last.txt").write_text("last\n")
+    git(inside[5], "add", "last.txt")
+    git(inside[5], "commit", "-qm", "last")
+    git(gitops.checkout_in(project.project, "T-0002"), "branch", "-D", "n5")
+    out = ok(rl("task", "cancel", "T-0002", "--reason", "x", who=S))
+    assert f"git -C {inside[5]} branch <name>" in out  # (the hint lists every nested worktree, none left out)
+    items = flow.items(project, "coordinator", reports=True)
+    [(n, item)] = [(n, i) for n, i in enumerate(items, 1) if i.type == "cleanup-worktree" and i.subject == "T-0002"]
+    assert f"git -C {inside[5]} branch <name>" in item.note
+    assert len(" ".join(item.note.split())) > 300 and f"git worktree remove {inside[5]}" in item.cmd
+    shown = ok(rl("inbox", "--for", "coordinator", "--item", str(n)))
+    assert f"git -C {inside[5]} branch <name>" in shown  # past the list's cut, and in the view of the item that has the command
+    assert shown.index("branch <name>") < shown.index("next: ")
+
+
+def test_no_removal_command_is_given_when_git_could_not_say_what_it_would_take_along(project, rl, monkeypatch):
+    prep(project, rl)
+    wt = _cancelled_with_a_detached_commit(project, rl)
+    with monkeypatch.context() as m:  # the branch listing is where the hint's time ran out
+        m.setattr(branches, "facts", lambda *a, **k: (_ for _ in ()).throw(RLError("GIT", "git for-each-ref: timed out")))
+        out = ok(rl("task", "cancel", "T-0002", "--reason", "x", who=S))
+    assert "a commit no branch has: save it first" in out  # the branch facts are gone; the detached commit is still said
+    for name in ("unsaved_in", "nested"):  # either check cut short: no removal command at all
+        with monkeypatch.context() as m:
+            m.setattr(branches, name, lambda *a, **k: (_ for _ in ()).throw(RLError("GIT", "timed out")))
+            gitops.new_epoch()
+            out = "\n".join(tasks.worktree_hint(project, "T-0002"))
+        assert "git did not say" in out and f"git worktree remove {wt}" not in out, name
+    gitops.new_epoch()  # git as it is: asked again, the command and what to save first
+    out = "\n".join(tasks.worktree_hint(project, "T-0002"))
+    assert f"git worktree remove {wt}" in out and "save it first" in out
+
+
+def test_the_inbox_item_waits_while_git_has_not_said_what_is_nested_or_detached(project, rl):
+    prep(project, rl)
+    _subagent(project)
+    ok(rl("task", "cancel", "T-0002", "--reason", "x", who=S))
+    gitops.new_epoch()
+    with gitops.within(time.monotonic() - 1):  # the time is spent: nothing is known
+        gitops.warm(project)
+        with project.read() as tx:
+            from smooth_research import inbox
+            found = inbox.for_recipient(tx, project.project.config, "coordinator")
+    assert not [i for i in found if i.type == "cleanup-worktree"]  # no removal command from half an answer
+    assert [i for i in flow.items(project, "coordinator", reports=True) if i.type == "cleanup-worktree"]
+
+
+def test_the_inbox_starts_no_git_under_the_records_lock_for_a_nested_worktrees_merge_command(project, rl, monkeypatch):
+    prep(project, rl)
+    _subagent(project)
+    ok(rl("task", "cancel", "T-0002", "--reason", "x", who=S))
+    under = []
+    real = gitops.checked_out_branch
+    monkeypatch.setattr(gitops, "checked_out_branch", lambda *a, **k: (under.append(LOCK_HELD.get()), real(*a, **k))[1])
+    items = flow.items(project, "coordinator", reports=True)
+    [item] = [i for i in items if i.type == "cleanup-worktree" and i.subject == "T-0002"]
+    assert "merge: git -C" in item.note or "then clear it" in item.note
+    assert not any(under), under
