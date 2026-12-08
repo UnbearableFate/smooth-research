@@ -408,3 +408,84 @@ def test_the_printed_block_is_the_manifests_text_as_it_is_so_a_heredoc_in_it_run
     done = subprocess.run(["sh", "-s"], input=block, text=True, capture_output=True, check=False)
     assert done.returncode == 0, done.stderr
     assert Path(f"{run_dir}/body").read_text() == "one\n" and Path(f"{run_dir}/done").read_text() == "done"
+
+
+def test_a_heredoc_in_the_manifest_with_the_wrappers_own_delimiter_still_runs_whole_in_the_stage(project, rl, tmp_path):
+    from test_staging import configure, stage
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    (tmp_path / ".cleanup-cache").write_text("x")  # the caller's parent: what a `rm -f ../.cleanup-cache` that left the wrapper would hit
+    body = 'cat > "$SR_RUN_DIR/body" <<\'SR_EOF\'\none\nSR_EOF\nrm -f ../.cleanup-cache\n'
+    start(project, rl, arms=flow.ARMS + "cleanup: " + json.dumps(body) + "\n")
+    configure(project, tmp_path / "ws")
+    att = register(rl, key="delimiter", resource="shared")
+    assert stage(rl, att).returncode == 0
+    (tmp_path / "ws" / "src" / ".cleanup-cache").write_text("x")  # the stage's parent: where the command's own rm goes
+    with project.read() as tx:
+        run_dir = tx.require(att, "Attempt")["resource"]["run_dir"]
+    os.makedirs(run_dir, exist_ok=True)
+    text = finish(project, rl, att)
+    assert "sh -s <<'SR_EOF_'" in text and "\nSR_EOF_" in text  # a delimiter the command does not hold
+    lines = text.splitlines()
+    block = "\n".join(lines[lines.index("   sh -s <<'SR_EOF_'") + 1:lines.index("SR_EOF_")]) + "\n"
+    done = subprocess.run(["sh", "-s"], input=block, text=True, capture_output=True, check=False, cwd=caller)
+    assert done.returncode == 0, done.stderr
+    assert Path(f"{run_dir}/body").read_text() == "one\n" and (tmp_path / ".cleanup-cache").exists()
+    assert not (tmp_path / "ws" / "src" / ".cleanup-cache").exists()  # it ran in the stage, not in the caller's directory
+
+
+def test_two_resources_that_name_one_shared_filesystem_share_a_stage_and_it_waits_for_either_cleanup(project, rl, tmp_path):
+    import yaml
+    from test_staging import configure, scripts, stage
+    start(project, rl)
+    configure(project, tmp_path / "ws", host="login-a")
+    path = project.project.root / "smooth-research.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["compute"]["resources"]["other"] = {**config["compute"]["resources"]["shared"], "host": "login-b"}
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    a = register(rl, "single", key="1", resource="shared")
+    b = register(rl, "mean3", key="2", resource="other")
+    for att in (a, b):
+        assert stage(rl, att).returncode == 0
+        ok(rl("run", "record", "--attempt", att, "--state", "ended", "--outcome", "success", who=R))
+        ok(rl("run", "handled", att, "--note", "no results", who=R))
+    first = ok(rl("run", "cleanup", a, "--record", "--exit", "0", who=R))
+    assert scripts(first) == []  # the stage is still used by b's unrecorded cleanup, whatever the host label says
+    listing = ok(rl("compute", "steps", "--cleanup", who=R))
+    assert "0 removable" in listing and f"in use by {b}" in listing and "(its cleanup is not recorded)" in listing
+    assert len(scripts(ok(rl("run", "cleanup", b, "--record", "--exit", "0", who=R)))) == 1
+    assert "1 removable" in ok(rl("compute", "steps", "--cleanup", who=R))
+
+
+def test_a_stage_is_one_place_by_how_it_is_reached_and_a_local_connection_has_no_other_host():
+    from smooth_research import compute
+    assert compute._reach({"connect": "local", "host": "login-a"}) == compute._reach({"connect": "local", "host": "login-b"})
+    assert compute._reach({"connect": "ssh", "host": "login-a"}) != compute._reach({"connect": "ssh", "host": "login-b"})
+    assert compute._reach({"connect": "pi-env-mcp"}) == compute._reach({"connect": "pi-env-mcp", "server": "pi-env-mcp"})
+
+
+def test_a_cleanup_printed_after_the_checkout_it_names_is_gone_says_to_run_it_from_another_checkout(project, rl, monkeypatch):
+    start(project, rl)
+    here(project)
+    wt = flow.worktree(project, "T-0002")
+    monkeypatch.chdir(wt)  # registered from the task's checkout, which acceptance removes before the route's release
+    att = register(rl, resource="here")
+    monkeypatch.chdir(project.project.root)
+    with project.read() as tx:
+        placed = tx.require(att, "Attempt")["resource"]
+    code = placed.get("project") or placed.get("checkout")
+    assert code == str(wt) and "is gone" not in ok(rl("run", "cleanup", att, who=R))
+    finish(project, rl, att)
+    git(project.project.root, "worktree", "remove", "--force", str(wt))
+    text = ok(rl("run", "cleanup", att, "--release", who=R))
+    assert f"{code} is gone" in text and "run it from a checkout of the code instead, with the same SR_RUN_DIR" in text
+    assert f"cd {code} || exit 1" in text  # (the block still stops there: the person changes the line)
+
+
+def test_the_route_summary_names_every_attempt_that_kept_files_whatever_their_number(monkeypatch):
+    atts = [{"id": f"ATT-000{i}-1", "run_id": f"RUN-000{i}"} for i in range(1, 8)]
+    monkeypatch.setattr(cleanups, "release_owed", lambda tx, attempts: attempts)
+    monkeypatch.setattr(cleanups, "declared", lambda tx, att: {"command": "echo c", "keep": "the checkpoint"})
+    [line] = cleanups.release_lines(None, atts)
+    assert "7 attempt(s) kept files" in line
+    assert all(a["id"] in line for a in atts) and "also ATT-0006-1,ATT-0007-1" in line  # five with their text, the rest by id

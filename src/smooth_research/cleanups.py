@@ -12,6 +12,7 @@ does not count as the cleanup of the attempt."""
 from __future__ import annotations
 
 import shlex
+from pathlib import Path
 
 from . import manifest
 from .research import task_design
@@ -144,6 +145,11 @@ def command_lines(project, tx: Tx, att: dict, release: bool = False) -> list[str
     missing = (f"\n   rl placed {att['id']} nowhere: set SR_RUN_DIR to where its outputs are, and run this in the checkout "
                "the run used") if unplaced else ""
     keeps = f"\n   it keeps: {d['keep']}" if d.get("keep") and not release else ""
+    code = res.get("project") or res.get("checkout")
+    if code and res.get("layout") not in ("worktree", "snapshot") and not Path(str(code)).is_dir() \
+            and (res.get("kind") != "remote" or res.get("connect") == "local"):  # (a staged source has its own note, above)
+        keeps += (f"\n   {code} is gone (a task's checkout goes when the task is accepted): run it from a checkout of the "
+                  f"code instead, with the same SR_RUN_DIR (change the cd line)")
     if release and res.get("layout") in ("worktree", "snapshot") and res.get("source"):
         keeps += (f"\n   its code is the staged source {res['source']}, which goes once the cleanup is recorded: if it is "
                   f"gone, stage it again (the first script of rl compute steps --attempt {att['id']}, only that one: it "
@@ -270,6 +276,8 @@ def release_lines(tx: Tx, atts: list[dict]) -> list[str]:
     if not todo:
         return []
     keeps = "; ".join(f"{a['id']}: {declared(tx, a)['keep']}" for a in todo[:5])
+    if len(todo) > 5:
+        keeps += "; also " + ",".join(a["id"] for a in todo[5:])  # (every attempt is named, its keep text is in its design)
     ids = ",".join(a["id"] for a in todo if declared(tx, a).get("release"))
     how = (f"rl run cleanup {ids} --release prints the manifest's release; " if ids else "") + \
         "record what you did: rl run cleanup <ids> --release --record --exit N [--ran \"..\"]"

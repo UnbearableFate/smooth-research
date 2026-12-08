@@ -399,11 +399,14 @@ def _remote(res: Resource, script: str, literal: bool = False) -> str:
     """How to run a shell script on the resource's host. literal: the script is printed as it is, with no indent added to its
     lines (a command of the manifest may hold a heredoc, whose terminator must stay at column one)."""
     body = script if literal else _indent(script)
+    end = "SR_EOF"
+    while end in body.splitlines():
+        end += "_"  # (a line of the command that is the delimiter would close the wrapper's heredoc early)
     if res.connect == "local":
-        return f"   sh -s <<'SR_EOF'\n{body}\nSR_EOF"  # the delimiter at column one, or the shell misses it
+        return f"   sh -s <<'{end}'\n{body}\n{end}"  # the delimiter at column one, or the shell misses it
     if res.connect == "pi-env-mcp":
         return f"   pi-env-mcp bash (server {res.server or 'pi-env-mcp'}, host {res.host}), command:\n" + body
-    return f"   ssh -T -o BatchMode=yes {_sh(res.host)} sh -s <<'SR_EOF'\n{body}\nSR_EOF"
+    return f"   ssh -T -o BatchMode=yes {_sh(res.host)} sh -s <<'{end}'\n{body}\n{end}"
 
 
 def _indent(text: str) -> str:
@@ -1254,14 +1257,21 @@ def _stages(tx) -> dict[tuple[str, str, str, str], list[dict]]:
     """The attempts of each staged source in the records, by where it is: (connection, server, host, path) ->
     attempts.
     Two resources (or one renamed or moved) that name the same place share the stage; one path on two hosts is
-    two stages."""
+    two stages (_reach)."""
     out: dict[tuple[str, str, str, str], list[dict]] = {}
     for att in tx.all("Attempt"):
         res = att.get("resource") or {}
         if res.get("layout") in ("worktree", "snapshot") and res.get("source") and "<" not in res["source"]:
-            key = (res.get("connect") or "", _server(res) or "", res.get("host") or "", res["source"])
-            out.setdefault(key, []).append(att)
+            out.setdefault((*_reach(res), res["source"]), []).append(att)
     return out
+
+
+def _reach(rec: dict) -> tuple[str, str, str]:
+    """How a placement reaches its host: (connection, server, host). A local connection is the shell the agent is in, so
+    its host label (login-a, login-b of one shared filesystem) names no other place."""
+    if rec.get("connect") == "local":
+        return ("local", "", "")
+    return (rec.get("connect") or "", _server(rec) or "", rec.get("host") or "")
 
 
 def _done(att: dict, recorded: set, runs: dict, owed: frozenset | set = frozenset()) -> bool:
@@ -1324,7 +1334,7 @@ def _removal(project: Project, rec: dict, group: list[dict], releases: bool) -> 
 
 def _place(rec: dict) -> tuple[str, str, str, str]:
     """Where a staged source really is: the connection, server and host, and the workspace that holds it."""
-    return (rec.get("connect") or "", _server(rec) or "", rec.get("host") or "",
+    return (*_reach(rec),
             rec["source"].rsplit("/src/", 1)[0] if "/src/" in rec["source"] else rec["source"].rsplit("/", 1)[0])
 
 
@@ -1430,7 +1440,8 @@ def _cleanup_attempt(store: Store, name: str | None, attempt: str) -> dict:
              f"release its use of {src}, then remove the stage if nothing else uses it:"]
     from .cleanups import owed
     with store.read() as tx:
-        sharing = [a for group in _stages(tx).values() for a in group if a["resource"].get("source") == src]
+        mine = _reach(kept if kept.get("layout") else {"connect": res.connect, "host": res.host, "server": res.server})
+        sharing = [a for key, group in _stages(tx).items() if key == (*mine, src) for a in group]
         owing = sorted(owed(tx, sharing) | owed(tx, [x for x in [tx.get(attempt, "Attempt")] if x]))
         if owing:  # (the printed commands are yours to run: this says what removing the stage costs)
             lines.append(f"note: {', '.join(owing)} (this stage's attempts) have a cleanup that is not recorded, and it runs "
