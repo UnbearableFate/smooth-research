@@ -123,7 +123,7 @@ def approved(store, rl, draft: str = DRAFT) -> None:
     ok(rl("task", "release", "T-0001", who=c))
 
 
-def designed(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001") -> None:
+def designed(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001", arms: str = ARMS) -> None:
     """The scientist designs an experiment and its execute task T-0002 (held at once), commits code, tests."""
     approved(store, rl, draft)
     s = "scientist-H1"
@@ -136,7 +136,7 @@ def designed(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001") -> None:
     (wt / "src" / "avg").mkdir(parents=True, exist_ok=True)
     (wt / "src" / "avg" / "sim.py").write_text(SIM)
     (wt / "src" / "avg" / "test_sim.py").write_text(TEST)
-    (wt / "src" / "avg" / "arms.yaml").write_text(ARMS)
+    (wt / "src" / "avg" / "arms.yaml").write_text(arms)
     git(wt, "add", "-A")
     git(wt, "commit", "-qm", "design")
     ok(rl("experiment", "set", "E-0001", "--manifest", "src/avg/arms.yaml", "--protected", "src/avg/sim.py::error",
@@ -148,9 +148,9 @@ def head(store, tid: str) -> str:
     return git(worktree(store, tid), "rev-parse", "HEAD")
 
 
-def dispatched(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001") -> None:
+def dispatched(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001", arms: str = ARMS) -> None:
     """The design review RV-0001 passes at the tested commit; the scientist dispatches T-0002 to researcher-T-0002."""
-    designed(store, rl, draft, hypotheses)
+    designed(store, rl, draft, hypotheses, arms)
     ok(rl("review", "request", "T-0002", who="scientist-H1"))
     ok(rl("review", "answer", "RV-0001", "--verdict", "pass", "--at", head(store, "T-0002")[:12],
           who="reviewer-RV-0001"))
@@ -178,9 +178,9 @@ def run_arm(store, rl, arm: str, seed: int = 0, minutes: float = 1) -> str:
     return json.loads(out)["result"]
 
 
-def delivered(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001") -> None:
+def delivered(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001", arms: str = ARMS) -> None:
     """The researcher runs both arms, writes evidence, commits outputs and delivers."""
-    dispatched(store, rl, draft, hypotheses)
+    dispatched(store, rl, draft, hypotheses, arms)
     r = "researcher-T-0002"
     res = [run_arm(store, rl, "single"), run_arm(store, rl, "mean3")]
     ok(rl("evidence", "add", "--task", "T-0002", "--summary", "mean3 error lower", "--level", "diagnostic",
@@ -193,10 +193,10 @@ def delivered(store, rl, draft: str = DRAFT, hypotheses: str = "H-0001") -> None
           "one seed", "--outputs", "research/work/T-0002/mean3-0.json", who=r))
 
 
-def concluded(store, rl) -> None:
+def concluded(store, rl, arms: str = ARMS) -> None:
     """The scientist accepts T-0002, writes the verdict D-0003, gets it reviewed (RV-0002), finalizes it and
     delivers the hypothesis task T-0001."""
-    delivered(store, rl)
+    delivered(store, rl, arms=arms)
     s = "scientist-H1"
     ok(rl("task", "accept", "T-0002", who=s))
     ok(rl("decide", "--kind", "verdict", "--targets", "H-0001", "--status", "supported", "--rationale", "lower",

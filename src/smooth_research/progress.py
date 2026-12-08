@@ -508,7 +508,9 @@ def _route(tx: Tx, project, task: dict) -> list[str]:
     missing = [h for h in targets if h not in finals]
     if missing:
         return [_judge_line(tx, missing[0])]
-    return [f"every hypothesis of {tid} is decided: rl task deliver {tid} --conclusion \"<one sentence, direction "
+    from .cleanups import attempts_of, family, release_lines
+    return [*release_lines(tx, attempts_of(tx, family(tx, tid))),
+            f"every hypothesis of {tid} is decided: rl task deliver {tid} --conclusion \"<one sentence, direction "
             "only>\""]
 
 
@@ -632,6 +634,11 @@ def _record_attempts(tx: Tx, args, result: dict) -> list[str]:
 
 def _after_run(tx: Tx, project, actor, args, result: dict, action: str) -> list[str]:
     role = actor.role
+    if action == "cleanup":  # a cleanup recorded: what its task goes on with
+        first_id = (result.get("attempts") or [None])[0]
+        first = tx.get(first_id, "Attempt") if first_id and getattr(args, "record", False) else None
+        run = tx.get(first["run_id"], "Run") if first else None
+        return _steps_of(tx, project, run["task_id"], role, actor.name) if run and not run.get("purpose") else []
     if action == "record":
         lines = []
         for att_id in _record_attempts(tx, args, result):

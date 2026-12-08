@@ -287,6 +287,13 @@ def doctor(store: Store) -> dict:
     if kept:
         lines.append(f"worktrees and branches of finished tasks still there ({len(kept)}):")
         lines += [f"  {line}" for _, hint in kept for line in hint]
+    from . import cleanups  # the files a finished route's cleanups kept, with nobody's release recorded (design 2026-12-08, 4.3)
+    with store.read() as tx:
+        held = [(r["id"], x) for r in tx.all("Task") if r["kind"] == "hypothesis" and r["state"] in ("accepted", "cancelled")
+                for x in cleanups.release_lines(tx, cleanups.attempts_of(tx, cleanups.family(tx, r["id"])))]
+    if held:
+        lines.append(f"files kept by the cleanups of finished routes ({len(held)}):")
+        lines += [f"  {tid}: {x}" for tid, x in held]
     kept_branches = [{"task": t["id"], "branch": t.get("branch") or gitops.branch_name(store.project, t["id"])}
                      for t in ended if gitops.target_tip(store.project, t.get("branch") or gitops.branch_name(store.project, t["id"]))]
     extra_worktrees: list[dict] = []

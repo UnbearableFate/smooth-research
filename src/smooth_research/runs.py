@@ -19,7 +19,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import compute, gitops, manifest
+from . import cleanups, compute, gitops, manifest
 from .flags import Flags
 from .project import Project, coordinator_is_login
 from .research import brief, dependents, recorded_source, task_design, task_experiment
@@ -403,7 +403,8 @@ def handled(store: Store, actor: Actor, attempts: list[str], note: str, minutes:
             tx.event("run.expected", a, f"{att.get('expected_end')} -> {new}: checked, still {state}")
             moved.append(f"{a} {state} (expected end {new[11:16]} UTC)")
         tx.event("run.handled", attempts[0] if attempts else None, f"{', '.join(attempts)}: {note}")
-        tidy = compute.cleanup_hint(tx, store.project, done) if done else []
+        tidy = (cleanups.after_import(store.project, tx, done) + compute.cleanup_hint(tx, store.project, done)
+                if done else [])
     parts = ([f"handled: {', '.join(done)}"] if done else []) + \
         ([f"checked: {', '.join(moved)}"] if moved else []) + \
         ([f"not ended and no expected duration (give --minutes to expect it later): {', '.join(kept)}"] if kept else [])
@@ -848,7 +849,7 @@ def import_result(store: Store, actor: Actor, attempt: str, reported: dict, requ
         result = {"result": rid, "attempt": attempt}
         tx.remember("run.import-result", request_id, payload, result)
         tx.event("run.import_result", attempt, f"{rid} {reported['status']} ({scope_text})")
-        tidy = compute.cleanup_hint(tx, store.project, [attempt])
+        tidy = cleanups.after_import(store.project, tx, [attempt]) + compute.cleanup_hint(tx, store.project, [attempt])
     notes = []
     if refuting:
         notes.append(f"its run's source check says {refuting}: the code it ran was not its commit, so it is kept and "

@@ -14,7 +14,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import (compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, observe, pack, page, progress,
+from . import (cleanups, compute, gitops, herdr, hooks, inbox, labels, launch, literature, messages, observe, pack, page, progress,
                refs, research, reviews, runs, sessions, snapshot, tasks, upgrade, usage, verify, watch)
 from .project import ENV_PROJECT, constraint_tiers, find_project
 from .roles import Actor, current
@@ -32,12 +32,14 @@ ID_ARGS = ("id", "ids", "targets", "hypotheses", "parent", "assumes", "based_on"
 # what rl --read-only runs: the commands that read the records and write no file (None: every action)
 READ_ONLY = {"status": None, "session": ("list",), "show": None, "history": None, "tree": (None, "prompt", "check"), "doctor": None, "inbox": None,
              "pack": None, "guide": None, "refs": None, "usage": None, "hypothesis": ("list", "evidence"), "task": ("list",),
-             "run": ("show",), "compute": ("show", "steps")}
+             "run": ("show", "cleanup"), "compute": ("show", "steps")}
 
 
 def _writes(args) -> bool:
     """The command may write records, files or caches (what --read-only refuses)."""
     actions = READ_ONLY.get(args.command, ())
+    if args.command == "run" and getattr(args, "action", None) == "cleanup" and getattr(args, "record", False):
+        return True  # (printing is read-only; recording is not)
     return actions is not None and getattr(args, "action", None) not in actions
 
 
@@ -845,6 +847,13 @@ def cmd_run(args):
         return runs.reject_result(store, actor, args.id, args.reason)
     if a == "handled":
         return runs.handled(store, actor, L(args.attempts), args.note, args.minutes)
+    if a == "cleanup":
+        if not args.record and (args.exit is not None or args.ran or args.log):
+            raise RLError("INVALID", "--exit, --ran and --log record what was run: add --record (without it the command "
+                                     "only prints what to run)")
+        if args.record:
+            return cleanups.record(store, actor, L(args.attempts), args.release, args.exit, args.ran, args.log)
+        return cleanups.show(store, L(args.attempts), args.release)
     if a == "usage":
         use = {"accounting_ref": args.accounting_ref, "quantity": args.quantity, "unit": args.unit,
                "resource_type": args.resource_type, "hardware": args.hardware, "basis": args.basis,
@@ -1341,7 +1350,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--text", required=True)
     sp.add_argument("--ref", action="append")
 
-    sp = add("run", cmd_run, "runs: register, ended, record, import-result, reject-result, handled, usage, show")
+    sp = add("run", cmd_run, "runs: register, ended, record, import-result, reject-result, handled, cleanup, usage, show")
     ss = subs(sp)
     s = ss.add_parser("register", help="register a run and a prepared attempt (starts nothing)")
     s.add_argument("--task", required=True)
@@ -1397,6 +1406,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--note", required=True)
     s.add_argument("--minutes", type=float, help="for one not ended: expect its end this many minutes from now "
                                                  "(default: its expected duration)")
+    s = ss.add_parser("cleanup", description="The cleanup of a run's outputs (the experiment manifest's cleanup): prints the "
+                      "command for each attempt with its variables set (SR_RUN_DIR, SR_ATTEMPT_ID, SR_ARM, SR_SEED) and where "
+                      "to run it; with --record it records that it was run. rl runs and deletes nothing.")
+    s.add_argument("attempts", help="comma-separated attempt ids (ATT-x,ATT-y)")
+    s.add_argument("--release", action="store_true", help="the manifest's release (what lets go of the files cleanup kept) "
+                                                          "instead of its command")
+    s.add_argument("--record", action="store_true", help="record that it was run (needs --exit)")
+    s.add_argument("--exit", type=int, help="with --record: the exit code of what was run")
+    s.add_argument("--ran", help="with --record: what was run, when it is not the manifest's text (recorded as other)")
+    s.add_argument("--log", help="with --record: its output file (the end is kept)")
     s = ss.add_parser("usage")
     s.add_argument("--accounting-ref", required=True)
     s.add_argument("--quantity", type=float, required=True)

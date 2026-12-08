@@ -46,7 +46,12 @@ git(root, "add", "-A")
 git(root, "commit", "-qm", "init")
 store = Store(find_project(), "gen")
 
-flow.concluded(store, rl)  # T-0002 accepted into the route's branch (T-0001's), the route delivered
+cleaning = flow.ARMS + ("cleanup:\n  command: python -m avg.clean --run \"$SR_RUN_DIR\"\n  keep: the final checkpoint\n"
+                        "  release: python -m avg.clean --run \"$SR_RUN_DIR\" --all\n")
+flow.concluded(store, rl, arms=cleaning)  # T-0002 accepted into the route's branch (T-0001's), the route delivered
+for n, how in enumerate(("", "rm -rf out/single")):  # a cleanup run as the manifest says, and one run another way
+    flow.ok(rl("run", "cleanup", f"ATT-000{n + 1}-1", "--record", "--exit", "0", *(["--ran", how] if how else []),
+               who="researcher-T-0002"))
 flow.ok(rl("task", "accept", "T-0001", who="coordinator"))  # the route into the mainline
 dest = REPO / "tests/fixtures/projects/schema-13"
 if dest.exists():
@@ -56,6 +61,7 @@ flow.ok(rl("export", "--out", str(dest)))
 
 Made by this version's writers (make_schema_13.py): a route (T-0001) whose execute task (T-0002) is accepted into the
 route's branch (`Task.merge_into`, and `target_tip` in its test records), and the route then accepted into the mainline
-(no `merge_into`).
+(no `merge_into`); the experiment's manifest has a `cleanup`, and the attempts of T-0002 carry `Attempt.cleanups` (one
+run as the manifest says, one run another way: `ran`).
 """)
 print("exported", dest)

@@ -1263,11 +1263,12 @@ def _stages(tx) -> dict[tuple[str, str, str, str], list[dict]]:
     return out
 
 
-def _done(att: dict, recorded: set, runs: dict) -> bool:
+def _done(att: dict, recorded: set, runs: dict, owed: frozenset | set = frozenset()) -> bool:
     """The attempt needs its staged source no more: runs.settled (design 2026-12-01, C2), the same answer as the rules and
-    the worktree's cleanup give."""
+    the worktree's cleanup give, and its design's cleanup (run where its outputs are, with this source) recorded
+    (owed: cleanups.owed, design 2026-12-08, 4.3)."""
     from .runs import settled
-    return settled(att, recorded, runs.get(att.get("run_id")))
+    return settled(att, recorded, runs.get(att.get("run_id"))) and att["id"] not in owed
 
 
 def _recorded_tests(tx) -> set:
@@ -1338,10 +1339,11 @@ def cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
 
 
 def _cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
-    recorded, runs = _recorded_tests(tx), _runs(tx)
+    from .cleanups import owed
+    recorded, runs, owing = _recorded_tests(tx), _runs(tx), owed(tx)
     out: list[str] = []
     for group in _stages(tx).values():
-        if not any(a["id"] in attempts for a in group) or not all(_done(a, recorded, runs) for a in group):
+        if not any(a["id"] in attempts for a in group) or not all(_done(a, recorded, runs, owing) for a in group):
             continue
         rec = next(a for a in group if a["id"] in attempts)["resource"]
         out += _removal(project, rec, group, releases=False)
@@ -1350,9 +1352,10 @@ def _cleanup_hint(tx, project: Project, attempts: list[str]) -> list[str]:
 
 def unused_stages(tx) -> list[tuple[str, str]]:
     """(resource, source) of the staged sources whose attempts are all ended and disposed of in the records."""
-    recorded, runs = _recorded_tests(tx), _runs(tx)
+    from .cleanups import owed
+    recorded, runs, owing = _recorded_tests(tx), _runs(tx), owed(tx)
     return sorted((group[-1]["resource"].get("name") or "?", key[-1]) for key, group in _stages(tx).items()
-                  if all(_done(a, recorded, runs) for a in group))
+                  if all(_done(a, recorded, runs, owing) for a in group))
 
 
 def cleanup(store: Store, name: str | None = None, attempt: str | None = None) -> dict:
@@ -1365,15 +1368,18 @@ def cleanup(store: Store, name: str | None = None, attempt: str | None = None) -
     if attempt:
         return _cleanup_attempt(store, name, attempt)
     with store.read() as tx:
-        stages, recorded, runs = _stages(tx), _recorded_tests(tx), _runs(tx)
+        from .cleanups import owed
+        stages, recorded, runs, owing = _stages(tx), _recorded_tests(tx), _runs(tx), owed(tx)
     lines, removable, places = [], 0, {}
     for key, group in sorted(stages.items()):
         src = key[-1]
         if name and not any(a["resource"].get("name") == name for a in group):  # a place two names share
             continue
-        waiting = [a for a in group if not _done(a, recorded, runs)]
+        waiting = [a for a in group if not _done(a, recorded, runs, owing)]
         if waiting:
-            lines.append(f"{src}: in use by " + ", ".join(f"{a['id']} ({a.get('execution_state')})" for a in waiting))
+            lines.append(f"{src}: in use by " + ", ".join(f"{a['id']} ({a.get('execution_state')})"
+                                                          + (" (its cleanup is not recorded)" if a["id"] in owing else "")
+                                                          for a in waiting))
             continue
         removable += 1
         part = _removal_parts(store.project, group[-1]["resource"], group)

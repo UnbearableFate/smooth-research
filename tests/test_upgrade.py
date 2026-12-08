@@ -147,6 +147,11 @@ def test_the_frozen_format_13_project_holds_a_task_accepted_into_its_routes_bran
     assert tasks["T-0002"]["merge_into"] == tasks["T-0001"]["branch"] and tasks["T-0002"]["state"] == "accepted"
     assert tasks["T-0001"]["state"] == "accepted" and tasks["T-0001"].get("merge_into") is None  # into the mainline
     assert [t["target_tip"] for t in json.loads(tasks["T-0002"]["tests"])]  # the test records name the target's tip
+    attempts = {a["id"]: json.loads(a["cleanups"]) for a in data["nodes"]["Attempt"] if a.get("cleanups")}
+    assert [c["for"] for c in attempts["ATT-0001-1"]] == ["command"] and "ran" not in attempts["ATT-0001-1"][0]
+    assert attempts["ATT-0002-1"][0]["ran"] == "rm -rf out/single" and attempts["ATT-0002-1"][0]["exit"] == 0
+    experiments = {e["id"]: e for e in data["nodes"]["Experiment"]}
+    assert "cleanup" in json.loads(experiments["E-0001"]["manifest"])  # the manifest the records sealed
 
 
 def test_format_13_upgrades_a_format_12_project_and_reads_its_accepted_tasks_as_merged_into_the_mainline(tmp_path, rl,

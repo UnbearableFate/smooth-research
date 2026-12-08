@@ -25,7 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import branches, compute, documents, flags, gitops, manifest
+from . import branches, cleanups, compute, documents, flags, gitops, manifest
 from .flags import Flags
 from .project import tests_mode
 from .research import design_key, sealed_copy, task_design, task_experiment
@@ -1183,6 +1183,10 @@ def _after_accept(store: Store, tid: str) -> dict:
                     parent = tx.get(p["id"], "Hypothesis")
                     if parent and parent.get("composite"):
                         nxt.append(f"{parent['id']} is composite: once its children are settled, conclude it")
+    with store.read() as tx:  # the attempts whose cleanup was not recorded, with the command; a route's kept files
+        nxt += cleanups.owed_lines(store.project, tx, cleanups.attempts_of(tx, [tid]), accept=True)
+        if task["kind"] == "hypothesis":
+            nxt += cleanups.release_lines(tx, cleanups.attempts_of(tx, cleanups.family(tx, tid)))
     nxt += worktree_hint(store, tid)
     return {"wake": list(dict.fromkeys(wake)), "close": [tid], "next": nxt, "notes": notes}
 
@@ -1447,6 +1451,7 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
         commit = gitops.head(store.project, tid)
     researcher = session_name("researcher", tid)
     seen = task["revision"]
+    sealed_exp = None
     with store.write() as tx:
         task = tx.require(tid, "Task")
         if task["revision"] != seen:  # changed since it was read (cancelled, claimed, blocked): read it again
@@ -1487,12 +1492,16 @@ def dispatch(store: Store, actor: Actor, tid: str, note: str | None = None) -> d
                                       "manifest": parsed, "manifest_digest": digest})
                 tx.event("experiment.sealed", exp["id"], f"@{exp['revision']} at {commit[:12]} by dispatch of {tid}")
             exp = tx.require(exp["id"])
+            sealed_exp = exp
             changes.update(design_commit=commit, sealed_design=sealed_copy(exp))
         tx.update(tid, {**changes, "dispatch_wait_on": None})
         fl.write(tx, tid)
         tx.event("task.dispatched", tid, note or "", limit=None)  # the note is the authorization: kept whole
     sealed = (f"; design {commit[:12]} sealed" if commit else "") + (_manifest_note(store, tid, commit) if commit
                                                                      else "")
+    if task["kind"] == "execute" and not cleanups.declared_in(sealed_exp):
+        warnings.append("its design has no cleanup (the manifest's cleanup: command, keep, release): the dispatch note says "
+                        "what to do with the raw outputs the runs leave")
     if waiting:  # no session yet: rl task accept of the last prerequisite tells the researcher
         return _result(tid, f"{tid} goes to {researcher} when {', '.join(waiting)} is accepted: no session is "
                             f"opened before its work can start (to start it now: rl session open {researcher})"
@@ -1767,6 +1776,7 @@ def _deliver_work(store: Store, actor: Actor, tid: str, conclusion, limitations,
             fl.add("no-evidence", f"{tid} was delivered without evidence (rl evidence add --task {tid})")
         command = test_command(tx, task)
         state = test_state(tx, store.project, task, head)
+        warnings = warnings + cleanups.owed_lines(store.project, tx, cleanups.attempts_of(tx, [tid]))  # (a warning only)
     public = _public(task)
     # no test runs here (llm-opt bugfix design 1.3): the records say whether the delivered commit passed, tested in
     # the researcher's own worktree before delivering (rl task test)
@@ -1928,8 +1938,12 @@ def _deliver_scientist(store: Store, actor: Actor, tid: str, conclusion: str | N
         behind = [f"{head[:12]} does not hold the mainline: its acceptance merges the route into it, and a conflict there "
                   f"comes back to you: merge the mainline into {gitops.branch_name(store.project, tid)}, resolve the "
                   f"conflicts, and deliver again to spare that"]
+    with store.read() as tx:  # the files its cleanups kept, and what its own attempts left (a warning only)
+        family = cleanups.attempts_of(tx, cleanups.family(tx, tid))
+        files = cleanups.owed_lines(store.project, tx, cleanups.attempts_of(tx, [tid])) + (
+            cleanups.release_lines(tx, family) if task["kind"] == "hypothesis" else [])
     return _result(tid, f"{tid} delivered; the coordinator receives it", fl,
-                   warnings=warnings + ([warn_stages] if warn_stages else [])
+                   warnings=warnings + ([warn_stages] if warn_stages else []) + files
                    + (_leftover_warnings(store, tid, children=True) if task["kind"] == "hypothesis" else []),
                    next=behind, wake=[task["creator"]])
 

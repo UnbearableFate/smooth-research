@@ -1072,6 +1072,12 @@ def show(store: Store, entity_id: str) -> dict:
             lines.append(f"  -> {e['rel']} {e['id']}" + (" (primary)" if e.get("primary") else ""))
         for e in inc:
             lines.append(f"  <- {e['rel']} {e['id']}")
+        if rec["_label"] == "Result":  # what the attempt's cleanup did to the files it lists
+            from . import cleanups
+            att = tx.get(rec["attempt_id"], "Attempt")
+            note = cleanups.artifact_note(att, cleanups.declared(tx, att)) if att else ""
+            if note:
+                lines.append(f"  cleanup: {note}")
         broken = broken_basis(tx, rec) if rec["_label"] in ("Hypothesis", "Decision", "Evidence") else []
         if broken:
             lines.append("  rests on what no longer holds (read now): " + "; ".join(broken))

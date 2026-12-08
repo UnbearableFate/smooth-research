@@ -144,6 +144,24 @@ def _artifact_lines(tx: Tx, task: dict, artifacts: list[tuple[str, str]]) -> lis
     return out
 
 
+def _cleanup_lines(tx: Tx, attempts: list[str]) -> list[str]:
+    """What the attempts' cleanups did to the artifacts above (design 2026-12-08, 4.4): a cleaned output is not lost, and
+    one whose cleanup is not recorded is not known to be gone."""
+    from . import cleanups
+    out = []
+    for a in attempts:
+        att = tx.get(a, "Attempt")
+        if not att:
+            continue
+        d = cleanups.declared(tx, att)
+        note = cleanups.artifact_note(att, d)
+        if note:
+            out.append(f"  {a}: {note}")
+        elif d and cleanups.wrote(att):
+            out.append(f"  {a}: its design's cleanup is not recorded (rl run cleanup {a})")
+    return (["cleanup of the outputs (a file it deleted is not lost: the records say it did):", *out] if out else [])
+
+
 def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
     """9.2: for an execute or prep task. Every line that needs git says it does not know when git cannot say (a
     snapshot of records only), and the others are written all the same."""
@@ -194,6 +212,7 @@ def task_lines(tx: Tx, project: Project, task: dict) -> list[str]:
                     artifacts.append((result["attempt_id"], f"{result['attempt_id']} {result['id']}{role} {key}: {address}"))
     if artifacts:
         lines += _artifact_lines(tx, task, artifacts)
+    lines += _cleanup_lines(tx, [a["id"] for a in attempts])
     rounds = [r for r in task_rounds(tx, tid) if r.get("review_kind") == "design"]
     if rounds:
         r = rounds[-1]

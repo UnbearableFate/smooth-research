@@ -14,6 +14,10 @@ A YAML or JSON file of the project's code, for example src/e1/arms.yaml:
     metrics: [dev_acc]
     allowed: [batch_size]          # parameters a run may change without a new design (fast lane, 6.6)
     stop_when: the positive control of the first seed fails
+    cleanup:                       # how the code that wrote the outputs deletes them (design 2026-12-08, 4.2)
+      command: python -m e1.clean --run "$SR_RUN_DIR" --arm "$SR_ARM"
+      keep: the final checkpoint of w02, for the evaluation stage
+      release: python -m e1.clean --run "$SR_RUN_DIR" --all
 
 The configuration a run is registered with is compared with its arm's: the digest of (arm, seed, split, config)
 computed from the manifest must equal the one computed from the run (allowed keys left out of both). Changing
@@ -51,7 +55,26 @@ def parse(text: str, where: str) -> dict:
         raise RLError("INVALID", f"{where}: arm names repeat")
     if data.get("allowed") is not None and not isinstance(data["allowed"], list):
         raise RLError("INVALID", f"{where}: allowed is a list of parameter names")
+    cleanup_of(data, where)
     return data
+
+
+def cleanup_of(data: dict, where: str = "the manifest") -> dict | None:
+    """The cleanup of an experiment as {command, keep, release} (keep and release may be None), or None when it has
+    none. A string is the command; a mapping has a string command, and a string keep and release when it has them."""
+    raw = data.get("cleanup")
+    if raw is None:
+        return None
+    if isinstance(raw, str) and raw.strip():
+        return {"command": raw.strip(), "keep": None, "release": None}
+    if not (isinstance(raw, dict) and isinstance(raw.get("command"), str) and raw["command"].strip()):
+        raise RLError("INVALID", f"{where}: cleanup is a command (a string), or a mapping with a string command and, "
+                                 "when it has them, a string keep and release")
+    for key in ("keep", "release"):
+        if raw.get(key) is not None and not isinstance(raw[key], str):
+            raise RLError("INVALID", f"{where}: cleanup {key} is a string")
+    return {"command": raw["command"].strip(), "keep": (raw.get("keep") or "").strip() or None,
+            "release": (raw.get("release") or "").strip() or None}
 
 
 PER_ARM = ("config", "seeds", "split")

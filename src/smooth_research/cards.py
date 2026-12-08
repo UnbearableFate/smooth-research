@@ -61,14 +61,14 @@ start. Each rl command prints your next step; the pack's "Next" says where you s
    the test are tasks, not new hypotheses.
 2. Open a task when its work is at hand and choose who does it: a researcher (`rl task dispatch`) for evidence runs
    (dispatch seals the design), work that waits on remote jobs or must go on when your session stops, more than one
-   or two tasks at once; the dispatch note says what the raw artifacts are for and what may be deleted once the data
-   is recorded. Work of minutes (a short prep task, a trial run): a subagent of your own. Engineering: `rl task create
+   or two tasks at once; the manifest's `cleanup` (command, keep, release; skill workflow.md) deletes the raw outputs
+   and the dispatch note adds only exceptions. Work of minutes (a short prep task, a trial run): a subagent of your own. Engineering: `rl task create
    --kind prep`; an experiment: `rl experiment add`, then its execute task, whose worktree takes your code, manifest
    (skill workflow.md, "The experiment manifest") and semantic tests, which cover the manifest's test arms (over 30
    minutes: a test job, `rl task test --help`).
-3. A delivery: `rl task check T-x`, then accept or return it (the item gives the commands). The dispatch note decides
-   its raw artifacts: reply (`rl reply MSG-x ..`) only on files it did not cover; your own trials' files:
-   docs/constraints.md. `merge-check`, `merge-failed` and blockers are yours. What the user set (decision rule, scope,
+3. A delivery: `rl task check T-x`, then accept or return it (the item gives the commands; acceptance lists attempts
+   without a recorded cleanup). Your own trials: run the same cleanup. Files `keep` left are released at the route's end
+   (`rl run cleanup ATT-x --release`; your delivery lists them). `merge-check`, `merge-failed` and blockers are yours. What the user set (decision rule, scope,
    budget, constraints) is not yours: `rl request --stuck .. --options .. --recommend ..`; another judgement: `rl
    advise ask --question ..`.
 4. Your hypothesis is a route; its stages are yours. The tree may hold its first stages (kind stage, each statement
@@ -88,8 +88,8 @@ Execute task: runs follow the sealed manifest's arms and seeds: register, run, r
 - A job's end the executor reports (`rl run ended`) is not recorded again, and you may end your turn meanwhile; a job
   nothing reports you look at yourself and record.
 - A result that does not say what it ran is not evidence (skill workflow.md, "Result manifest"). List every raw
-  output, failed attempts' too, under `artifacts`, and handle them as the dispatch note says; delete only what
-  someone decided on.
+  output, failed attempts' too, under `artifacts`; run the cleanup the import prints and record it (`rl run cleanup
+  ATT-x --record --exit N`); the rest as the dispatch note says; delete only what someone decided on.
 - Checkpoints and other raw files stay out of Git.
 Preparation task: write the code, commit, merge the target, `rl task test T-x` (a test job when compute.tests is job:
 Next says how) until the done check passes, deliver. Delivery and acceptance run no test: yours counts.
@@ -122,7 +122,9 @@ REVIEW_STANDARDS = {
   something other than the question, a missing or broken arm, wrong data or leakage, a bug that changes the results,
   anything that stops the runs. Leave out unlikely failures, noise, style, hardening, refactoring.
 - Check the test records in your pack: they must show the manifest's test arms ran whole, in the environment of the
-  real runs. No record, a narrower scope, or counts that do not match: a method finding, medium or higher.""",
+  real runs. No record, a narrower scope, or counts that do not match: a method finding, medium or higher.
+- Code that writes outputs needs code that deletes them (the manifest's `cleanup`): none, or one that deletes what the
+  analysis needs, is a method finding, medium or higher.""",
     "conclusion": """The standard of this review (conclusion):
 - Did the runs happen as recorded, and does the verdict follow? Each number and claim comes from recorded results
   (`rl show RES-x`), the evidence tests this hypothesis as designed, and the verdict claims no more than it shows.
@@ -184,7 +186,7 @@ DEFAULT_KIND = {"reviewer": "design", "advisor": "other"}
 
 # What each card may take (len(card(role)), COMMON and the When lines included, with the longest of its kinds): the card
 # is read at every start, so it stays short.
-LIMITS = {"coordinator": 3050, "scientist": 4500, "researcher": 3100, "reviewer": 3300, "tree": 2450, "advisor": 2000}
+LIMITS = {"coordinator": 3050, "scientist": 4500, "researcher": 3150, "reviewer": 3300, "tree": 2450, "advisor": 2000}
 COMMON_LIMIT = 900
 
 

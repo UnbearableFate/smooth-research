@@ -130,11 +130,14 @@ manifest) and --resource; for a remote run `rl compute steps --attempt ATT-x` pr
 not recorded again; when something reports a long job's end, end your turn meanwhile."""),
     Guide("artifacts", ("researcher",),
           "after a second dispatch, or files no dispatch note covers",
-          """List every raw output, failed attempts' too, under `artifacts` in the result manifest. Handle them as the
-dispatch note says; after a second dispatch, each batch by its own note. Files the notes do not cover stay as they
-are. Your delivery says what you kept or deleted under which note, what no note covered, and where it is. Delete only
-what someone decided on. The manifest's format is in the skill's workflow.md, "Result manifest" and "Raw artifact
-handoff"."""),
+          """List every raw output, failed attempts' too, under `artifacts` in the result manifest. Then:
+1. Run the cleanup command the import (or `rl run handled`) printed, and record it: `rl run cleanup ATT-x --record --exit N`
+   (`--ran ".."` when you ran something else, `--log <file>` for its output). A failed attempt you will continue from its
+   checkpoint: clean it when the retry ends.
+2. Files the cleanup does not cover: handle them as the dispatch note says; after a second dispatch, each batch by its own
+   note. Delete only what someone decided on.
+3. What neither covers stays as it is. Your delivery says what you kept or deleted under which note, what none covered,
+   and where it is. The manifest's format is in the skill's workflow.md, "Result manifest" and "Raw artifact handoff"."""),
     Guide("blockers", ("researcher",),
           "you need another task's output, or a decision that is not yours",
           """Needing another task's output: `rl link T-x depends_on T-y --note ".."`, do what you can; when T-y is accepted,

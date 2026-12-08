@@ -22,6 +22,10 @@ arms:
 metrics: [dev_acc]
 allowed: [batch_size]       # parameters a run may change without a new design
 stop_when: the positive control of the first seed fails
+cleanup:                    # how the code that writes the outputs deletes them (below)
+  command: python -m e1.clean --run "$SR_RUN_DIR" --arm "$SR_ARM" --keep-final-checkpoint-of w02
+  keep: the final checkpoint of w02, for the stage that evaluates it    # optional: what else stays, and for whom
+  release: python -m e1.clean --run "$SR_RUN_DIR" --arm "$SR_ARM"       # with keep: lets go of what stayed
 ```
 
 An evidence run names its arm and seed; the arm's config and split are recorded with it. A run with another
@@ -77,8 +81,35 @@ corrected), put before the conclusion reviewer, and flagged (`basis-broken`) whe
 What happens to the raw files of a run is written down when the work is dispatched, not asked about at every
 delivery.
 
+- Code that writes outputs brings the code that deletes them, in the same commit: it touches only the run directory it
+  is given and the caches the generating code wrote, keeps the statistics (metrics, evaluation tables, the result
+  manifest) and the key logs (training log, end observation, source check) and deletes checkpoints and other large
+  intermediates, lists what it would delete and keep before it does (a dry run), gives the same result when run twice,
+  prints what it deleted, kept and freed, and deletes files only: it never rewrites a file that was imported (`{{rl}}
+  doctor` records a changed file as "changed since import"). The manifest's `cleanup` calls it; it is part of the design
+  the reviewers see, and a cleanup that deletes what the analysis needs is a method finding.
+  - `command` is one shell command, run where the run directory is, in the project's code directory. `{{rl}} run cleanup
+    ATT-x` prints it as a subshell with `SR_RUN_DIR` (the run directory rl planned for the attempt), `SR_ATTEMPT_ID`,
+    `SR_ARM` and `SR_SEED` exported, wrapped as the resource's connection runs commands; `cleanup: "<command>"` is the
+    same as a mapping with only a command. `keep` names what stays beyond the statistics and logs and for whom;
+    `release` lets go of what `keep` left (usually the same code with other arguments).
+  - The experimenter runs it after importing a result, or after `{{rl}} run handled` for a failed attempt that has
+    nothing to import (the output of both prints it), and records it: `{{rl}} run cleanup ATT-x --record --exit N
+    [--ran "<what was run, when it is not the manifest's text>"] [--log <file>]`. The records then say the files were
+    deleted on purpose, by whom and when: `{{rl}} task check` and `{{rl}} show RES-x` show it beside the artifacts. One
+    that exited with another code than 0 is recorded and does not count. A failed attempt that will be continued from
+    its checkpoint is cleaned when the retry ends.
+  - What `keep` left is released when the route ends: the scientist's delivery of the route lists the attempts and the
+    `release` commands (`{{rl}} run cleanup ATT-x --release`, then `--record`), and `{{rl}} doctor` lists the routes that
+    ended without one. A later route that still needs the files is told in the delivery, and the release waits.
+  - A delivery warns of attempts whose cleanup is not recorded, and the acceptance lists them with the command. Nothing
+    is refused. A staged source of an attempt that has a cleanup is offered for removal only after the cleanup is
+    recorded (the cleanup runs in it).
+- A design without a `cleanup` is dispatched all the same: the dispatch note then says what to do with the raw
+  outputs, as below.
 - The scientist's dispatch note (`{{rl}} task dispatch T-x --note ..`) says what to keep and for what, and what may be
-  deleted once the data is recorded. A trial of the scientist's own follows `docs/constraints.md`: nobody is asked.
+  deleted once the data is recorded; with a `cleanup` in the manifest it says only the exceptions (what to keep beyond
+  it). A trial of the scientist's own follows `docs/constraints.md`: nobody is asked; its cleanup is the same one.
 - The experimenter records the experiment data and lists every raw file in `artifacts`, failed attempts' too, each
   with its absolute local or shared `path` or its resource `uri` (keep raw files out of Git; an unsuccessful attempt
   that leaves files gets a partial result imported before a retry or `{{rl}} run handled`). It handles them as the

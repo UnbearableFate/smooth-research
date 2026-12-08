@@ -183,7 +183,9 @@ ENTITIES: dict[str, Entity] = {e.label: e for e in [
        minutes=F("float"), started_at=F(), disposed_at=F(), disposed_of=F(),
        # schema 9: the project id of the project that registered it, which its run directory, claims and executor
        # request keys carry; an attempt without one was registered by the older rule and keeps its older names
-       namespace=F()),
+       namespace=F(),
+       # schema 13: the cleanups run for its outputs, in order: at, by, kind (command, release, other), exit, ran, tail
+       cleanups=F("json")),
     _e("ExecRef", "X", kind=F(required=True, enum="exec_kind"), executor_namespace=F(required=True),
        opaque_id=F(required=True), locator=F()),
     _e("Observation", "OBS", attempt_id=F(required=True), source=F(required=True), observed_at=F(required=True),
