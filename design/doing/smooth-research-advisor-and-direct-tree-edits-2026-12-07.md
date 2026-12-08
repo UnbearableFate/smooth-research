@@ -301,7 +301,7 @@ You answer one consultation. You advise: you record no hypothesis, decision or t
 7. **卡由 pack 按种类拼。** `cards.card(role, kind)` = 主卡 + 种类段落 + 公共段 + When 行。评审员的种类是评审的 `review_kind`（设计或代码、结论、plan），顾问的是 `routes`（咨询带范围）或 `other`；`pack.card_kind` 从会话的单子读出。
 8. **“could not notify” 和 “could not open”** 的输出都带 `sessions.SAVED`：“your record is saved, and X finds the item in rl inbox”。
 9. **`tests/measure_commands.py`。** 协调者卡不再列 `rl tree receive`、`rl tree open` 这些命令，因为收件箱条目本身写了它们（`cmd`）。这个脚本的“卡上说过的命令”现在也算条目的 `cmd`；数字和改动前相同（5 / 13 / 4）。
-10. **没有做的：** 没有升版本号，没有重建 dist，没有对 llm-opt 做任何升级（它仍固定在旧构建上，用户自己切换）。格式 12 的升级说明写进了 `docs/configuration.md` 第 6 节，版本号随发布定。
+10. **发布状态：** 实现完成时没有升版本号，没有重建 dist，没有对 llm-opt 做任何升级（它仍固定在旧构建上）。2026-12-08 用户要求之后：dist 重建为构建 `2a0cc260b81831a8`（版本号没有升，仍是 0.9.0；同版本的两个 zip 被新构建覆盖），Claude Code 和 Codex 各重新安装一次（装好的目录与构建逐文件相同），llm-opt 的记录从格式 10 升到 12（`rl upgrade --use-this`，备份 `research/state/backups/schema-10-20261208T034232Z-1175949`，固定到新构建）；格式 11、12 的迁移不改记录，只改格式号。格式 12 的升级说明写进了 `docs/configuration.md` 第 6 节，版本号随发布定。
 11. **回归检查。** `tests/measure_handoffs.py`（固定场景）：Stop 拦截次数、交给协调者的条目数都和改动前相同（树记录后协调者 1 次，接手后 0；研究员派发时 1 次，自己的排队、运行中各 0）。pack 大小（字符）：
 
     | 角色 | 改动前 | 改动后 |
